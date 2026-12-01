@@ -11,7 +11,7 @@ This file is written for **AI coding agents** (Antigravity, Claude Code, Codex, 
 1. **NEVER hand-edit `~/.gemini/config/config.json`** (Antigravity owns that file and stores user settings/permissions there).
 2. **NEVER overwrite existing entries in `~/.gemini/config/mcp_config.json`**. Always use `node install.mjs`, which atomically merges only the `codex-dsh-orchestrator` key and preserves every other MCP server.
 3. **NEVER move `mcp_config.json` inside `~/.gemini/config/plugins/codex-dsh-orchestrator/`**. Keeping the server registered in global `~/.gemini/config/mcp_config.json` is intentional—it avoids an Antigravity plugin-bundled MCP loader issue where some tool parameter schemas drop to `null`.
-4. **Do NOT require both Codex and DSH to proceed**. Missing optional backends degrade gracefully; install anyway and clearly report which backends were detected.
+4. **Do NOT require Codex, DSH, or ZCode to proceed**. Missing optional backends degrade gracefully; install anyway and clearly report which backends were detected.
 
 ---
 
@@ -35,12 +35,12 @@ cd "${TMPDIR:-/tmp}/trihelm-install"
 *(If the user already cloned the repo locally, run `git pull --ff-only` inside their existing checkout instead.)*
 
 ### Step 3 · Dry-Run Preview
-Run the installer in preview mode first to inspect auto-detected binary paths (`node`, `codex`, `dsh`) and target paths:
+Run the installer in preview mode first to inspect auto-detected binary paths (`node`, `codex`, `dsh`, `zcode`) and target paths:
 ```bash
 node install.mjs --dry-run
 ```
 - Verify `Node.js`, `Plugin dir`, and `MCP config` paths look sane.
-- If the user provided custom binary paths or pool size, pass `--codex-bin <path>`, `--dsh-bin <path>`, or `--dsh-concurrency <1-6>`.
+- If the user provided custom binary paths or pool size, pass `--codex-bin <path>`, `--dsh-bin <path>`, `--dsh-concurrency <1-6>`, `--zcode-bin <path>`, or `--zcode-concurrency <1-6>`.
 
 ### Step 4 · Run Installer
 ```bash
@@ -49,19 +49,22 @@ node install.mjs
 This automatically:
 1. Copies `plugin.json`, `assets/logo.png`, `rules/AGENTS.md`, `skills/orchestrate-review/SKILL.md`, and `server/` into `~/.gemini/config/plugins/codex-dsh-orchestrator`.
 2. Installs `@openai/codex-sdk` inside `~/.gemini/config/plugins/codex-dsh-orchestrator/server` via `npm ci --omit=dev`.
-3. Auto-detects `node`, `codex`, and `dsh` and merges `mcpServers["codex-dsh-orchestrator"]` into `~/.gemini/config/mcp_config.json`.
+3. Auto-detects `node`, `codex`, `dsh`, and `zcode` and merges `mcpServers["codex-dsh-orchestrator"]` into `~/.gemini/config/mcp_config.json`.
+   - ZCode is found on `PATH` or (on macOS) at `/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs`; the installer writes `ZCODE_BIN` and auto-sets `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` when the app bundle is used.
+   - `--zcode-concurrency <1-6>` overrides `ZCODE_MAX_CONCURRENCY` (default 3). Optional `ZCODE_DEFAULT_PROVIDER` / `ZCODE_DEFAULT_MODEL` can pin the ZCode default model in the MCP `env` block.
 
 *(Optional cleanup: if you cloned into `${TMPDIR:-/tmp}/trihelm-install`, you may remove that temporary clone after `node install.mjs` succeeds, since all runtime files are now copied into `~/.gemini/config/plugins/codex-dsh-orchestrator`.)*
 
 ### Step 5 · Handoff & Post-Install Verification
-1. Tell the user to **restart Antigravity (or reload MCP servers)** so the `codex-dsh-orchestrator` MCP server starts with all 11 tools.
+1. Tell the user to **restart Antigravity (or reload MCP servers)** so the `codex-dsh-orchestrator` MCP server starts with all 13 tools.
 2. In Antigravity, link the plugin page directly as:
    `[Trihelm](customization://codex-dsh-orchestrator)`
    *(Important: always key `customization://` on the directory name `codex-dsh-orchestrator`, never `Trihelm`.)*
 3. Summarize which optional backends were detected:
    - **Codex CLI**: ready if `FOUND`; otherwise tell the user they can install Codex CLI and sign in to enable `gpt-6.2-sol`, `gpt-6.2-astra`, `codex_review`, and ChatGPT built-in `image_gen`.
    - **DeepSeek Harness (`dsh`)**: ready if `FOUND`; otherwise tell the user they can install DeepSeek Harness to enable the 3-worker DSH ACP coding pool.
-4. Once Antigravity reloads, verify live health by calling the MCP tool `orchestrator_status` and confirming `version: "1.3.0"`.
+   - **ZCode (`zcode`)**: ready if `FOUND`; otherwise tell the user they can install ZCode to enable the 3-worker `app-server` coding pool (`zcode_run`, 1M-context GLM-5.4 / Step-5 / configured models). On macOS, the `ZCode.app` bundle path is detected automatically.
+4. Once Antigravity reloads, verify live health by calling the MCP tool `orchestrator_status` and confirming `version: "1.5.0"`.
 
 ---
 
