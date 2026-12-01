@@ -63,7 +63,7 @@ This automatically:
 3. Summarize which optional backends were detected:
    - **Codex CLI**: ready if `FOUND`; otherwise tell the user they can install Codex CLI and sign in to enable `gpt-6.2-sol`, `gpt-6.2-astra`, `codex_review`, and ChatGPT built-in `image_gen`.
    - **DeepSeek Harness (`dsh`)**: ready if `FOUND`; otherwise tell the user they can install DeepSeek Harness to enable the 3-worker DSH ACP coding pool.
-   - **ZCode (`zcode`)**: ready if `FOUND`; otherwise tell the user they can install ZCode to enable the 3-worker `app-server` coding pool (`zcode_run`, 1M-context GLM-5.4 / Step-5 / configured models). On macOS, the `ZCode.app` bundle path is detected automatically.
+   - **ZCode (`zcode`)**: ready if `FOUND`; otherwise tell the user they can install ZCode to enable the 3-worker `app-server` coding pool (`zcode_run`, 1M-context GLM models, preferring a GLM routing group like `group/glm` when configured). On macOS, the `ZCode.app` bundle path is detected automatically.
 4. Once Antigravity reloads, verify live health by calling the MCP tool `orchestrator_status` and confirming `version: "1.5.0"`.
 
 ---

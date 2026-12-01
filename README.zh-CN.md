@@ -51,7 +51,7 @@ node install.mjs
 | 场景 | 自动交给谁 | 说明 |
 | :--- | :--- | :--- |
 | **问答 / 读代码 / 文档配置微调 / 30 行内单文件小改** | **Antigravity 主控（Gemini 4 Neon）** | 严格限定小改动直接完成，不再顺手把多文件需求或大段测试留在主控里自己硬写 |
-| **常规功能开发 / 修 Bug / 写单元测试（≥ 2 个文件或 > 30 行）** | **DeepSeek Harness + ZCode 双主力（`dsh_run` / `zcode_run`）** | 两个都是默认主力，可以任选一个，也可以拆开并行：DSH 走 3 路 ACP 并发池，ZCode 走 3 路 `app-server` 并发池（支持 1M 上下文的 GLM-5.4 / Step-5 或你本机配置的模型）。简单修 Bug、样板代码和单测用 `low` 提速，默认 `high` 处理多文件复杂功能，整仓大改再用 `max`；拆成 2～4 条独立轨道时，直接分到两个池子里跑。 |
+| **常规功能开发 / 修 Bug / 写单元测试（≥ 2 个文件或 > 30 行）** | **DeepSeek Harness + ZCode 双主力（`dsh_run` / `zcode_run`）** | 两个都是默认主力，可以任选一个，也可以拆开并行：DSH 走 3 路 ACP 并发池，ZCode 走 3 路 `app-server` 并发池（1M 上下文 GLM 模型，优先走 GLM 路由组如 `group/glm` 或本机默认模型）。简单修 Bug、样板代码和单测用 `low` 提速，默认 `high` 处理多文件复杂功能，整仓大改再用 `max`；拆成 2～4 条独立轨道时，直接分到两个池子里跑。 |
 | **初版前端美学设计 / 复杂多文件重构** | **Antigravity 内建 Claude Opus 5.5** | 遇到初版视觉设计会先一句话问你要不要切 Opus 5.5（审美更好）；如果 Opus 没额度就由 Gemini 4 Neon 接手，视觉定型后的常规增补交给 DSH 或 ZCode 省额度 |
 | **日常代码复查 / 跨文件排错 / 生图修图** | **Codex Sol（`gpt-6.2-sol`）** | 日常主力；生图/修图/透明背景抠图优先走 **ChatGPT 内置 `image_gen`**（无需额外 `OPENAI_API_KEY`），支持传本地参考图 `images`；DSH / ZCode 都忙或没额度时也能兜底编码 |
 | **极难算法 / 深层并发死锁 / 连卡 2 次** | **Codex Astra（`gpt-6.2-astra`）** | 严格控频，只在真正攻不下的硬骨头上单次只读诊断，不浪费在日常小活上；落地和后续复查交回 DSH / ZCode / Sol |
@@ -76,7 +76,7 @@ node install.mjs
 - **外部后端按需安装（只装其中一个也能正常运行，不会报错卡死）**：
   - **Codex CLI**（登录 ChatGPT 账号）→ 解锁 `gpt-6.2-sol`、`gpt-6.2-astra`、`codex_review` 和 ChatGPT 生图/修图。
   - **DeepSeek Harness（`dsh`）** → 解锁 3 路并发编码池；**支持任意官方模型名（如 `deepseek-flash` / `deepseek-v4-pro`）或第三方路由组名（如 `auto/deepseek-v4.1-flash`）**，默认直接沿用你在 DSH 里选好的模型，也能自动做跨名称映射。
-  - **ZCode（`zcode`）** → 解锁 3 路 `app-server` 并发编码池（`zcode_run`），支持 1M 上下文的 GLM-5.4 / Step-5 和你本机配置的模型；装在 PATH 里即可，macOS 上也会自动从 `/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs` 找。
+  - **ZCode（`zcode`）** → 解锁 3 路 `app-server` 并发编码池（`zcode_run`），支持 1M 上下文 GLM 模型（优先使用 GLM 路由组如 `group/glm` 或你本机配置的默认模型）；装在 PATH 里即可，macOS 上也会自动从 `/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs` 找。
 
 ---
 
