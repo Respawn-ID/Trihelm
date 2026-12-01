@@ -234,7 +234,7 @@ export class TelemetryStore {
     const day = localDateKey(now);
     // Dispatch routing is based only on what the caller asked for. A successful
     // response can legitimately report a different concrete model (for example
-    // ZCode's default route resolving to provider "magpie"). Keep the dispatch
+    // ZCode's default route resolving to a specific provider). Keep the dispatch
     // key stable so a recovery can clear the cooldown that blocked the retry.
     const dispatchKey = resolveModelKey(tool, args, null);
     const key = resolveModelKey(tool, args, result);

@@ -234,9 +234,9 @@ test("resolveZcodeModelOption inherits defaults and matches exact, routing-prefi
       providerLabel: "Group",
     },
     {
-      ref: { providerId: "autoclaw-cn", modelId: "zai_glm-5.4" },
-      label: "AutoClaw GLM",
-      providerLabel: "AutoClaw CN",
+      ref: { providerId: "custom-cn", modelId: "zai_glm-5" },
+      label: "Custom CN GLM",
+      providerLabel: "Custom CN",
     },
   ];
   const literalModel = resolveZcodeModelOption(slashCatalog, null, "group/glm");
@@ -245,12 +245,12 @@ test("resolveZcodeModelOption inherits defaults and matches exact, routing-prefi
   const literalFull = resolveZcodeModelOption(
     slashCatalog,
     null,
-    "autoclaw-cn/zai_glm-5.4"
+    "custom-cn/zai_glm-5"
   );
   assert.equal(literalFull.matched, true);
   assert.deepEqual(literalFull.ref, {
-    providerId: "autoclaw-cn",
-    modelId: "zai_glm-5.4",
+    providerId: "custom-cn",
+    modelId: "zai_glm-5",
   });
 
   // 11. An explicit provider with no model cannot match an unrelated default
@@ -717,7 +717,7 @@ test("verdict.mjs, errors.mjs, output.mjs, and telemetry.mjs support zcode_run s
       args: {},
       ok: true,
       now: t0 + 4_000,
-      result: { provider: "magpie", model: "group/glm" },
+      result: { provider: "custom-router", model: "group/glm" },
     });
     assert.equal(
       store.checkCooldown("zcode_run", {}, t0 + 4_001).blocked,
@@ -727,7 +727,7 @@ test("verdict.mjs, errors.mjs, output.mjs, and telemetry.mjs support zcode_run s
     assert.equal(
       store.checkCooldown(
         "zcode_run",
-        { provider: "magpie", model: "group/glm" },
+        { provider: "custom-router", model: "group/glm" },
         t0 + 4_001
       ).blocked,
       false,

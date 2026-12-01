@@ -256,7 +256,7 @@ export function resolveZcodeModelOption(
   );
 
   // Literal catalog model IDs may themselves contain "/" (for example
-  // "group/glm" or "autoclaw-cn/zai_glm-5.4"). Resolve exact catalog
+  // "group/glm" or "vendor/glm-model"). Resolve exact catalog
   // modelId / providerId+modelId matches before treating the first slash as a
   // provider separator.
   if (reqModel.includes("/") && entries.length > 0) {
