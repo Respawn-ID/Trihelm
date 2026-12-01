@@ -1,0 +1,130 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../..");
+const INSTALL_SCRIPT = path.join(REPO_ROOT, "install.mjs");
+
+function makeTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+test("install.mjs wires --zcode-bin and --zcode-concurrency into mcp_config.json env", () => {
+  const sandbox = makeTempDir("trihelm-zcode-install-");
+  try {
+    const pluginDir = path.join(sandbox, "plugins", "codex-dsh-orchestrator");
+    const mcpConfig = path.join(sandbox, "mcp_config.json");
+    const fakeCodex = path.join(sandbox, "fake-codex");
+    const fakeZcode = path.join(sandbox, "bin", "zcode.cjs");
+    const builtinConfig = path.join(sandbox, "bin", "provider", "zcode-builtin.json");
+    fs.mkdirSync(path.dirname(fakeZcode), { recursive: true });
+    fs.mkdirSync(path.dirname(builtinConfig), { recursive: true });
+    fs.writeFileSync(fakeCodex, "#!/bin/sh\n", { mode: 0o755 });
+    fs.writeFileSync(fakeZcode, "// fake zcode bundle\n", "utf8");
+    fs.writeFileSync(builtinConfig, "{}\n", "utf8");
+
+    fs.writeFileSync(
+      mcpConfig,
+      JSON.stringify({ mcpServers: { "existing-server": { command: "echo", args: ["hi"] } } }, null, 2),
+      "utf8"
+    );
+
+    // Dry-run surfaces ZCode detection without touching disk
+    const dryOut = execFileSync(
+      process.execPath,
+      [
+        INSTALL_SCRIPT,
+        "--dry-run",
+        "--skip-npm",
+        "--plugin-dir",
+        pluginDir,
+        "--mcp-config",
+        mcpConfig,
+        "--zcode-bin",
+        fakeZcode,
+        "--zcode-concurrency",
+        "5",
+      ],
+      { encoding: "utf8" }
+    );
+    assert.match(dryOut, /ZCode CLI\s+:\s+FOUND/);
+    assert.match(dryOut, /ZCODE_MAX_CONCURRENCY": "5"/);
+    assert.equal(fs.existsSync(pluginDir), false);
+
+    execFileSync(
+      process.execPath,
+      [
+        INSTALL_SCRIPT,
+        "--skip-npm",
+        "--plugin-dir",
+        pluginDir,
+        "--mcp-config",
+        mcpConfig,
+        "--codex-bin",
+        fakeCodex,
+        "--dsh-concurrency",
+        "4",
+        "--zcode-bin",
+        fakeZcode,
+        "--zcode-concurrency",
+        "5",
+      ],
+      { encoding: "utf8" }
+    );
+
+    const merged = JSON.parse(fs.readFileSync(mcpConfig, "utf8"));
+    assert.deepEqual(merged.mcpServers["existing-server"], { command: "echo", args: ["hi"] });
+    const entry = merged.mcpServers["codex-dsh-orchestrator"];
+    assert.ok(entry);
+    assert.equal(entry.args[0], path.join(pluginDir, "server", "index.mjs"));
+    assert.equal(entry.env.CODEX_BIN, fakeCodex);
+    assert.equal(entry.env.DSH_MAX_CONCURRENCY, "4");
+    assert.equal(entry.env.ZCODE_BIN, fakeZcode);
+    assert.equal(entry.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, builtinConfig);
+    assert.equal(entry.env.ZCODE_MAX_CONCURRENCY, "5");
+
+    // Uninstall still preserves unrelated MCP servers
+    execFileSync(
+      process.execPath,
+      [INSTALL_SCRIPT, "--uninstall", "--plugin-dir", pluginDir, "--mcp-config", mcpConfig],
+      { encoding: "utf8" }
+    );
+    const afterUninstall = JSON.parse(fs.readFileSync(mcpConfig, "utf8"));
+    assert.deepEqual(afterUninstall.mcpServers["existing-server"], { command: "echo", args: ["hi"] });
+    assert.equal(afterUninstall.mcpServers["codex-dsh-orchestrator"], undefined);
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("install.mjs auto-detects ZCode from ZCODE_BIN and omits builtin config when absent", () => {
+  const sandbox = makeTempDir("trihelm-zcode-install-env-");
+  try {
+    const pluginDir = path.join(sandbox, "plugins", "codex-dsh-orchestrator");
+    const mcpConfig = path.join(sandbox, "mcp_config.json");
+    const fakeZcode = path.join(sandbox, "zcode-native");
+    fs.writeFileSync(fakeZcode, "#!/bin/sh\n", { mode: 0o755 });
+
+    execFileSync(
+      process.execPath,
+      [INSTALL_SCRIPT, "--skip-npm", "--plugin-dir", pluginDir, "--mcp-config", mcpConfig],
+      {
+        encoding: "utf8",
+        env: { ...process.env, ZCODE_BIN: fakeZcode },
+      }
+    );
+
+    const merged = JSON.parse(fs.readFileSync(mcpConfig, "utf8"));
+    const entry = merged.mcpServers["codex-dsh-orchestrator"];
+    assert.equal(entry.env.ZCODE_BIN, fakeZcode);
+    assert.equal(entry.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, undefined);
+    assert.equal(entry.env.ZCODE_MAX_CONCURRENCY, undefined);
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

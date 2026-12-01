@@ -118,7 +118,7 @@ export function prepareVerdictArgs(backend, args) {
     };
   }
 
-  if (backend === "dsh") {
+  if (backend === "dsh" || backend === "zcode") {
     if (args.sessionId) {
       throw new Error(
         "verdictMode requires a fresh verifier context: do not pass `sessionId` when `verdictMode: true`."

@@ -48,21 +48,34 @@ export function resolveModelKey(tool, args = {}, result = null) {
     ? "codex"
     : tool?.startsWith("dsh_")
       ? "dsh"
-      : "orchestrator";
-  const rawModel =
-    args?.model ||
-    result?.model ||
-    (backend === "dsh" ? process.env.DSH_DEFAULT_MODEL || "" : "");
+      : tool?.startsWith("zcode_")
+        ? "zcode"
+        : "orchestrator";
+  const envModel =
+    backend === "dsh"
+      ? process.env.DSH_DEFAULT_MODEL || ""
+      : backend === "zcode"
+        ? process.env.ZCODE_DEFAULT_MODEL || ""
+        : "";
+  const rawModel = args?.model || result?.model || envModel;
   const model =
     rawModel ||
-    (backend === "dsh" ? "default-dsh" : backend === "codex" ? "default-codex" : "default");
+    (backend === "dsh"
+      ? "default-dsh"
+      : backend === "zcode"
+        ? "default-zcode"
+        : backend === "codex"
+          ? "default-codex"
+          : "default");
 
-  if (backend === "dsh") {
-    const provider = String(
-      args?.provider || result?.provider || process.env.DSH_DEFAULT_PROVIDER || ""
-    ).trim();
+  if (backend === "dsh" || backend === "zcode") {
+    const envProvider =
+      backend === "dsh"
+        ? process.env.DSH_DEFAULT_PROVIDER || ""
+        : process.env.ZCODE_DEFAULT_PROVIDER || "";
+    const provider = String(args?.provider || result?.provider || envProvider || "").trim();
     if (provider) {
-      return `dsh:${provider}/${String(model)}`;
+      return `${backend}:${provider}/${String(model)}`;
     }
   }
 

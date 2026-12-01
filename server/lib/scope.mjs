@@ -470,6 +470,43 @@ export function auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig) {
   };
 }
 
+/**
+ * Evaluates one or more extracted target paths against a resolved scope config.
+ * Arguments are intentionally order-tolerant: callers may pass
+ * `(scopeConfig, paths, cwd)` or `(paths, scopeConfig, cwd)`.
+ */
+export function evaluatePathsAgainstScope(scopeConfig, paths, cwd = null) {
+  if (!scopeConfig || typeof scopeConfig.checkPath !== "function") {
+    if (scopeConfig && typeof scopeConfig.checkPath !== "function" && paths?.checkPath) {
+      const swappedConfig = paths;
+      paths = scopeConfig;
+      scopeConfig = swappedConfig;
+    }
+  }
+  if (!scopeConfig || typeof scopeConfig.checkPath !== "function") {
+    return { allowed: true, violations: [] };
+  }
+
+  const list = Array.isArray(paths) ? paths : paths ? [paths] : [];
+  const violations = [];
+  for (const targetPath of list) {
+    const check = scopeConfig.checkPath(targetPath, cwd);
+    if (!check.allowed) violations.push(check);
+  }
+
+  if (violations.length === 0) {
+    return { allowed: true, violations: [] };
+  }
+  const first = violations[0];
+  return {
+    allowed: false,
+    violations,
+    path: first.path,
+    reason: first.reason,
+    matchedRule: first.matchedRule,
+  };
+}
+
 export function extractPathsFromToolCall(toolCall, cwd) {
   const found = new Set();
   const add = (val) => {

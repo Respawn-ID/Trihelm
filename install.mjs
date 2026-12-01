@@ -15,7 +15,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildRuntimePath, findInPath, resolveCodexBin, resolveDshBin } from "./server/lib/paths.mjs";
+import {
+  buildRuntimePath,
+  findInPath,
+  resolveCodexBin,
+  resolveDshBin,
+  resolveZcodeBin,
+  resolveZcodeBuiltinConfig,
+} from "./server/lib/paths.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ID = "codex-dsh-orchestrator";
@@ -35,6 +42,8 @@ function parseArgs(argv) {
     codexBin: null,
     dshBin: null,
     dshConcurrency: null,
+    zcodeBin: null,
+    zcodeConcurrency: null,
     nodeBin:
       findInPath(process.platform === "win32" ? ["node.exe", "node"] : ["node"]) ||
       process.execPath,
@@ -52,6 +61,8 @@ function parseArgs(argv) {
     else if (a === "--codex-bin" && argv[i + 1]) opts.codexBin = argv[++i];
     else if (a === "--dsh-bin" && argv[i + 1]) opts.dshBin = argv[++i];
     else if (a === "--dsh-concurrency" && argv[i + 1]) opts.dshConcurrency = argv[++i];
+    else if (a === "--zcode-bin" && argv[i + 1]) opts.zcodeBin = argv[++i];
+    else if (a === "--zcode-concurrency" && argv[i + 1]) opts.zcodeConcurrency = argv[++i];
     else if (a === "--node-bin" && argv[i + 1]) opts.nodeBin = argv[++i];
     else if (a === "-h" || a === "--help") {
       printHelp();
@@ -79,6 +90,8 @@ Options:
   --codex-bin <path>       Explicit path to local Codex CLI binary
   --dsh-bin <path>         Explicit path to local DeepSeek Harness (dsh) CLI binary
   --dsh-concurrency <1-6>  Override DSH_MAX_CONCURRENCY (default: 3)
+  --zcode-bin <path>       Explicit path to local ZCode CLI/app-server binary (e.g. zcode.cjs)
+  --zcode-concurrency <1-6> Override ZCODE_MAX_CONCURRENCY (default: 3)
   --node-bin <path>        Override Node.js executable path written into mcp_config.json
   -h, --help               Show this help message
 `);
@@ -150,8 +163,16 @@ function install(opts) {
 
   const resolvedCodex = opts.codexBin || resolveCodexBin();
   const resolvedDsh = opts.dshBin || resolveDshBin();
+  const resolvedZcode = opts.zcodeBin || resolveZcodeBin();
   const codexFound = isFile(resolvedCodex);
   const dshFound = isFile(resolvedDsh);
+  const zcodeFound = isFile(resolvedZcode);
+  const resolvedZcodeBuiltin = zcodeFound
+    ? resolveZcodeBuiltinConfig(resolvedZcode)
+    : opts.zcodeBin
+      ? resolveZcodeBuiltinConfig(opts.zcodeBin)
+      : null;
+  const zcodeBuiltinFound = isFile(resolvedZcodeBuiltin);
 
   const serverEntry = path.join(opts.pluginDir, "server", "index.mjs");
   const envBlock = {
@@ -160,12 +181,18 @@ function install(opts) {
         path.dirname(opts.nodeBin),
         codexFound ? path.dirname(resolvedCodex) : null,
         dshFound ? path.dirname(resolvedDsh) : null,
+        zcodeFound ? path.dirname(resolvedZcode) : null,
       ].filter(Boolean),
     }),
   };
   if (codexFound || opts.codexBin) envBlock.CODEX_BIN = resolvedCodex;
   if (dshFound || opts.dshBin) envBlock.DSH_BIN = resolvedDsh;
   if (opts.dshConcurrency) envBlock.DSH_MAX_CONCURRENCY = String(opts.dshConcurrency);
+  if (zcodeFound || opts.zcodeBin) envBlock.ZCODE_BIN = resolvedZcode;
+  if (zcodeBuiltinFound) {
+    envBlock.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = resolvedZcodeBuiltin;
+  }
+  if (opts.zcodeConcurrency) envBlock.ZCODE_MAX_CONCURRENCY = String(opts.zcodeConcurrency);
 
   const mcpEntry = {
     command: opts.nodeBin,
@@ -180,6 +207,10 @@ function install(opts) {
   console.log(`  Node.js     : ${opts.nodeBin} (v${process.versions.node})`);
   console.log(`  Codex CLI   : ${codexFound ? `FOUND (${resolvedCodex})` : `not found (${resolvedCodex}) — optional, install Codex CLI for Sol/Astra/image_gen`}`);
   console.log(`  DSH CLI     : ${dshFound ? `FOUND (${resolvedDsh})` : `not found (${resolvedDsh}) — optional, install DeepSeek Harness for pooled DSH`}`);
+  console.log(`  ZCode CLI   : ${zcodeFound ? `FOUND (${resolvedZcode})` : `not found (${resolvedZcode}) — optional, install ZCode for pooled app-server`}`);
+  if (zcodeBuiltinFound) {
+    console.log(`  ZCode cfg   : FOUND (${resolvedZcodeBuiltin})`);
+  }
 
   if (opts.dryRun) {
     console.log(`\n[dry-run] Planned mcpServers["${PLUGIN_ID}"]:`);
@@ -220,13 +251,16 @@ function install(opts) {
   console.log(`[3/3] Registered "${PLUGIN_ID}" in ${opts.mcpConfig}`);
 
   console.log(`\nDone! Next steps:`);
-  console.log(`  1. Restart Antigravity (or reload MCP servers) to activate Trihelm v1.3.0.`);
+  console.log(`  1. Restart Antigravity (or reload MCP servers) to activate Trihelm v1.5.0.`);
   console.log(`  2. Verify inside Antigravity by asking: "检查编排器状态" (runs orchestrator_status).`);
   if (!codexFound) {
     console.log(`  - Optional: install Codex CLI and sign in to enable GPT-6.2 Sol/Astra & ChatGPT image_gen.`);
   }
   if (!dshFound) {
     console.log(`  - Optional: install DeepSeek Harness to enable the 3-worker DSH ACP coding pool.`);
+  }
+  if (!zcodeFound) {
+    console.log(`  - Optional: install ZCode to enable the 3-worker ZCode app-server coding pool.`);
   }
 }
 
