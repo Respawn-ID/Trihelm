@@ -244,9 +244,14 @@ export function resolveZcodeSpawnSpec(
     return { command: nodeBin, args: [bin, ...appServerArgs] };
   }
   if (platform === "win32" && /\.(?:cmd|bat)$/i.test(String(bin))) {
+    // cmd.exe needs the executable path quoted as part of a command string,
+    // otherwise a .cmd/.bat living under a directory with spaces is split into
+    // separate tokens. windowsVerbatimArguments prevents Node from applying an
+    // additional round of Windows quoting that would break cmd /s /c.
     return {
       command: process.env.ComSpec || "cmd.exe",
-      args: ["/d", "/s", "/c", bin, ...appServerArgs],
+      args: ["/d", "/s", "/c", `"${bin}" app-server --stdio`],
+      windowsVerbatimArguments: true,
     };
   }
   return { command: bin, args: appServerArgs };

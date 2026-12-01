@@ -169,13 +169,29 @@ test("paths.mjs builds ZCode app-server spawn specs for JS bundles and native bi
     }).command,
     process.env.ComSpec || "cmd.exe"
   );
-  assert.deepEqual(
-    resolveZcodeSpawnSpec("C:\\Tools\\zcode.bat", {
-      platform: "win32",
-      nodeBin: "/node",
-    }).args,
-    ["/d", "/s", "/c", "C:\\Tools\\zcode.bat", "app-server", "--stdio"]
-  );
+  const quotedBat = resolveZcodeSpawnSpec("C:\\Tools\\zcode.bat", {
+    platform: "win32",
+    nodeBin: "/node",
+  });
+  assert.deepEqual(quotedBat.args, [
+    "/d",
+    "/s",
+    "/c",
+    '"C:\\Tools\\zcode.bat" app-server --stdio',
+  ]);
+  assert.equal(quotedBat.windowsVerbatimArguments, true);
+
+  const spacedCmd = resolveZcodeSpawnSpec("C:\\Program Files\\Z Code\\zcode.cmd", {
+    platform: "win32",
+  });
+  assert.equal(spacedCmd.command, process.env.ComSpec || "cmd.exe");
+  assert.deepEqual(spacedCmd.args, [
+    "/d",
+    "/s",
+    "/c",
+    '"C:\\Program Files\\Z Code\\zcode.cmd" app-server --stdio',
+  ]);
+  assert.equal(spacedCmd.windowsVerbatimArguments, true);
   assert.deepEqual(resolveZcodeSpawnSpec(null, { nodeBin: "/node" }), {
     command: "zcode",
     args: ["app-server", "--stdio"],

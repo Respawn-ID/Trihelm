@@ -467,6 +467,11 @@ async function runTurn(session, content, turn) {
     completeTurn(session, [{ type: "text", text: `SLOW_DONE:${session.id}` }], {}, turn);
     return;
   }
+  if (text.includes("PREACK_STALE_TURN")) {
+    await delay(80);
+    completeTurn(session, [{ type: "text", text: "PREACK_DONE" }], {}, turn);
+    return;
+  }
   if (text.includes("CLEAN_STOP_TURN")) {
     await new Promise((resolve) => {
       session.cleanStopResolver = resolve;
@@ -621,6 +626,18 @@ rl.on("line", (line) => {
       sessions.delete(session.id);
       session.id = requested;
       sessions.set(session.id, session);
+    } else {
+      // Resume may reload the effective tool policy for a cached session.
+      if (Object.prototype.hasOwnProperty.call(params, "toolDenylist")) {
+        session.toolDenylist = Array.isArray(params.toolDenylist)
+          ? [...params.toolDenylist]
+          : null;
+      }
+      if (Object.prototype.hasOwnProperty.call(params, "toolAllowlist")) {
+        session.toolAllowlist = Array.isArray(params.toolAllowlist)
+          ? [...params.toolAllowlist]
+          : null;
+      }
     }
     const finishResume = () => reply(msg.id, snapshot(session));
     if (requested.startsWith("slow-resume-")) {
@@ -633,6 +650,16 @@ rl.on("line", (line) => {
 
   if (msg.method === "session/subscribe") {
     reply(msg.id, { subscribed: true });
+    return;
+  }
+
+  if (msg.method === "session/read") {
+    const session = sessions.get(params.sessionId);
+    if (!session) {
+      replyError(msg.id, -32004, `unknown session '${params.sessionId}'`);
+      return;
+    }
+    reply(msg.id, snapshot(session));
     return;
   }
 
@@ -703,18 +730,36 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "session/send") {
+    // Match real zcode.cjs' strict schema: session/send only accepts
+    // toolDenylist. Sending toolAllowlist here is an invalid-params error.
+    const allowedSendKeys = new Set(["sessionId", "content", "toolDenylist"]);
+    const unknownKeys = Object.keys(params).filter((key) => !allowedSendKeys.has(key));
+    if (unknownKeys.length > 0) {
+      replyError(
+        msg.id,
+        -32602,
+        `session/send does not support parameter(s): ${unknownKeys.join(", ")}`
+      );
+      return;
+    }
     const session = sessions.get(params.sessionId);
     if (!session) {
       replyError(msg.id, -32004, `unknown session '${params.sessionId}'`);
       return;
     }
+    if (String(params.content || "").includes("PREACK_STALE_TURN")) {
+      // Deliberately emit a stale terminal event before the send response.
+      notify("state.updated", {
+        sessionId: session.id,
+        revision: session.revision,
+        reason: "prompt_completed",
+      });
+    }
     session.stopped = false;
     session.sendToolDenylist = Array.isArray(params.toolDenylist)
       ? [...params.toolDenylist]
       : null;
-    session.sendToolAllowlist = Array.isArray(params.toolAllowlist)
-      ? [...params.toolAllowlist]
-      : null;
+    session.sendToolAllowlist = null;
     const turn = { turnId: `turn-${++session.turnSeq}` };
     session.currentTurnId = turn.turnId;
     reply(msg.id, {

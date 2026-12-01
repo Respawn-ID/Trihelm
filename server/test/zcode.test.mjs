@@ -118,10 +118,9 @@ test("zcode-pool.mjs exposes ZCode path resolvers and app-server spawn specs", (
       "/d",
       "/s",
       "/c",
-      "C:\\Tools\\zcode.cmd",
-      "app-server",
-      "--stdio",
+      '"C:\\Tools\\zcode.cmd" app-server --stdio',
     ]);
+    assert.equal(cmdSpec.windowsVerbatimArguments, true);
     assert.deepEqual(
       resolveZcodeSpawnSpec("C:\\Tools\\zcode.cjs", {
         nodeBin: "/node",
@@ -378,11 +377,13 @@ test("ZcodeAppServerPool answers server callbacks and enforces read_only permiss
     assert.equal(payload.unknownError.code, -32601);
     assert.match(payload.unknownError.message, /Unsupported headless client callback/);
 
-    // session/create AND session/send must carry the strict read-only allowlist
-    // and mutating denylist.
+    // session/create carries the strict read-only allowlist + mutating
+    // denylist. session/send must only carry toolDenylist because real
+    // zcode.cjs rejects toolAllowlist on that method.
     assert.deepEqual(payload.createDenylist, ZCODE_MUTATING_DENYLIST);
     assert.deepEqual(payload.createAllowlist, ZCODE_READ_ONLY_ALLOWLIST);
     assert.deepEqual(payload.sendDenylist, ZCODE_MUTATING_DENYLIST);
+    assert.equal(payload.sendAllowlist, null);
     assert.equal(payload.createMode, "build");
     assert.deepEqual(payload.protocolViolations, []);
     assert.equal(res.deniedActions.length, 0);
@@ -1476,11 +1477,18 @@ test("mock ZCode fixture rejects jsonrpc fields and validates callback response 
     });
     assert.ok(create.result?.session?.sessionId);
 
+    const rejected = await rpc("send-invalid-allowlist", "session/send", {
+      sessionId: create.result.session.sessionId,
+      content: "CALLBACKS",
+      toolAllowlist: ["Read", "Write", "Bash"],
+    });
+    assert.equal(rejected.error.code, -32602);
+    assert.match(rejected.error.message, /toolAllowlist/i);
+
     const send = await rpc("send-1", "session/send", {
       sessionId: create.result.session.sessionId,
       content: "CALLBACKS",
       toolDenylist: ["Bash"],
-      toolAllowlist: ["Read", "Write", "Bash"],
     });
     assert.equal(send.result.accepted, true);
     await completed;
@@ -1503,7 +1511,7 @@ test("mock ZCode fixture rejects jsonrpc fields and validates callback response 
     assert.deepEqual(callbacks.createDenylist, ["Write"]);
     assert.deepEqual(callbacks.sendDenylist, ["Bash"]);
     assert.deepEqual(callbacks.createAllowlist, ["Read", "Write", "Bash"]);
-    assert.deepEqual(callbacks.sendAllowlist, ["Read", "Write", "Bash"]);
+    assert.equal(callbacks.sendAllowlist, null);
     assert.equal(callbacks.write.decision, "deny");
     assert.match(callbacks.write.reason, /mock backend enforced toolDenylist/i);
     assert.equal(callbacks.bash.decision, "deny");
@@ -1540,5 +1548,183 @@ test("a cleanly confirmed session/stop preserves the worker and its session affi
   } finally {
     pool.dispose();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ZCode synthetic stdout/readline EPIPE errors are handled without crashing", async () => {
+  const tmpDir = makeTempDir("trihelm-zcode-synthetic-epipe-");
+  const pool = createPool(MOCK_ZCODE, tmpDir, { maxConcurrency: 1 });
+  try {
+    const slot = pool.createSlot();
+    await slot.client.ensureStarted();
+    const proc = slot.client.proc;
+    assert.doesNotThrow(() => {
+      proc.stdout.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+    });
+    assert.equal(slot.client.proc, null);
+
+    await slot.client.ensureStarted();
+    const reader = slot.client.rl;
+    assert.doesNotThrow(() => {
+      reader.emit("error", Object.assign(new Error("readline EPIPE"), { code: "EPIPE" }));
+    });
+    assert.equal(slot.client.proc, null);
+    // Give any stray uncaught EventEmitter error a chance to fail the runner.
+    await delay(50);
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ZCode buffers pre-ack state.updated and never resolves runPrompt before session/send is accepted", async () => {
+  const tmpDir = makeTempDir("trihelm-zcode-preack-buffer-");
+  const pool = createPool(MOCK_ZCODE, tmpDir, { maxConcurrency: 1 });
+  try {
+    const started = Date.now();
+    const res = await pool.runPrompt({ prompt: "PREACK_STALE_TURN", cwd: tmpDir });
+    assert.match(res.response, /PREACK_DONE/);
+    assert.ok(
+      Date.now() - started >= 60,
+      "the stale pre-ack terminal event must not settle the turn early"
+    );
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ZCode waiter handoff restores session ownership before resolving a third acquireSlot", async () => {
+  const tmpDir = makeTempDir("trihelm-zcode-waiter-owner-");
+  const pool = createPool(MOCK_ZCODE, tmpDir, { maxConcurrency: 2 });
+  const sessionId = "session-single-owner";
+  try {
+    const first = await pool.acquireSlot(sessionId);
+    assert.equal(pool.pendingSessions.get(sessionId), first.id);
+
+    const secondPromise = pool.acquireSlot(sessionId);
+    await delay(0);
+    assert.equal(pool.getPoolStats().queuedWaiters, 1);
+
+    // Simulate the bound worker failing while the second caller is queued.
+    pool.handleWorkerExit(first.id);
+    assert.equal(pool.pendingSessions.has(sessionId), false);
+    assert.equal(pool.sessionToWorker.has(sessionId), false);
+
+    pool.releaseSlot(first);
+    const second = await secondPromise;
+    assert.equal(second.id, first.id);
+    assert.equal(pool.pendingSessions.get(sessionId), first.id);
+
+    const thirdPromise = pool.acquireSlot(sessionId);
+    await delay(0);
+    assert.equal(pool.getPoolStats().queuedWaiters, 1);
+    assert.equal(pool.slots.size, 1, "the third caller must not bind a second slot");
+
+    pool.releaseSlot(second);
+    const third = await thirdPromise;
+    assert.equal(third.id, first.id);
+    pool.releaseSlot(third);
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ZCode reloads a cached allow_all session with the read_only allowlist on session/resume", async () => {
+  const tmpDir = makeTempDir("trihelm-zcode-policy-reload-");
+  const pool = createPool(MOCK_ZCODE, tmpDir, { maxConcurrency: 1 });
+  try {
+    const allowed = await pool.runPrompt({
+      prompt: "CALLBACKS",
+      cwd: tmpDir,
+      permissionPolicy: "allow_all",
+      allowSensitiveFiles: true,
+    });
+    const allowedPayload = JSON.parse(allowed.response.slice("CALLBACKS_RESULT:".length));
+    assert.equal(allowedPayload.createAllowlist, null);
+
+    const restricted = await pool.runPrompt({
+      prompt: "CALLBACKS",
+      cwd: tmpDir,
+      sessionId: allowed.sessionId,
+      permissionPolicy: "read_only",
+    });
+    const restrictedPayload = JSON.parse(
+      restricted.response.slice("CALLBACKS_RESULT:".length)
+    );
+    assert.equal(restricted.mode, "build");
+    assert.deepEqual(restrictedPayload.createAllowlist, ZCODE_READ_ONLY_ALLOWLIST);
+    assert.deepEqual(restrictedPayload.createDenylist, ZCODE_MUTATING_DENYLIST);
+    assert.equal(restrictedPayload.sendAllowlist, null);
+    assert.deepEqual(restrictedPayload.sendDenylist, ZCODE_MUTATING_DENYLIST);
+    assert.equal(restrictedPayload.write.decision, "deny");
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ZCode reads back session mode when setMode omits it before a restrictive turn", async () => {
+  const tmpDir = makeTempDir("trihelm-zcode-mode-readback-");
+  const pool = createPool(MOCK_ZCODE, tmpDir, { maxConcurrency: 1 });
+  try {
+    const seed = await pool.runPrompt({
+      prompt: "MODE_SEED_YOLO",
+      cwd: tmpDir,
+      permissionPolicy: "allow_all",
+      allowSensitiveFiles: true,
+    });
+    const workerId = pool.sessionToWorker.get(seed.sessionId);
+    const slot = pool.slots.get(workerId);
+    assert.ok(slot);
+    const originalRequest = slot.client.request.bind(slot.client);
+    let readBackCalled = false;
+    slot.client.request = (method, params, timeoutMs, signal) => {
+      if (method === "session/setMode") {
+        // Apply the mode in the backend, but acknowledge without echoing it.
+        return originalRequest(method, params, timeoutMs, signal).then(() => ({}));
+      }
+      if (method === "session/read") {
+        readBackCalled = true;
+      }
+      return originalRequest(method, params, timeoutMs, signal);
+    };
+    try {
+      const restricted = await pool.runPrompt({
+        prompt: "MODE_READBACK_TURN",
+        cwd: tmpDir,
+        sessionId: seed.sessionId,
+        permissionPolicy: "read_only",
+      });
+      assert.equal(readBackCalled, true);
+      assert.equal(restricted.mode, "build");
+      assert.match(restricted.response, /mode=build/);
+    } finally {
+      slot.client.request = originalRequest;
+    }
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("scope.mjs resolves dangling symlinks and flags outside-workspace escapes", () => {
+  const tmp = makeTempDir("trihelm-scope-dangling-");
+  try {
+    const workspace = path.join(tmp, "workspace");
+    fs.mkdirSync(workspace, { recursive: true });
+    const danglingTarget = path.join(tmp, "outside", "not-created");
+    fs.symlinkSync(danglingTarget, path.join(workspace, "dangling-out"), "dir");
+
+    const rel = normalizeRelPath("dangling-out/new.js", workspace);
+    assert.match(rel, /^\.\.\//);
+
+    const scope = resolveScopeConfig({ allowedPaths: ["src/"] });
+    const result = evaluatePathsAgainstScope(scope, ["dangling-out/new.js"], workspace);
+    assert.equal(result.allowed, false);
+    assert.equal(result.reason, "outside_workspace");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

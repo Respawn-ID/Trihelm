@@ -73,8 +73,11 @@ const job = await zcode_run({
   async: true
 });
 
-// 异步任务不会直接返回 sessionId：先等到 job 完成，再从 job_status 的结果里取。
-const completed = await job_status({ jobId: job.jobId, waitSeconds: 0 });
+// 异步任务不会直接返回 sessionId：先等待并确认任务真正完成，再从结果里取 sessionId。
+const completed = await job_status({ jobId: job.jobId, waitSeconds: 30 });
+if (completed.status !== "completed") {
+  throw new Error(`ZCode job ${job.jobId} did not complete: ${completed.status}`);
+}
 const sessionId = completed.result.sessionId;
 
 // 收尾：必须以对象参数释放该 ZCode 会话

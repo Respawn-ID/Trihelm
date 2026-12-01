@@ -38,7 +38,9 @@ function safeRealpath(p) {
  * created below a symlinked directory: the lexical path may appear to be inside
  * the workspace while the eventual write escapes it.
  */
-function canonicalizeTargetPath(absPath) {
+const MAX_SYMLINK_RESOLUTION_DEPTH = 16;
+
+function canonicalizeTargetPath(absPath, depth = 0) {
   let current = path.resolve(absPath);
   const missing = [];
   while (true) {
@@ -46,6 +48,39 @@ function canonicalizeTargetPath(absPath) {
       const real = fs.realpathSync(current);
       return missing.length > 0 ? path.join(real, ...missing.reverse()) : real;
     } catch {
+      // realpathSync also fails for a dangling symlink. Detect that case
+      // explicitly: a symlink component whose destination does not exist can
+      // still escape the workspace once the missing tail is created. Resolve
+      // the link target relative to the link's parent (recursively, bounded)
+      // instead of incorrectly treating the whole path as lexically missing.
+      if (depth < MAX_SYMLINK_RESOLUTION_DEPTH) {
+        let linkStat = null;
+        try {
+          linkStat = fs.lstatSync(current);
+        } catch {}
+        if (linkStat?.isSymbolicLink()) {
+          let linkTarget = null;
+          try {
+            linkTarget = fs.readlinkSync(current);
+          } catch {}
+          if (linkTarget) {
+            // The OS resolves a relative link against the real parent
+            // directory, so canonicalize the parent first (it may itself be a
+            // symlink) before applying a relative link destination.
+            const canonicalParent = canonicalizeTargetPath(
+              path.dirname(current),
+              depth + 1
+            );
+            const resolvedTarget = path.isAbsolute(linkTarget)
+              ? path.normalize(linkTarget)
+              : path.resolve(canonicalParent, linkTarget);
+            const resolvedBase = canonicalizeTargetPath(resolvedTarget, depth + 2);
+            return missing.length > 0
+              ? path.join(resolvedBase, ...missing.reverse())
+              : resolvedBase;
+          }
+        }
+      }
       const parent = path.dirname(current);
       if (parent === current) return path.resolve(absPath);
       missing.push(path.basename(current));
