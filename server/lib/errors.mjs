@@ -41,6 +41,7 @@ export function inferBackendFromTool(toolName) {
   if (!toolName || typeof toolName !== "string") return "unknown";
   if (toolName.startsWith("codex_")) return "codex";
   if (toolName.startsWith("dsh_")) return "dsh";
+  if (toolName.startsWith("zcode_")) return "zcode";
   return "orchestrator";
 }
 

@@ -257,7 +257,7 @@ function isCompletedToolCall(tc) {
  * spilling the full list to disk. Never touches `deniedActions`, `scopeAudit`,
  * or `parsedVerdict`.
  */
-export function compactDshToolCalls(toolCalls = [], { jobsDir } = {}) {
+export function compactDshToolCalls(toolCalls = [], { jobsDir, prefix = "dsh-tool-calls" } = {}) {
   const safeCalls = Array.isArray(toolCalls) ? toolCalls : [];
   if (safeCalls.length <= MAX_INLINE_DSH_TOOL_CALLS) {
     return { toolCalls: safeCalls };
@@ -283,7 +283,7 @@ export function compactDshToolCalls(toolCalls = [], { jobsDir } = {}) {
 
   const spilledPath = writeSpillFile(
     jobsDir,
-    "dsh-tool-calls",
+    prefix,
     JSON.stringify(safeCalls, null, 2),
     "json"
   );
@@ -292,7 +292,7 @@ export function compactDshToolCalls(toolCalls = [], { jobsDir } = {}) {
     return {
       toolCalls: safeCalls,
       toolCallsSpillWarning:
-        "Could not write full DSH toolCalls log to disk; kept all toolCalls inline to avoid losing trace entries.",
+        "Could not write full toolCalls log to disk; kept all toolCalls inline to avoid losing trace entries.",
     };
   }
 
@@ -312,3 +312,6 @@ export function compactDshToolCalls(toolCalls = [], { jobsDir } = {}) {
     toolCallsLogFile: spilledPath,
   };
 }
+
+/** Backend-agnostic alias used by Codex/DSH/ZCode runners. */
+export const compactToolCalls = compactDshToolCalls;

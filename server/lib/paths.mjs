@@ -154,6 +154,93 @@ export function resolveDshBin({
   return firstExisting(fallbacks) || "dsh";
 }
 
+export function resolveZcodeBin({
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+} = {}) {
+  const explicit = env?.ZCODE_BIN?.trim();
+  if (explicit) return explicit;
+
+  const fromPath = findInPath(
+    platform === "win32" ? ["zcode.exe", "zcode.cmd", "zcode"] : ["zcode"],
+    { env, platform }
+  );
+  if (fromPath) return fromPath;
+
+  const macAppCandidates = (appRoot) => [
+    path.join(appRoot, "Contents", "Resources", "glm", "zcode.cjs"),
+    path.join(appRoot, "Contents", "Resources", "glm", "zcode.js"),
+    path.join(appRoot, "Contents", "Resources", "glm", "zcode.mjs"),
+    path.join(appRoot, "Contents", "MacOS", "zcode"),
+  ];
+
+  const fallbacks =
+    platform === "darwin"
+      ? [
+          ...macAppCandidates("/Applications/ZCode.app"),
+          ...macAppCandidates(path.join(homeDir, "Applications", "ZCode.app")),
+          path.join(homeDir, ".local", "bin", "zcode"),
+          "/opt/homebrew/bin/zcode",
+          "/usr/local/bin/zcode",
+        ]
+      : platform === "win32"
+        ? [
+            path.join(
+              env?.LOCALAPPDATA || path.join(homeDir, "AppData", "Local"),
+              "Programs",
+              "ZCode",
+              "resources",
+              "glm",
+              "zcode.cjs"
+            ),
+            path.join(
+              env?.LOCALAPPDATA || path.join(homeDir, "AppData", "Local"),
+              "Programs",
+              "ZCode",
+              "zcode.exe"
+            ),
+            path.join(homeDir, ".local", "bin", "zcode.exe"),
+            path.join(
+              env?.APPDATA || path.join(homeDir, "AppData", "Roaming"),
+              "npm",
+              "zcode.cmd"
+            ),
+          ]
+        : [
+            path.join(homeDir, ".local", "bin", "zcode"),
+            "/usr/local/bin/zcode",
+            "/opt/zcode/zcode",
+            "/opt/ZCode/zcode",
+            path.join(homeDir, ".npm-global", "bin", "zcode"),
+            path.join(homeDir, ".volta", "bin", "zcode"),
+          ];
+
+  return firstExisting(fallbacks) || "zcode";
+}
+
+export function resolveZcodeBuiltinConfig(zcodeBin, { env = process.env } = {}) {
+  const explicit = env?.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE?.trim();
+  if (explicit) return explicit;
+
+  if (!zcodeBin || typeof zcodeBin !== "string") return null;
+  const binDir = path.dirname(zcodeBin);
+  const candidates = [
+    path.join(binDir, "..", "config", "provider", "zcode-builtin.json"),
+    path.join(binDir, "provider", "zcode-builtin.json"),
+  ];
+  return firstExisting(candidates) || null;
+}
+
+export function resolveZcodeSpawnSpec(zcodeBin, { nodeBin = process.execPath } = {}) {
+  const bin = zcodeBin || "zcode";
+  const appServerArgs = ["app-server", "--stdio"];
+  if (/\.(?:cjs|js|mjs)$/i.test(String(bin))) {
+    return { command: nodeBin, args: [bin, ...appServerArgs] };
+  }
+  return { command: bin, args: appServerArgs };
+}
+
 export function buildRuntimePath({
   env = process.env,
   platform = process.platform,

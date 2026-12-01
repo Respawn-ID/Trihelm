@@ -8,6 +8,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { Codex } from "@openai/codex-sdk";
 import { DshAcpPool } from "./lib/dsh-pool.mjs";
+import { ZcodeAppServerPool } from "./lib/zcode-pool.mjs";
 import {
   classifyBackendError,
   createCooldownBlockedError,
@@ -19,7 +20,12 @@ import {
   DEFAULT_INLINE_LIMIT,
   spillLargeOutput,
 } from "./lib/output.mjs";
-import { resolveCodexBin, resolveDshBin } from "./lib/paths.mjs";
+import {
+  resolveCodexBin,
+  resolveDshBin,
+  resolveZcodeBin,
+  resolveZcodeBuiltinConfig,
+} from "./lib/paths.mjs";
 import { auditScopeAfterRun, captureGitSnapshot, resolveScopeConfig } from "./lib/scope.mjs";
 import { TelemetryStore } from "./lib/telemetry.mjs";
 import { parseVerdictResponse, prepareVerdictArgs } from "./lib/verdict.mjs";
@@ -28,10 +34,13 @@ import { worktreeCleanup, worktreeCreate, worktreeList } from "./lib/worktree.mj
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WAIT_JOB_SCRIPT = path.join(__dirname, "wait-job.mjs");
 
-const SERVER_VERSION = "1.4.2";
+const SERVER_VERSION = "1.5.0";
 const CODEX_BIN = resolveCodexBin();
 const DSH_BIN = resolveDshBin();
 const DSH_MAX_CONCURRENCY = Number(process.env.DSH_MAX_CONCURRENCY) || 3;
+const ZCODE_BIN = resolveZcodeBin();
+const ZCODE_BUILTIN_CONFIG = resolveZcodeBuiltinConfig(ZCODE_BIN);
+const ZCODE_MAX_CONCURRENCY = Number(process.env.ZCODE_MAX_CONCURRENCY) || 3;
 const JOBS_DIR =
   process.env.JOBS_DIR ||
   path.join(
@@ -652,7 +661,110 @@ async function runDsh(args, hooks = {}) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Async Job Manager (Immune to 3-minute MCP call ceiling, durable on disk)
+// 3. ZCode App-Server Pool (`zcode app-server --stdio`, NDJSON without jsonrpc)
+// ---------------------------------------------------------------------------
+
+const zcodePool = new ZcodeAppServerPool({
+  zcodeBin: ZCODE_BIN,
+  zcodeBuiltinConfig: ZCODE_BUILTIN_CONFIG,
+  maxConcurrency: ZCODE_MAX_CONCURRENCY,
+  defaultSyncTimeoutMs: DEFAULT_SYNC_TIMEOUT_MS,
+  resolveCwd,
+  resolveTimeoutMs,
+  truncate,
+  log,
+});
+
+function validateZcodeArgs(args) {
+  if (!args?.prompt || typeof args.prompt !== "string") {
+    throw new Error("`prompt` (string) is required.");
+  }
+  resolveCwd(args.cwd);
+  const effectiveArgs = {
+    ...args,
+    prompt: applyAcceptanceToPrompt(args.prompt, args.acceptance),
+  };
+  return prepareVerdictArgs("zcode", effectiveArgs);
+}
+
+async function runZcode(args, hooks = {}) {
+  const verdictPrep = validateZcodeArgs(args);
+  const cwd = resolveCwd(args.cwd);
+  const permissionPolicy = verdictPrep.active
+    ? verdictPrep.permissionPolicy
+    : args.permissionPolicy === "allow_all"
+      ? "allow_all"
+      : "read_only";
+  const scopeConfig = resolveScopeConfig(args);
+  const shouldAuditScope = permissionPolicy === "allow_all" || scopeConfig.hasExplicitScope;
+  const beforeSnapshot = shouldAuditScope ? captureGitSnapshot(cwd) : null;
+
+  const effectiveArgs = {
+    ...args,
+    cwd,
+    prompt: verdictPrep.prompt,
+    permissionPolicy,
+  };
+
+  const payload = await zcodePool.runPrompt(effectiveArgs, {
+    ...hooks,
+    scopeConfig,
+  });
+
+  const rawResponse = payload.response || "";
+  if (verdictPrep.active) {
+    payload.verdictMode = true;
+    const parsed = parseVerdictResponse(rawResponse);
+    if (parsed.ok) {
+      payload.parsedVerdict = parsed.verdict;
+      if (parsed.consistencyWarning) {
+        payload.verdictConsistencyWarning = parsed.consistencyWarning;
+      }
+    } else {
+      payload.verdictParseWarning = parsed.warning;
+    }
+  }
+
+  const compactedTools = compactDshToolCalls(payload.toolCalls, {
+    jobsDir: JOBS_DIR,
+    prefix: "zcode-tool-calls",
+  });
+  payload.toolCalls = compactedTools.toolCalls;
+  if (compactedTools.toolCallsSummary) {
+    payload.toolCallsSummary = compactedTools.toolCallsSummary;
+  }
+  if (compactedTools.toolCallsLogFile) {
+    payload.toolCallsLogFile = compactedTools.toolCallsLogFile;
+  }
+  if (compactedTools.toolCallsSpillWarning) {
+    payload.toolCallsSpillWarning = compactedTools.toolCallsSpillWarning;
+  }
+
+  const spilled = spillLargeOutput(rawResponse, {
+    jobsDir: JOBS_DIR,
+    prefix: "zcode-run",
+    inlineLimit: args.maxResponseChars || DEFAULT_INLINE_LIMIT,
+  });
+  payload.response = spilled.text;
+  if (spilled.truncated) {
+    payload.outputTruncated = true;
+    payload.outputTotalChars = spilled.totalChars;
+    payload.outputTotalLines = spilled.totalLines;
+    if (spilled.extractedErrorLines > 0) {
+      payload.extractedErrorLines = spilled.extractedErrorLines;
+    }
+    payload.outputFile = spilled.outputFile;
+  }
+
+  if (beforeSnapshot) {
+    payload.scopeAudit = auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig);
+  }
+
+  return payload;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Async Job Manager (Immune to 3-minute MCP call ceiling, durable on disk)
 // ---------------------------------------------------------------------------
 
 const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
@@ -1052,6 +1164,14 @@ async function checkStatus() {
       acpHandshake: null,
       pool: dshPool.getPoolStats(),
     },
+    zcode: {
+      bin: ZCODE_BIN,
+      exists: fs.existsSync(ZCODE_BIN),
+      builtinConfig: ZCODE_BUILTIN_CONFIG,
+      builtinConfigExists: Boolean(ZCODE_BUILTIN_CONFIG && fs.existsSync(ZCODE_BUILTIN_CONFIG)),
+      appServerHandshake: null,
+      pool: zcodePool.getPoolStats(),
+    },
     jobs: {
       dir: JOBS_DIR,
       waitScript: WAIT_JOB_SCRIPT,
@@ -1087,11 +1207,24 @@ async function checkStatus() {
     }
   }
 
+  if (result.zcode.exists) {
+    try {
+      const capabilities = await zcodePool.ensurePrimaryHandshake();
+      result.zcode.appServerHandshake = {
+        ok: true,
+        capabilities: capabilities ?? null,
+      };
+      result.zcode.pool = zcodePool.getPoolStats();
+    } catch (err) {
+      result.zcode.appServerHandshake = { ok: false, error: err.message };
+    }
+  }
+
   return result;
 }
 
 // ---------------------------------------------------------------------------
-// 4. MCP Tool Definitions & JSON-RPC 2.0 Stdio Server (with Progress Notices)
+// 5. MCP Tool Definitions & JSON-RPC 2.0 Stdio Server (with Progress Notices)
 // ---------------------------------------------------------------------------
 
 const SCOPE_PROPERTIES = {
@@ -1136,7 +1269,7 @@ const TOOLS = [
   {
     name: "orchestrator_status",
     description:
-      "Check health and connectivity of local Codex CLI, DeepSeek Harness ACP pool, and background async job stats.",
+      "Check health and connectivity of local Codex CLI, DeepSeek Harness ACP pool, ZCode app-server pool, and background async job stats.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1296,6 +1429,66 @@ const TOOLS = [
     },
   },
   {
+    name: "zcode_run",
+    description:
+      "Send a prompt to local ZCode via a pooled `zcode app-server --stdio` backend (up to 3 concurrent workers with sessionId affinity). Defaults to permissionPolicy='read_only'; set 'allow_all' only when delegating edits. Supports verdictMode=true (fresh read-only JSON verdict), allowedPaths/forbiddenPaths scope enforcement, and async=true.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "Task or review prompt for ZCode." },
+        cwd: { type: "string", description: "Absolute working directory path." },
+        sessionId: { type: "string", description: "Optional ZCode sessionId to continue an existing conversation (forbidden when verdictMode=true)." },
+        permissionPolicy: {
+          type: "string",
+          enum: ["read_only", "allow_all"],
+          description: "Tool permission policy during this turn. Default: 'read_only'.",
+        },
+        provider: {
+          type: "string",
+          description: "Optional ZCode provider override (e.g. 'zcode').",
+        },
+        model: {
+          type: "string",
+          description: "Optional ZCode model id override (e.g. 'auto/glm-5').",
+        },
+        reasoningEffort: {
+          type: "string",
+          enum: ["off", "low", "medium", "high", "max"],
+          description: "Optional ZCode thoughtLevel override (unsupported levels are skipped cleanly).",
+        },
+        verdictMode: {
+          type: "boolean",
+          description:
+            "If true, enforces read_only permission + fresh session (no sessionId) + structured Verdict JSON response parsing.",
+        },
+        ...SCOPE_PROPERTIES,
+        ...TASK_CONTROL_PROPERTIES,
+        async: {
+          type: "boolean",
+          description: "If true, launch in background and immediately return a jobId (default 30 min timeout). Poll via job_status.",
+        },
+        timeoutMs: {
+          type: "number",
+          description: "Timeout in milliseconds (default 150000 for sync, 1800000 for async).",
+        },
+      },
+      required: ["prompt"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "zcode_close",
+    description: "Close an existing ZCode app-server session when done.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "ZCode sessionId to close." },
+      },
+      required: ["sessionId"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "worktree_create",
     description:
       "Create an isolated git worktree and branch for parallel multi-agent edits. Optionally copies local environment files and symlinks dependency directories.",
@@ -1348,7 +1541,7 @@ const TOOLS = [
   {
     name: "job_status",
     description:
-      "Check live progress or retrieve the final result of a background async job started with codex_run/codex_review/dsh_run (async=true). Optionally long-poll up to 120 seconds via waitSeconds (wakes up immediately on completion and forwards MCP progress notifications).",
+      "Check live progress or retrieve the final result of a background async job started with codex_run/codex_review/dsh_run/zcode_run (async=true). Optionally long-poll up to 120 seconds via waitSeconds (wakes up immediately on completion and forwards MCP progress notifications).",
     inputSchema: {
       type: "object",
       properties: {
@@ -1364,7 +1557,7 @@ const TOOLS = [
   },
   {
     name: "job_cancel",
-    description: "Cancel a running or queued background job cleanly (aborts Codex CLI or sends ACP session/cancel to DSH).",
+    description: "Cancel a running or queued background job cleanly (aborts Codex CLI, sends ACP session/cancel to DSH, or sends session/stop to ZCode).",
     inputSchema: {
       type: "object",
       properties: {
@@ -1599,8 +1792,43 @@ async function handleMcpRequest(msg) {
             throw err;
           }
         }
+      } else if (name === "zcode_run") {
+        validateZcodeArgs(toolArgs);
+        enforceCooldownCheck(name, toolArgs);
+        if (toolArgs.async === true) {
+          payload = jobManager.start("zcode_run", toolArgs, (hooks) => runZcode(toolArgs, hooks));
+        } else {
+          const t0 = Date.now();
+          try {
+            payload = await runZcode(toolArgs, { onProgress });
+            const rec = telemetry.recordCall({
+              tool: name,
+              args: toolArgs,
+              ok: true,
+              durationMs: Date.now() - t0,
+              usage: payload?.usage || null,
+              result: payload,
+            });
+            attachTelemetryOutcome(payload, rec);
+          } catch (err) {
+            const errInfo = classifyBackendError(err, name);
+            const rec = telemetry.recordCall({
+              tool: name,
+              args: toolArgs,
+              ok: false,
+              durationMs: Date.now() - t0,
+              errorInfo: errInfo,
+            });
+            if (rec?.loopStatus) {
+              err.errorInfo = { ...errInfo, loopWarning: rec.loopStatus };
+            }
+            throw err;
+          }
+        }
       } else if (name === "dsh_close") {
         payload = await dshPool.closeSession(toolArgs.sessionId);
+      } else if (name === "zcode_close") {
+        payload = await zcodePool.closeSession(toolArgs.sessionId);
       } else if (name === "worktree_create") {
         payload = worktreeCreate(toolArgs);
       } else if (name === "worktree_list") {
@@ -1665,6 +1893,7 @@ rl.on("line", (line) => {
 function cleanup() {
   jobManager.cancelAll();
   dshPool.dispose();
+  zcodePool.dispose();
   process.exit(0);
 }
 
