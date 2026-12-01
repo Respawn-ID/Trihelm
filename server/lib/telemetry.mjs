@@ -232,6 +232,11 @@ export class TelemetryStore {
     now = Date.now(),
   }) {
     const day = localDateKey(now);
+    // Dispatch routing is based only on what the caller asked for. A successful
+    // response can legitimately report a different concrete model (for example
+    // ZCode's default route resolving to provider "magpie"). Keep the dispatch
+    // key stable so a recovery can clear the cooldown that blocked the retry.
+    const dispatchKey = resolveModelKey(tool, args, null);
     const key = resolveModelKey(tool, args, result);
     const state = this.readState();
     this.prune(state, now);
@@ -278,8 +283,10 @@ export class TelemetryStore {
 
     if (ok) {
       bucket.succeeded += 1;
-      if (hasOwn(state.cooldowns, key)) {
-        delete state.cooldowns[key];
+      for (const clearKey of new Set([dispatchKey, key])) {
+        if (hasOwn(state.cooldowns, clearKey)) {
+          delete state.cooldowns[clearKey];
+        }
       }
     } else {
       bucket.failed += 1;
@@ -290,7 +297,9 @@ export class TelemetryStore {
 
       if (errorInfo?.reportBeforeFallback) {
         const policy = COOLDOWN_POLICY[kind] || COOLDOWN_POLICY.quota_exhausted;
-        const existing = hasOwn(state.cooldowns, key) ? state.cooldowns[key] : null;
+        const existing = hasOwn(state.cooldowns, dispatchKey)
+          ? state.cooldowns[dispatchKey]
+          : null;
         const existingExpiresMs = existing ? resolveCooldownExpiryMs(existing) : 0;
         const existingBlocking =
           Boolean(existing) && existing.blocksDispatch !== false && existingExpiresMs > now;
@@ -303,9 +312,9 @@ export class TelemetryStore {
             recordedAt: new Date(now).toISOString(),
           };
         } else {
-          state.cooldowns[key] = {
+          state.cooldowns[dispatchKey] = {
             errorKind: kind,
-            backend: errorInfo.backend || key.split(":")[0],
+            backend: errorInfo.backend || dispatchKey.split(":")[0],
             tool,
             blocksDispatch: policy.blocksDispatch,
             message: String(errorInfo.message || "").slice(0, 300),

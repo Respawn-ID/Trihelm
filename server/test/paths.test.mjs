@@ -162,8 +162,57 @@ test("paths.mjs builds ZCode app-server spawn specs for JS bundles and native bi
     command: "/usr/local/bin/zcode",
     args: ["app-server", "--stdio"],
   });
+  assert.equal(
+    resolveZcodeSpawnSpec("C:\\Tools\\zcode.cmd", {
+      platform: "win32",
+      nodeBin: "/node",
+    }).command,
+    process.env.ComSpec || "cmd.exe"
+  );
+  assert.deepEqual(
+    resolveZcodeSpawnSpec("C:\\Tools\\zcode.bat", {
+      platform: "win32",
+      nodeBin: "/node",
+    }).args,
+    ["/d", "/s", "/c", "C:\\Tools\\zcode.bat", "app-server", "--stdio"]
+  );
   assert.deepEqual(resolveZcodeSpawnSpec(null, { nodeBin: "/node" }), {
     command: "zcode",
     args: ["app-server", "--stdio"],
   });
+});
+
+test("paths.mjs prefers Windows .cjs/.js/.exe over .cmd during ZCode discovery", () => {
+  const tmp = makeTempDir("trihelm-zcode-win-priority-");
+  try {
+    const winBin = path.join(tmp, "win-bin");
+    fs.mkdirSync(winBin, { recursive: true });
+    const files = ["zcode.cmd", "zcode.cjs", "zcode.js", "zcode.exe"];
+    for (const file of files) fs.writeFileSync(path.join(winBin, file), "mock", "utf8");
+    const env = { PATH: winBin };
+    assert.equal(
+      resolveZcodeBin({ env, platform: "win32", homeDir: path.join(tmp, "home") }),
+      path.join(winBin, "zcode.cjs")
+    );
+
+    fs.rmSync(path.join(winBin, "zcode.cjs"));
+    assert.equal(
+      resolveZcodeBin({ env, platform: "win32", homeDir: path.join(tmp, "home") }),
+      path.join(winBin, "zcode.js")
+    );
+
+    fs.rmSync(path.join(winBin, "zcode.js"));
+    assert.equal(
+      resolveZcodeBin({ env, platform: "win32", homeDir: path.join(tmp, "home") }),
+      path.join(winBin, "zcode.exe")
+    );
+
+    fs.rmSync(path.join(winBin, "zcode.exe"));
+    assert.equal(
+      resolveZcodeBin({ env, platform: "win32", homeDir: path.join(tmp, "home") }),
+      path.join(winBin, "zcode.cmd")
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

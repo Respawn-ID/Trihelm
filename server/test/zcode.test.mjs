@@ -14,10 +14,23 @@ import {
   resolveZcodeBuiltinConfig,
   resolveZcodeSpawnSpec,
 } from "../lib/paths.mjs";
-import { evaluatePathsAgainstScope, resolveScopeConfig } from "../lib/scope.mjs";
+import {
+  evaluatePathsAgainstScope,
+  normalizeRelPath,
+  resolveScopeConfig,
+} from "../lib/scope.mjs";
 import { resolveModelKey, TelemetryStore } from "../lib/telemetry.mjs";
 import { prepareVerdictArgs } from "../lib/verdict.mjs";
-import { resolveZcodeModelOption, ZcodeAppServerPool } from "../lib/zcode-pool.mjs";
+import {
+  extractSnapshotMode,
+  extractSnapshotWorkspacePath,
+  isInvalidSessionError,
+  resolveZcodeModelOption,
+  ZCODE_MUTATING_DENYLIST,
+  ZCODE_READ_ONLY_ALLOWLIST,
+  ZcodeAppServerClient,
+  ZcodeAppServerPool,
+} from "../lib/zcode-pool.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_ENTRY = path.resolve(__dirname, "../index.mjs");
@@ -97,6 +110,28 @@ test("zcode-pool.mjs exposes ZCode path resolvers and app-server spawn specs", (
       command: "/x/zcode",
       args: ["app-server", "--stdio"],
     });
+    const cmdSpec = resolveZcodeSpawnSpec("C:\\Tools\\zcode.cmd", {
+      platform: "win32",
+    });
+    assert.equal(cmdSpec.command, process.env.ComSpec || "cmd.exe");
+    assert.deepEqual(cmdSpec.args, [
+      "/d",
+      "/s",
+      "/c",
+      "C:\\Tools\\zcode.cmd",
+      "app-server",
+      "--stdio",
+    ]);
+    assert.deepEqual(
+      resolveZcodeSpawnSpec("C:\\Tools\\zcode.cjs", {
+        nodeBin: "/node",
+        platform: "win32",
+      }),
+      {
+        command: "/node",
+        args: ["C:\\Tools\\zcode.cjs", "app-server", "--stdio"],
+      }
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -190,6 +225,41 @@ test("resolveZcodeModelOption inherits defaults and matches exact, routing-prefi
   const fallback = resolveZcodeModelOption([], "zcode", "glm-5");
   assert.deepEqual(fallback.ref, { providerId: "zcode", modelId: "glm-5" });
   assert.equal(fallback.matched, true);
+
+  // 10. Literal catalog model IDs containing "/" are matched before provider
+  // splitting, including providerId/modelId full keys.
+  const slashCatalog = [
+    {
+      ref: { providerId: "group", modelId: "group/glm" },
+      label: "Group GLM",
+      providerLabel: "Group",
+    },
+    {
+      ref: { providerId: "autoclaw-cn", modelId: "zai_glm-5.4" },
+      label: "AutoClaw GLM",
+      providerLabel: "AutoClaw CN",
+    },
+  ];
+  const literalModel = resolveZcodeModelOption(slashCatalog, null, "group/glm");
+  assert.equal(literalModel.matched, true);
+  assert.deepEqual(literalModel.ref, { providerId: "group", modelId: "group/glm" });
+  const literalFull = resolveZcodeModelOption(
+    slashCatalog,
+    null,
+    "autoclaw-cn/zai_glm-5.4"
+  );
+  assert.equal(literalFull.matched, true);
+  assert.deepEqual(literalFull.ref, {
+    providerId: "autoclaw-cn",
+    modelId: "zai_glm-5.4",
+  });
+
+  // 11. An explicit provider with no model cannot match an unrelated default
+  // when the live catalog is empty.
+  const providerOnly = resolveZcodeModelOption([], "zcode", null, "other", "default-model");
+  assert.equal(providerOnly.matched, false);
+  assert.equal(providerOnly.needsSwitch, false);
+  assert.match(providerOnly.note, /without a model/i);
 });
 
 test("ZcodeAppServerPool runs parallel workers, preserves session affinity, and forwards builtin config env", async () => {
@@ -232,7 +302,7 @@ test("ZcodeAppServerPool runs parallel workers, preserves session affinity, and 
       });
       assert.equal(followUp.workerId, first.workerId);
       assert.match(followUp.response, /ECHO:CONTINUE/);
-      assert.match(followUp.response, /mode=guarded/);
+      assert.match(followUp.response, /mode=build/);
       assert.equal(pool.getPoolStats().boundSessions, 2);
     } finally {
       pool.dispose();
@@ -296,26 +366,27 @@ test("ZcodeAppServerPool answers server callbacks and enforces read_only permiss
       nativeSearchEnhancementsEnabled: false,
       memoryEnabled: false,
     });
-    assert.deepEqual(payload.lang, { replyLanguage: "auto" });
+    assert.deepEqual(payload.lang, { language: null });
     assert.deepEqual(payload.auth, { ok: false, reason: "official_auth_unavailable" });
 
     assert.deepEqual(payload.read, { decision: "allow" });
     assert.equal(payload.write.decision, "deny");
-    assert.match(payload.write.reason, /read_only permission policy/i);
+    assert.match(payload.write.reason, /mock backend enforced toolDenylist/i);
     assert.equal(payload.bash.decision, "deny");
-    assert.match(payload.bash.reason, /not a read-only tool/i);
+    assert.match(payload.bash.reason, /mock backend enforced toolDenylist/i);
 
     assert.equal(payload.unknownError.code, -32601);
     assert.match(payload.unknownError.message, /Unsupported headless client callback/);
 
-    // session/create(and session/send) must carry the read-only tool denylist
-    assert.deepEqual(payload.createDenylist, ["Edit", "Write", "MultiEdit", "NotebookEdit"]);
-    assert.equal(payload.createMode, "guarded");
-    assert.equal(res.deniedActions.length, 2);
-    assert.deepEqual(
-      res.deniedActions.map((entry) => entry.toolName).sort(),
-      ["Bash", "Write"]
-    );
+    // session/create AND session/send must carry the strict read-only allowlist
+    // and mutating denylist.
+    assert.deepEqual(payload.createDenylist, ZCODE_MUTATING_DENYLIST);
+    assert.deepEqual(payload.createAllowlist, ZCODE_READ_ONLY_ALLOWLIST);
+    assert.deepEqual(payload.sendDenylist, ZCODE_MUTATING_DENYLIST);
+    assert.equal(payload.createMode, "build");
+    assert.deepEqual(payload.protocolViolations, []);
+    assert.equal(res.deniedActions.length, 0);
+    assert.equal(res.mode, "build");
   } finally {
     pool.dispose();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -342,11 +413,20 @@ test("ZcodeAppServerPool enforces allowedPaths/forbiddenPaths for allow_all perm
     assert.match(payload.forbidden.reason, /scope policy/i);
     assert.match(payload.forbidden.reason, /forbidden_path/);
     assert.deepEqual(payload.allowed, { decision: "allow" });
-    assert.deepEqual(payload.noPath, { decision: "allow" });
+    assert.deepEqual(payload.targetedEdit, { decision: "allow" });
+    assert.equal(payload.noPath.decision, "deny");
+    assert.match(payload.noPath.reason, /no_target_paths/);
+    assert.equal(payload.mode, "build");
+    assert.equal(payload.sendDenylist, null);
+    assert.equal(payload.sendAllowlist, null);
 
-    assert.equal(res.deniedActions.length, 1);
-    assert.equal(res.deniedActions[0].toolName, "Write");
-    assert.match(res.deniedActions[0].reason, /secret\/secret\.txt/);
+    assert.equal(res.deniedActions.length, 2);
+    assert.deepEqual(
+      res.deniedActions.map((entry) => entry.toolName).sort(),
+      ["Bash", "Write"]
+    );
+    const writeDenial = res.deniedActions.find((entry) => entry.toolName === "Write");
+    assert.match(writeDenial.reason, /secret\/secret\.txt/);
   } finally {
     pool.dispose();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -387,16 +467,19 @@ test("ZcodeAppServerPool keeps resumable sessionId/workerId on prompt failure an
       }
     );
 
-    // Worker remains bound to the resumable session after the stopped turn
-    assert.equal(pool.getPoolStats().boundSessions, 1);
+    // The abandoned turn never confirmed stop, so the worker is tainted and
+    // unbound. The persisted sessionId remains resumable on a clean process.
+    assert.equal(pool.getPoolStats().boundSessions, 0);
+    assert.equal(pool.getPoolStats().runningWorkers, 0);
     const resumed = await pool.runPrompt({
       prompt: "AFTER_TIMEOUT",
       cwd: tmpDir,
       sessionId: failedSessionId,
     });
-    assert.equal(resumed.workerId, "zcode-1");
     assert.match(resumed.response, /ECHO:AFTER_TIMEOUT/);
+    assert.doesNotMatch(resumed.response, /SLOW_DONE/);
     assert.equal(resumed.createdNew, false);
+    assert.equal(pool.getPoolStats().boundSessions, 1);
   } finally {
     pool.dispose();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -557,6 +640,8 @@ test("verdict.mjs, errors.mjs, output.mjs, and telemetry.mjs support zcode_run s
   const savedModel = process.env.ZCODE_DEFAULT_MODEL;
   const savedProvider = process.env.ZCODE_DEFAULT_PROVIDER;
   try {
+    delete process.env.ZCODE_DEFAULT_MODEL;
+    delete process.env.ZCODE_DEFAULT_PROVIDER;
     const store = new TelemetryStore(path.join(metricsDir, "metrics.json"));
     const t0 = Date.now();
     const rate = classifyBackendError("429 too many requests (rate limit exceeded)", "zcode_run");
@@ -616,8 +701,38 @@ test("verdict.mjs, errors.mjs, output.mjs, and telemetry.mjs support zcode_run s
       "a successful ZCode run clears the cooldown"
     );
 
-    delete process.env.ZCODE_DEFAULT_MODEL;
-    delete process.env.ZCODE_DEFAULT_PROVIDER;
+    // Recovery for a default dispatch whose response reports a different
+    // concrete provider/model must clear the dispatch-key cooldown as well.
+    store.recordCall({
+      tool: "zcode_run",
+      args: {},
+      ok: false,
+      errorInfo: classifyBackendError("429 rate limit exceeded", "zcode_run"),
+      now: t0 + 3_000,
+    });
+    assert.equal(store.checkCooldown("zcode_run", {}, t0 + 3_001).blocked, true);
+    store.recordCall({
+      tool: "zcode_run",
+      args: {},
+      ok: true,
+      now: t0 + 4_000,
+      result: { provider: "magpie", model: "group/glm" },
+    });
+    assert.equal(
+      store.checkCooldown("zcode_run", {}, t0 + 4_001).blocked,
+      false,
+      "successful default dispatch clears zcode:default-zcode cooldown"
+    );
+    assert.equal(
+      store.checkCooldown(
+        "zcode_run",
+        { provider: "magpie", model: "group/glm" },
+        t0 + 4_001
+      ).blocked,
+      false,
+      "successful result-reported model key is also cleared"
+    );
+
     assert.equal(resolveModelKey("zcode_close", {}), "zcode:default-zcode");
     process.env.ZCODE_DEFAULT_MODEL = "glm-env";
     process.env.ZCODE_DEFAULT_PROVIDER = "prov-env";
@@ -788,6 +903,642 @@ test("MCP stdio E2E: zcode_run verdict/toolCalls/spill, zcode status handshake, 
     assert.equal(typeof closed.workerId, "string");
   } finally {
     server.kill("SIGTERM");
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ZcodeAppServerPool uses build for mediated writes and yolo only for unscoped allowSensitiveFiles", async () => {
+  const tmpDir = makeTempDir("trihelm-zcode-mode-mediation-");
+  const pool = createPool(MOCK_ZCODE, tmpDir);
+  try {
+    const defaultProtected = await pool.runPrompt({
+      prompt: "MODE_DEFAULT_PROTECTED",
+      cwd: tmpDir,
+      permissionPolicy: "allow_all",
+    });
+    assert.equal(defaultProtected.mode, "build");
+    assert.match(defaultProtected.response, /mode=build/);
+
+    const explicitScope = resolveScopeConfig({ allowedPaths: ["src/"] });
+    const scoped = await pool.runPrompt(
+      {
+        prompt: "MODE_EXPLICIT_SCOPE",
+        cwd: tmpDir,
+        permissionPolicy: "allow_all",
+        allowSensitiveFiles: true,
+      },
+      { scopeConfig: explicitScope }
+    );
+    assert.equal(scoped.mode, "build");
+    assert.match(scoped.response, /mode=build/);
+
+    const yolo = await pool.runPrompt({
+      prompt: "MODE_YOLO",
+      cwd: tmpDir,
+      permissionPolicy: "allow_all",
+      allowSensitiveFiles: true,
+    });
+    assert.equal(yolo.mode, "yolo");
+    assert.match(yolo.response, /mode=yolo/);
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ZcodeAppServerPool binds permission callbacks to the active turn and scopes reads", async () => {
+  const tmpDir = makeTempDir("trihelm-zcode-permission-binding-");
+  const pool = createPool(MOCK_ZCODE, tmpDir);
+  try {
+    const res = await pool.runPrompt({
+      prompt: "PERMISSION_BINDING",
+      cwd: tmpDir,
+      permissionPolicy: "read_only",
+    });
+    const payload = JSON.parse(res.response.slice("PERMISSION_BINDING_RESULT:".length));
+    assert.equal(payload.wrongSession.decision, "deny");
+    assert.match(payload.wrongSession.reason, /sessionId does not match/i);
+    assert.equal(payload.wrongTurn.decision, "deny");
+    assert.match(payload.wrongTurn.reason, /turnId does not match/i);
+    assert.deepEqual(payload.missingTurn, { decision: "allow" });
+    assert.equal(payload.sensitiveRead.decision, "deny");
+    assert.match(payload.sensitiveRead.reason, /scope policy/i);
+    assert.match(payload.sensitiveRead.reason, /forbidden_path/);
+    assert.deepEqual(payload.safeRead, { decision: "allow" });
+    assert.equal(payload.writeAttempt.decision, "deny");
+    assert.match(payload.writeAttempt.reason, /read_only permission policy/i);
+    assert.ok(res.deniedActions.some((entry) => entry.toolName === "Read"));
+    assert.ok(res.deniedActions.some((entry) => entry.toolName === "Write"));
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("scope.mjs canonicalizes relative, absolute, and symlinked paths against cwd", () => {
+  const tmp = makeTempDir("trihelm-scope-canonical-");
+  try {
+    const workspace = path.join(tmp, "workspace");
+    const outside = path.join(tmp, "outside");
+    fs.mkdirSync(path.join(workspace, "src"), { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(path.join(workspace, "src", "a.js"), "export const a = 1;\n");
+    fs.symlinkSync(outside, path.join(workspace, "link-out"), "dir");
+    const workspaceLink = path.join(tmp, "workspace-link");
+    fs.symlinkSync(workspace, workspaceLink, "dir");
+
+    assert.equal(normalizeRelPath("src/a.js", workspace), "src/a.js");
+    assert.equal(
+      normalizeRelPath(path.join(workspace, "src", "a.js"), workspace),
+      "src/a.js"
+    );
+    assert.equal(
+      normalizeRelPath(path.join(workspace, "src", "new.js"), workspaceLink),
+      "src/new.js"
+    );
+    assert.match(normalizeRelPath("../outside/escaped.js", workspace), /^\.\.\//);
+
+    // New files below a symlinked parent must canonicalize to the real target,
+    // not remain lexically inside the workspace.
+    const symlinkedTarget = normalizeRelPath("link-out/new.js", workspace);
+    assert.match(symlinkedTarget, /^\.\.\//);
+
+    const scope = resolveScopeConfig({ allowedPaths: ["src/"] });
+    assert.equal(evaluatePathsAgainstScope(scope, ["src/a.js"], workspace).allowed, true);
+    assert.equal(evaluatePathsAgainstScope(scope, ["src/new.js"], workspace).allowed, true);
+    const escaped = evaluatePathsAgainstScope(scope, ["link-out/new.js"], workspace);
+    assert.equal(escaped.allowed, false);
+    assert.equal(escaped.reason, "outside_workspace");
+    const relativeEscape = evaluatePathsAgainstScope(scope, ["../outside/x.js"], workspace);
+    assert.equal(relativeEscape.allowed, false);
+    assert.equal(relativeEscape.reason, "outside_workspace");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ZCode snapshot parsing, workspace validation, and restrictive setMode failures are enforced", async () => {
+  assert.equal(
+    extractSnapshotMode({ settings: { mode: { current: "build" } } }),
+    "build"
+  );
+  assert.equal(
+    extractSnapshotMode({ settings: { permission: { mode: "yolo" } } }),
+    "yolo"
+  );
+  assert.equal(extractSnapshotMode({ session: { mode: "plan" } }), "plan");
+  assert.equal(extractSnapshotMode({ settings: { mode: "guarded" } }), "guarded");
+  assert.equal(extractSnapshotMode({ settings: { mode: null } }), null);
+  assert.equal(
+    extractSnapshotWorkspacePath({
+      session: { workspace: { workspacePath: "/tmp/a" } },
+    }),
+    "/tmp/a"
+  );
+  assert.equal(
+    extractSnapshotWorkspacePath({ workspace: { workspacePath: "/tmp/b" } }),
+    "/tmp/b"
+  );
+
+  const tmpDir = makeTempDir("trihelm-zcode-workspace-");
+  const otherDir = makeTempDir("trihelm-zcode-workspace-other-");
+  const pool = createPool(MOCK_ZCODE, tmpDir);
+  try {
+    const created = await pool.runPrompt({
+      prompt: "WORKSPACE_ORIGIN",
+      cwd: tmpDir,
+      permissionPolicy: "allow_all",
+      allowSensitiveFiles: true,
+    });
+    assert.equal(created.mode, "yolo");
+
+    await assert.rejects(
+      () =>
+        pool.runPrompt({
+          prompt: "WRONG_CACHED_CWD",
+          cwd: otherDir,
+          sessionId: created.sessionId,
+        }),
+      /workspace mismatch/i
+    );
+
+    const workerId = pool.sessionToWorker.get(created.sessionId);
+    const slot = pool.slots.get(workerId);
+    assert.ok(slot);
+    // Force the resume path: the backend still reports the original workspace.
+    slot.client.sessionSnapshots.delete(created.sessionId);
+    await assert.rejects(
+      () =>
+        pool.runPrompt({
+          prompt: "WRONG_RESUMED_CWD",
+          cwd: otherDir,
+          sessionId: created.sessionId,
+        }),
+      /workspace mismatch/i
+    );
+
+    // A restrictive mode switch must fail loudly instead of sending a prompt
+    // under the previous yolo mode.
+    const originalRequest = slot.client.request.bind(slot.client);
+    slot.client.request = (method, params, timeoutMs, signal) => {
+      if (method === "session/setMode") {
+        return Promise.reject(new Error("mock setMode denied"));
+      }
+      return originalRequest(method, params, timeoutMs, signal);
+    };
+    try {
+      await assert.rejects(
+        () =>
+          pool.runPrompt({
+            prompt: "MUST_NOT_RUN_UNDER_YOLO",
+            cwd: tmpDir,
+            sessionId: created.sessionId,
+            permissionPolicy: "read_only",
+          }),
+        /Could not enforce required zcode session mode 'build'/i
+      );
+    } finally {
+      slot.client.request = originalRequest;
+    }
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(otherDir, { recursive: true, force: true });
+  }
+});
+
+test("ZcodeAppServerPool serializes concurrent unbound session resumes on one worker", async () => {
+  const tmpDir = makeTempDir("trihelm-zcode-unbound-race-");
+  const pool = createPool(MOCK_ZCODE, tmpDir);
+  const sessionId = "slow-resume-shared-1";
+  try {
+    const first = pool.runPrompt({ prompt: "FIRST_UNBOUND", cwd: tmpDir, sessionId });
+    await delay(30);
+    const second = pool.runPrompt({ prompt: "SECOND_UNBOUND", cwd: tmpDir, sessionId });
+    const [r1, r2] = await Promise.all([first, second]);
+    assert.equal(r1.workerId, r2.workerId);
+    assert.equal(pool.getPoolStats().activeWorkers, 1);
+    assert.equal(pool.getPoolStats().boundSessions, 1);
+    assert.match(r1.response, /ECHO:FIRST_UNBOUND/);
+    assert.match(r2.response, /ECHO:SECOND_UNBOUND/);
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ZCode turn correlation rejects stale revisions/turnIds and tainted timeouts cannot leak SLOW_DONE", async () => {
+  const client = new ZcodeAppServerClient({
+    zcodeBin: MOCK_ZCODE,
+    resolveCwd: (cwd) => cwd,
+    resolveTimeoutMs: () => 1_000,
+    truncate: (s) => s,
+    log: () => {},
+  });
+  let resolved = false;
+  client.activeTurn = {
+    sessionId: "session-new",
+    turnId: "turn-new",
+    acceptedRevision: 10,
+    terminal: false,
+    completion: {
+      settled: false,
+      resolve: () => {
+        resolved = true;
+        client.activeTurn.completion.settled = true;
+      },
+      reject: () => {},
+    },
+  };
+  client.handleStateUpdated({
+    sessionId: "session-new",
+    turnId: "turn-old",
+    revision: 11,
+    reason: "prompt_completed",
+  });
+  assert.equal(resolved, false, "old turnId must not complete the new turn");
+  client.handleStateUpdated({
+    sessionId: "session-new",
+    turnId: "turn-new",
+    revision: 10,
+    reason: "prompt_completed",
+  });
+  assert.equal(resolved, false, "stale revision must not complete the new turn");
+  client.handleStateUpdated({
+    sessionId: "session-new",
+    turnId: "turn-new",
+    revision: 11,
+    reason: "prompt_completed",
+  });
+  assert.equal(resolved, true);
+
+  const tmpDir = makeTempDir("trihelm-zcode-stale-timeout-");
+  const pool = createPool(MOCK_ZCODE, tmpDir);
+  try {
+    const seed = await pool.runPrompt({ prompt: "SEED_STALE_SESSION", cwd: tmpDir });
+    await assert.rejects(
+      () =>
+        pool.runPrompt({
+          prompt: "STALE_SLOW_TURN",
+          cwd: tmpDir,
+          sessionId: seed.sessionId,
+          timeoutMs: 100,
+        }),
+      /timed out after 100ms/i
+    );
+    assert.equal(pool.getPoolStats().boundSessions, 0);
+    assert.equal(pool.getPoolStats().runningWorkers, 0);
+    const taintedSlot = pool.slots.get("zcode-1");
+    assert.equal(taintedSlot.client.tainted, true);
+    assert.equal(taintedSlot.client.proc, null);
+    assert.equal(taintedSlot.client.sessionSnapshots.size, 0);
+
+    const followUp = await pool.runPrompt({
+      prompt: "AFTER_STALE_TIMEOUT",
+      cwd: tmpDir,
+      sessionId: seed.sessionId,
+    });
+    assert.match(followUp.response, /ECHO:AFTER_STALE_TIMEOUT/);
+    assert.doesNotMatch(followUp.response, /SLOW_DONE/);
+    await delay(1_600);
+    assert.doesNotMatch(followUp.response, /SLOW_DONE/);
+    assert.equal(pool.getPoolStats().boundSessions, 1);
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ZcodeAppServerPool dispose rejects queued waiters and does not revive slots", async () => {
+  const tmpDir = makeTempDir("trihelm-zcode-dispose-queue-");
+  const pool = createPool(MOCK_ZCODE, tmpDir, { maxConcurrency: 1 });
+  try {
+    const first = pool.runPrompt({ prompt: "SLOW_TURN", cwd: tmpDir });
+    await delay(30);
+    const second = pool.runPrompt({ prompt: "MUST_NEVER_RUN", cwd: tmpDir });
+    await delay(30);
+    assert.equal(pool.getPoolStats().queuedWaiters, 1);
+    const firstRejected = assert.rejects(first, /disposed|exited/i);
+    const secondRejected = assert.rejects(second, /disposed/i);
+    pool.dispose();
+    assert.equal(pool.disposed, true);
+    assert.equal(pool.getPoolStats().queuedWaiters, 0);
+    assert.equal(pool.getPoolStats().activeWorkers, 0);
+    await firstRejected;
+    await secondRejected;
+    await assert.rejects(
+      () => pool.runPrompt({ prompt: "AFTER_DISPOSE", cwd: tmpDir }),
+      /disposed/i
+    );
+    await assert.rejects(() => pool.closeSession("anything"), /disposed/i);
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ZCode worker stdin write errors reject RPCs and late EPIPE never crashes the parent", async () => {
+  const tmpDir = makeTempDir("trihelm-zcode-epipe-");
+  const pool = createPool(MOCK_ZCODE, tmpDir, { maxConcurrency: 1 });
+  try {
+    const slot = pool.createSlot();
+    await slot.client.ensureStarted();
+    const proc = slot.client.proc;
+    const stdin = proc.stdin;
+    const originalWrite = stdin.write.bind(stdin);
+    stdin.write = (payload, callback) => {
+      process.nextTick(() => callback?.(new Error("mock EPIPE")));
+      return true;
+    };
+    await assert.rejects(
+      () => slot.client.request("debug/hang", {}, 1_000),
+      /mock EPIPE/
+    );
+    stdin.write = originalWrite;
+    assert.equal(slot.client.proc, null);
+
+    // Restart, kill the child, then write after dispose. The retained stream
+    // error listener must swallow the late EPIPE instead of crashing Node.
+    await slot.client.ensureStarted();
+    const deadProc = slot.client.proc;
+    const deadStdin = deadProc.stdin;
+    deadProc.kill("SIGKILL");
+    await delay(75);
+    pool.dispose();
+    try {
+      deadStdin.write(`${JSON.stringify({ id: "late", method: "debug/hang" })}\n`, () => {});
+    } catch {}
+    await delay(150);
+    assert.equal(pool.disposed, true);
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ZCode decodes real session/event envelopes, filters pre-turn history, and normalizes structured errors/tokens", async () => {
+  const tmpDir = makeTempDir("trihelm-zcode-events-");
+  const pool = createPool(MOCK_ZCODE, tmpDir);
+  try {
+    const envelope = await pool.runPrompt({ prompt: "EVENT_ENVELOPE", cwd: tmpDir });
+    assert.match(envelope.response, /ENVELOPE_DONE/);
+    assert.equal(envelope.toolCalls.length, 1);
+    assert.equal(envelope.toolCalls[0].toolCallId, "real-call-1");
+    assert.equal(envelope.toolCalls[0].title, "Read");
+    assert.equal(envelope.toolCalls[0].status, "completed");
+
+    const streamOnly = await pool.runPrompt({ prompt: "EVENT_TEXT_ONLY", cwd: tmpDir });
+    assert.match(streamOnly.response, /EVENT_STREAM_TEXT/);
+
+    const seeded = await pool.runPrompt({ prompt: "SEED_HISTORY", cwd: tmpDir });
+    const follow = await pool.runPrompt({
+      prompt: "AFTER_HISTORY",
+      cwd: tmpDir,
+      sessionId: seeded.sessionId,
+    });
+    assert.match(follow.response, /ECHO:AFTER_HISTORY/);
+    assert.doesNotMatch(follow.response, /HIDDEN_OLD_SECRET/);
+    assert.doesNotMatch(follow.response, /VISIBLE_OLD_HISTORY/);
+
+    await assert.rejects(
+      () => pool.runPrompt({ prompt: "STRUCTURED_ERROR", cwd: tmpDir }),
+      (err) => {
+        assert.match(err.message, /insufficient quota/i);
+        assert.match(err.message, /status=429/);
+        assert.equal(
+          classifyBackendError(err, "zcode_run").errorKind,
+          "quota_exhausted"
+        );
+        return true;
+      }
+    );
+
+    const cached = await pool.runPrompt({ prompt: "CACHE_TOKENS", cwd: tmpDir });
+    assert.equal(cached.usage.cached_input_tokens, 7);
+    assert.equal(cached.usage.cache_read_tokens, 7);
+    assert.equal(cached.usage.cache_write_tokens, 3);
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("ZCode switches back to the initial model on the same session", async () => {
+  const tmpDir = makeTempDir("trihelm-zcode-model-roundtrip-");
+  const pool = createPool(MOCK_ZCODE, tmpDir);
+  try {
+    const down = await pool.runPrompt({
+      prompt: "MODEL_DOWN",
+      cwd: tmpDir,
+      model: "glm-4.6",
+    });
+    assert.equal(down.model, "glm-4.6");
+    const back = await pool.runPrompt({
+      prompt: "MODEL_BACK",
+      cwd: tmpDir,
+      sessionId: down.sessionId,
+      model: "glm-5",
+    });
+    assert.equal(back.model, "glm-5");
+    assert.equal(back.provider, "zcode");
+    assert.match(back.response, /model=zcode\/glm-5/);
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("isInvalidSessionError distinguishes transient runtimeNotReady from definitive missing sessions", () => {
+  const transient = new Error("zcode app-server error (-32004): runtime not ready");
+  transient.code = -32004;
+  transient.data = { code: "runtimeNotReady", message: "runtime not ready" };
+  assert.equal(isInvalidSessionError(transient), false);
+  assert.equal(
+    isInvalidSessionError(new Error("temporarily unavailable; runtime not ready")),
+    false
+  );
+  const missing = new Error("zcode app-server error (-32004): unknown session 's-1'");
+  missing.code = -32004;
+  assert.equal(isInvalidSessionError(missing), true);
+  assert.equal(isInvalidSessionError(new Error("session expired")), true);
+});
+
+test("ZcodeAppServerPool validates fractional concurrency and keeps slot counts integral", () => {
+  const tmpDir = makeTempDir("trihelm-zcode-concurrency-");
+  const pool = new ZcodeAppServerPool({
+    zcodeBin: MOCK_ZCODE,
+    maxConcurrency: 2.5,
+    resolveCwd: (cwd) => cwd || tmpDir,
+    resolveTimeoutMs: () => 1_000,
+    truncate: (s) => s,
+    log: () => {},
+  });
+  try {
+    assert.equal(pool.maxConcurrency, 2);
+    assert.equal(Number.isInteger(pool.maxConcurrency), true);
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("mock ZCode fixture rejects jsonrpc fields and validates callback response shapes", async () => {
+  const child = spawn(process.execPath, [MOCK_ZCODE], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const pending = new Map();
+  const notifications = [];
+  let completeResolve;
+  const completed = new Promise((resolve) => {
+    completeResolve = resolve;
+  });
+  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    const msg = JSON.parse(line);
+    if (msg.id !== undefined && msg.method === undefined) {
+      const entry = pending.get(msg.id);
+      if (entry) {
+        pending.delete(msg.id);
+        entry.resolve(msg);
+      }
+      return;
+    }
+    if (msg.method === "state.updated" && msg.params?.reason === "prompt_completed") {
+      completeResolve(msg.params);
+      return;
+    }
+    if (msg.method) {
+      notifications.push(msg);
+      if (msg.method === "session/requestRuntimePreferences") {
+        child.stdin.write(
+          `${JSON.stringify({
+            id: msg.id,
+            result: { nativeSearchEnhancementsEnabled: "yes" },
+          })}\n`
+        );
+        return;
+      }
+      if (msg.method === "session/readReplyLanguage") {
+        child.stdin.write(
+          `${JSON.stringify({
+            id: msg.id,
+            result: { replyLanguage: "auto", extra: true },
+          })}\n`
+        );
+        return;
+      }
+      if (msg.method === "interaction/requestOfficialMcpAuthHeaders") {
+        child.stdin.write(
+          `${JSON.stringify({
+            id: msg.id,
+            result: { ok: false, reason: "mock" },
+          })}\n`
+        );
+        return;
+      }
+      if (msg.method === "interaction/requestPermission") {
+        child.stdin.write(
+          `${JSON.stringify({ id: msg.id, result: { decision: "allow" } })}\n`
+        );
+        return;
+      }
+      child.stdin.write(
+        `${JSON.stringify({ id: msg.id, error: { code: -32601, message: "mock" } })}\n`
+      );
+    }
+  });
+  const rpc = (id, method, params) =>
+    new Promise((resolve) => {
+      pending.set(id, { resolve });
+      child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+    });
+  try {
+    const invalid = await new Promise((resolve) => {
+      pending.set("bad-jsonrpc", { resolve });
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: "2.0",
+          id: "bad-jsonrpc",
+          method: "runtime/capabilities",
+          params: {},
+        })}\n`
+      );
+    });
+    assert.equal(invalid.error.code, -32600);
+    assert.match(invalid.error.message, /jsonrpc/i);
+
+    const create = await rpc("create-1", "session/create", {
+      workspace: { workspacePath: process.cwd() },
+      mode: "build",
+      toolDenylist: ["Write"],
+      toolAllowlist: ["Read", "Write", "Bash"],
+    });
+    assert.ok(create.result?.session?.sessionId);
+
+    const send = await rpc("send-1", "session/send", {
+      sessionId: create.result.session.sessionId,
+      content: "CALLBACKS",
+      toolDenylist: ["Bash"],
+      toolAllowlist: ["Read", "Write", "Bash"],
+    });
+    assert.equal(send.result.accepted, true);
+    await completed;
+    await delay(25);
+    const violations = notifications.filter((msg) => msg.method === "mock/protocolViolation");
+    assert.equal(violations.length, 2);
+    assert.ok(violations.some((msg) => msg.params.method === "session/requestRuntimePreferences"));
+    assert.ok(violations.some((msg) => msg.params.method === "session/readReplyLanguage"));
+
+    const messages = await rpc("messages-1", "session/messages", {
+      sessionId: create.result.session.sessionId,
+      direction: "forward",
+    });
+    const callbacksText = messages.result.messages
+      .flatMap((message) => message.parts || [])
+      .find((part) => typeof part.text === "string" && part.text.startsWith("CALLBACKS_RESULT:"))
+      ?.text;
+    assert.ok(callbacksText);
+    const callbacks = JSON.parse(callbacksText.slice("CALLBACKS_RESULT:".length));
+    assert.deepEqual(callbacks.createDenylist, ["Write"]);
+    assert.deepEqual(callbacks.sendDenylist, ["Bash"]);
+    assert.deepEqual(callbacks.createAllowlist, ["Read", "Write", "Bash"]);
+    assert.deepEqual(callbacks.sendAllowlist, ["Read", "Write", "Bash"]);
+    assert.equal(callbacks.write.decision, "deny");
+    assert.match(callbacks.write.reason, /mock backend enforced toolDenylist/i);
+    assert.equal(callbacks.bash.decision, "deny");
+    assert.match(callbacks.bash.reason, /mock backend enforced toolDenylist/i);
+  } finally {
+    child.kill("SIGTERM");
+  }
+});
+
+test("a cleanly confirmed session/stop preserves the worker and its session affinity", async () => {
+  const tmpDir = makeTempDir("trihelm-zcode-clean-stop-");
+  const pool = createPool(MOCK_ZCODE, tmpDir);
+  try {
+    const seed = await pool.runPrompt({ prompt: "SEED_CLEAN_STOP", cwd: tmpDir });
+    await assert.rejects(
+      () =>
+        pool.runPrompt({
+          prompt: "CLEAN_STOP_TURN",
+          cwd: tmpDir,
+          sessionId: seed.sessionId,
+          timeoutMs: 100,
+        }),
+      /timed out after 100ms/i
+    );
+    assert.equal(pool.getPoolStats().boundSessions, 1);
+    assert.equal(pool.getPoolStats().runningWorkers, 1);
+    const follow = await pool.runPrompt({
+      prompt: "AFTER_CLEAN_STOP",
+      cwd: tmpDir,
+      sessionId: seed.sessionId,
+    });
+    assert.equal(follow.workerId, seed.workerId);
+    assert.match(follow.response, /ECHO:AFTER_CLEAN_STOP/);
+  } finally {
+    pool.dispose();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

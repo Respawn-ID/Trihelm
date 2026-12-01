@@ -31,14 +31,43 @@ function safeRealpath(p) {
   }
 }
 
+/**
+ * Canonicalize a path even when the target (or some of its parents) does not
+ * exist yet. Resolve the nearest existing ancestor through `realpathSync`, then
+ * append the remaining literal path segments. This is critical for new files
+ * created below a symlinked directory: the lexical path may appear to be inside
+ * the workspace while the eventual write escapes it.
+ */
+function canonicalizeTargetPath(absPath) {
+  let current = path.resolve(absPath);
+  const missing = [];
+  while (true) {
+    try {
+      const real = fs.realpathSync(current);
+      return missing.length > 0 ? path.join(real, ...missing.reverse()) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return path.resolve(absPath);
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 export function normalizeRelPath(rawPath, cwd) {
   if (!rawPath || typeof rawPath !== "string") return null;
-  let cleaned = rawPath.trim();
+  const cleaned = rawPath.trim();
   if (!cleaned) return null;
-  if (path.isAbsolute(cleaned) && cwd) {
-    const rel = path.relative(safeRealpath(cwd), safeRealpath(cleaned));
-    cleaned = rel;
+
+  if (cwd) {
+    const canonicalCwd = safeRealpath(cwd);
+    const target = path.resolve(cwd, cleaned);
+    const canonicalTarget = canonicalizeTargetPath(target);
+    const rel = path.relative(canonicalCwd, canonicalTarget);
+    const posix = toPosixPath(rel);
+    return posix || ".";
   }
+
   const posix = toPosixPath(cleaned);
   return posix || ".";
 }
@@ -113,7 +142,12 @@ export function resolveScopeConfig(args) {
     const rel = normalizeRelPath(rawPath, cwd);
     if (!rel) return { allowed: true, path: rel };
 
-    if (rel === ".." || rel.startsWith("../")) {
+    if (
+      rel === ".." ||
+      rel.startsWith("../") ||
+      path.isAbsolute(rel) ||
+      /^[A-Za-z]:\//.test(rel)
+    ) {
       return {
         allowed: false,
         path: rel,

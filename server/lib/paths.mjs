@@ -163,7 +163,9 @@ export function resolveZcodeBin({
   if (explicit) return explicit;
 
   const fromPath = findInPath(
-    platform === "win32" ? ["zcode.exe", "zcode.cmd", "zcode"] : ["zcode"],
+    platform === "win32"
+      ? ["zcode.cjs", "zcode.js", "zcode.exe", "zcode.cmd", "zcode"]
+      : ["zcode"],
     { env, platform }
   );
   if (fromPath) return fromPath;
@@ -232,11 +234,20 @@ export function resolveZcodeBuiltinConfig(zcodeBin, { env = process.env } = {}) 
   return firstExisting(candidates) || null;
 }
 
-export function resolveZcodeSpawnSpec(zcodeBin, { nodeBin = process.execPath } = {}) {
+export function resolveZcodeSpawnSpec(
+  zcodeBin,
+  { nodeBin = process.execPath, platform = process.platform } = {}
+) {
   const bin = zcodeBin || "zcode";
   const appServerArgs = ["app-server", "--stdio"];
   if (/\.(?:cjs|js|mjs)$/i.test(String(bin))) {
     return { command: nodeBin, args: [bin, ...appServerArgs] };
+  }
+  if (platform === "win32" && /\.(?:cmd|bat)$/i.test(String(bin))) {
+    return {
+      command: process.env.ComSpec || "cmd.exe",
+      args: ["/d", "/s", "/c", bin, ...appServerArgs],
+    };
   }
   return { command: bin, args: appServerArgs };
 }

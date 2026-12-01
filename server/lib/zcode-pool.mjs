@@ -1,30 +1,49 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
 
-import { isReadOnlyToolCall } from "./dsh-pool.mjs";
 import { resolveZcodeBuiltinConfig, resolveZcodeSpawnSpec } from "./paths.mjs";
-import { evaluatePathsAgainstScope, extractPathsFromToolCall } from "./scope.mjs";
+import {
+  evaluatePathsAgainstScope,
+  extractPathsFromToolCall,
+  resolveScopeConfig,
+} from "./scope.mjs";
 
-const READ_ONLY_TOOL_NAMES = new Set([
-  "read",
-  "readfile",
-  "read_file",
-  "glob",
-  "grep",
-  "todoread",
-  "todo_read",
-  "ls",
-  "list",
-  "listdir",
-  "list_dir",
-  "view",
-  "search",
+export const ZCODE_READ_ONLY_ALLOWLIST = Object.freeze([
+  "Read",
+  "Glob",
+  "Grep",
+  "TodoRead",
 ]);
 
-const READ_ONLY_DENYLIST = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+export const ZCODE_MUTATING_DENYLIST = Object.freeze([
+  "Edit",
+  "Write",
+  "MultiEdit",
+  "NotebookEdit",
+  "Bash",
+  "bash",
+  "js",
+  "Agent",
+  "CreateWorkflow",
+  "AmendWorkflow",
+  "FillWorkflowHole",
+  "OffPeakCreate",
+  "CronPauseSelf",
+  "TodoWrite",
+]);
+
+const READ_ONLY_TOOL_NAMES = new Set(
+  ZCODE_READ_ONLY_ALLOWLIST.map((name) => name.toLowerCase())
+);
+const MUTATING_TOOL_NAMES = new Set(
+  ZCODE_MUTATING_DENYLIST.map((name) => name.toLowerCase())
+);
 
 const INVALID_SESSION_RE =
   /session\s*(?:id\s*)?(?:not\s*found|unknown|invalid|expired|closed|does\s*not\s*exist)|(?:unknown|invalid|expired|missing|closed)\s+session/i;
+const TRANSIENT_RUNTIME_RE = /runtime\s*not\s*ready|runtimeNotReady|temporarily\s*unavailable/i;
 
 const INVALID_SESSION_CODES = new Set([-32004, "-32004"]);
 
@@ -34,10 +53,100 @@ function createAbortError(message = "Aborted") {
   return err;
 }
 
-function isInvalidSessionError(err) {
+export function isInvalidSessionError(err) {
   if (!err) return false;
+  const dataCode = String(err?.data?.code || "");
+  const detail = `${err.message || ""} ${err?.data?.message || ""} ${err?.data?.error || ""}`;
+  if (TRANSIENT_RUNTIME_RE.test(dataCode) || TRANSIENT_RUNTIME_RE.test(detail)) {
+    return false;
+  }
   if (INVALID_SESSION_CODES.has(err.code)) return true;
   return INVALID_SESSION_RE.test(String(err.message || ""));
+}
+
+export function extractSnapshotMode(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return null;
+  const nested = [
+    snapshot?.settings?.mode?.current,
+    snapshot?.settings?.permission?.mode,
+    snapshot?.session?.mode,
+  ];
+  for (const value of nested) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  if (typeof snapshot?.settings?.mode === "string" && snapshot.settings.mode.trim()) {
+    return snapshot.settings.mode.trim();
+  }
+  if (typeof snapshot?.mode === "string" && snapshot.mode.trim()) return snapshot.mode.trim();
+  return null;
+}
+
+export function extractSnapshotWorkspacePath(snapshot) {
+  if (!snapshot || typeof snapshot !== "object") return null;
+  const value =
+    snapshot?.session?.workspace?.workspacePath || snapshot?.workspace?.workspacePath || null;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function canonicalWorkspacePath(value) {
+  if (!value || typeof value !== "string") return null;
+  try {
+    return fs.realpathSync(value);
+  } catch {
+    return path.resolve(value);
+  }
+}
+
+function assertWorkspaceMatches(snapshot, requestedCwd, context) {
+  const backendWorkspace = extractSnapshotWorkspacePath(snapshot);
+  if (!backendWorkspace || !requestedCwd) return;
+  const backendCanonical = canonicalWorkspacePath(backendWorkspace);
+  const requestedCanonical = canonicalWorkspacePath(requestedCwd);
+  if (backendCanonical !== requestedCanonical) {
+    throw new Error(
+      `${context} workspace mismatch: ZCode session is bound to '${backendWorkspace}' (${backendCanonical}) but requested cwd is '${requestedCwd}' (${requestedCanonical}). Refusing to send a prompt or audit a mismatched directory.`
+    );
+  }
+}
+
+function errorDetailText(error) {
+  if (!error) return "";
+  if (typeof error === "string") return error;
+  if (typeof error !== "object") return String(error);
+  const data = error.data && typeof error.data === "object" ? error.data : null;
+  const nested =
+    data?.error && typeof data.error === "object" ? data.error : null;
+  const pieces = [
+    error.name,
+    data?.message,
+    data?.error,
+    nested?.message,
+    error.message,
+    error.error,
+  ];
+  const meta = [];
+  if (data?.statusCode !== undefined) meta.push(`status=${data.statusCode}`);
+  else if (error.statusCode !== undefined) meta.push(`status=${error.statusCode}`);
+  if (data?.code !== undefined) meta.push(`code=${data.code}`);
+  else if (error.code !== undefined) meta.push(`code=${error.code}`);
+  const text = pieces
+    .filter((part) => typeof part === "string" && part.trim())
+    .map((part) => part.trim())
+    .filter((part, idx, arr) => arr.indexOf(part) === idx)
+    .join(": ");
+  const suffix = meta.length > 0 ? ` (${meta.join(", ")})` : "";
+  return `${text || "zcode assistant error"}${suffix}`;
+}
+
+function toAssistantError(error) {
+  const detail = errorDetailText(error);
+  const err = new Error(detail);
+  if (error && typeof error === "object") {
+    if (error.name) err.zcodeErrorName = error.name;
+    if (error.code !== undefined) err.code = error.code;
+    if (error.data !== undefined) err.data = error.data;
+  }
+  return err;
 }
 
 function stripRoutingPrefix(str) {
@@ -137,6 +246,40 @@ export function resolveZcodeModelOption(
     return { value: null, ref: null, needsSwitch: false, matched: true, note: null };
   }
 
+  const entries = (Array.isArray(availableModels) ? availableModels : []).filter(
+    (entry) => entry && entry.ref && entry.ref.modelId
+  );
+
+  // Literal catalog model IDs may themselves contain "/" (for example
+  // "group/glm" or "autoclaw-cn/zai_glm-5.4"). Resolve exact catalog
+  // modelId / providerId+modelId matches before treating the first slash as a
+  // provider separator.
+  if (reqModel.includes("/") && entries.length > 0) {
+    const exactMatches = entries.filter((entry) => {
+      const providerId = String(entry.ref.providerId || "");
+      const modelId = String(entry.ref.modelId || "");
+      const fullKey = providerId ? `${providerId}/${modelId}` : modelId;
+      const exactModel = reqModel.toLowerCase() === modelId.toLowerCase();
+      const exactFull = reqModel.toLowerCase() === fullKey.toLowerCase();
+      if (!exactModel && !exactFull) return false;
+      return !reqProvider || providerMatches(reqProvider, entry);
+    });
+    if (exactMatches.length > 0) {
+      const exactCurrent = exactMatches.find((entry) => modelEntryKey(entry) === currentKey);
+      const best = exactCurrent || exactMatches[0];
+      return {
+        value: modelEntryKey(best),
+        ref: {
+          providerId: best.ref.providerId ? String(best.ref.providerId) : null,
+          modelId: String(best.ref.modelId),
+        },
+        needsSwitch: modelEntryKey(best) !== currentKey,
+        matched: true,
+        note: null,
+      };
+    }
+  }
+
   // Accept a combined `provider/model` request when provider is omitted.
   let impliedProvider = reqProvider;
   if (
@@ -149,11 +292,16 @@ export function resolveZcodeModelOption(
     reqModel = reqModel.slice(slash + 1).trim();
   }
 
-  const entries = (Array.isArray(availableModels) ? availableModels : []).filter(
-    (entry) => entry && entry.ref && entry.ref.modelId
-  );
-
   if (entries.length === 0) {
+    if (!reqModel && impliedProvider) {
+      return {
+        value: null,
+        ref: null,
+        needsSwitch: false,
+        matched: false,
+        note: `Provider '${impliedProvider}' was requested without a model, but ZCode exposed no model catalog to resolve it against.`,
+      };
+    }
     if (impliedProvider && reqModel) {
       const ref = { providerId: impliedProvider, modelId: reqModel };
       return {
@@ -277,6 +425,7 @@ function messageIdOf(message) {
 
 function normalizeUsage(tokens) {
   if (!tokens || typeof tokens !== "object") return null;
+  const cache = tokens.cache && typeof tokens.cache === "object" ? tokens.cache : {};
   const input = Number(
     tokens.input_tokens ?? tokens.inputTokens ?? tokens.input ?? tokens.prompt_tokens ?? 0
   );
@@ -285,19 +434,49 @@ function normalizeUsage(tokens) {
       tokens.cachedInputTokens ??
       tokens.cachedInput ??
       tokens.cached_tokens ??
+      cache.read ??
+      cache.read_tokens ??
+      cache.readTokens ??
+      0
+  );
+  const cacheWrite = Number(
+    tokens.cache_write_tokens ??
+      tokens.cacheWriteTokens ??
+      tokens.cache_write ??
+      cache.write ??
+      cache.write_tokens ??
+      cache.writeTokens ??
       0
   );
   const output = Number(
     tokens.output_tokens ?? tokens.outputTokens ?? tokens.output ?? tokens.completion_tokens ?? 0
   );
   const total = Number(tokens.total_tokens ?? tokens.totalTokens ?? tokens.total ?? 0);
-  if (![input, cached, output, total].some((n) => Number.isFinite(n) && n > 0)) return null;
+  if (
+    ![input, cached, cacheWrite, output, total].some(
+      (n) => Number.isFinite(n) && n > 0
+    )
+  ) {
+    return null;
+  }
   return {
     input_tokens: Number.isFinite(input) ? input : 0,
     cached_input_tokens: Number.isFinite(cached) ? cached : 0,
+    cache_read_tokens: Number.isFinite(cached) ? cached : 0,
+    cache_write_tokens: Number.isFinite(cacheWrite) ? cacheWrite : 0,
     output_tokens: Number.isFinite(output) ? output : 0,
     ...(Number.isFinite(total) && total > 0 ? { total_tokens: total } : {}),
   };
+}
+
+function normalizeCompletionReason(value) {
+  const text = String(value || "").trim().toLowerCase();
+  if (!text) return null;
+  if (text === "prompt_completed" || text === "prompt_failed") return text;
+  if (text === "prompt_cancelled" || text === "prompt_canceled" || text === "prompt_stopped") {
+    return "prompt_stopped";
+  }
+  return null;
 }
 
 export class ZcodeAppServerClient {
@@ -335,6 +514,7 @@ export class ZcodeAppServerClient {
     this.activeTurn = null;
     this.sessionSnapshots = new Map();
     this.queue = Promise.resolve();
+    this.tainted = false;
   }
 
   isRunning() {
@@ -349,7 +529,7 @@ export class ZcodeAppServerClient {
     return env;
   }
 
-  async ensureStarted() {
+  async ensureStarted(timeoutMs = null) {
     if (this.proc && !this.proc.killed && this.initPromise) {
       return this.initPromise;
     }
@@ -362,8 +542,24 @@ export class ZcodeAppServerClient {
       });
       this.proc = proc;
       this.stderrTail = [];
+      this.tainted = false;
 
-      proc.stderr.on("data", (chunk) => {
+      // Keep stream "error" listeners attached for the entire lifetime of the
+      // child (including after dispose). A late EPIPE on stdin must never become
+      // an unhandled EventEmitter error that crashes the parent MCP server.
+      const streamError = (source) => (err) => {
+        this.handleProcessFailure(
+          proc,
+          new Error(`zcode app-server ${source} stream error: ${err?.message || err}`),
+          { source }
+        );
+      };
+      proc.stdin?.on("error", streamError("stdin"));
+      proc.stdout?.on("error", streamError("stdout"));
+      proc.stderr?.on("error", streamError("stderr"));
+
+      proc.stderr?.on("data", (chunk) => {
+        if (this.proc !== proc) return;
         const text = chunk.toString();
         this.stderrTail.push(text);
         if (this.stderrTail.length > 30) this.stderrTail.shift();
@@ -381,65 +577,30 @@ export class ZcodeAppServerClient {
             .join("")
             .slice(-1500)}`
         );
-        for (const { reject, timer } of this.pending.values()) {
-          clearTimeout(timer);
-          reject(err);
-        }
-        this.pending.clear();
-        const activeTurn = this.activeTurn;
-        if (activeTurn?.completion && !activeTurn.completion.settled) {
-          activeTurn.completion.reject(err);
-        }
-        this.proc = null;
-        this.rl = null;
-        this.initPromise = null;
-        this.capabilities = null;
-        this.activeTurn = null;
-        this.sessionSnapshots.clear();
-        if (this.onExit) this.onExit(this.workerId);
+        this.handleProcessFailure(proc, err, { kill: false });
       });
 
       proc.on("error", (err) => {
         if (this.proc !== proc) return;
         this.log(`[${this.workerId}] zcode app-server spawn error: ${err.message}`);
-        for (const { reject, timer } of this.pending.values()) {
-          clearTimeout(timer);
-          reject(err);
-        }
-        this.pending.clear();
-        const activeTurn = this.activeTurn;
-        if (activeTurn?.completion && !activeTurn.completion.settled) {
-          activeTurn.completion.reject(err);
-        }
-        this.proc = null;
-        this.rl = null;
-        this.initPromise = null;
-        this.capabilities = null;
-        this.sessionSnapshots.clear();
+        this.handleProcessFailure(proc, err);
       });
 
       try {
-        const caps = await this.request("runtime/capabilities", {}, 30_000);
+        const caps = await this.request(
+          "runtime/capabilities",
+          {},
+          timeoutMs === null ? 30_000 : Math.max(1, Number(timeoutMs) || 1)
+        );
         this.capabilities = caps || {};
         return this.capabilities;
       } catch (err) {
-        // A failed handshake must not leak the spawned process on the next retry.
         if (this.proc === proc) {
-          this.proc = null;
-          this.rl = null;
-          this.initPromise = null;
-          this.capabilities = null;
-          this.sessionSnapshots.clear();
           try {
             lineReader.removeAllListeners();
             lineReader.close();
           } catch {}
-          try {
-            proc.removeAllListeners();
-            proc.stderr?.removeAllListeners();
-            proc.stdout?.removeAllListeners();
-            if (!proc.killed) proc.kill("SIGTERM");
-          } catch {}
+          this.handleProcessFailure(proc, err);
         }
         throw err;
       }
@@ -453,11 +614,58 @@ export class ZcodeAppServerClient {
     }
   }
 
-  sendRaw(obj) {
-    if (!this.proc || !this.proc.stdin.writable) {
+  handleProcessFailure(proc, err, { source = "process", kill = true } = {}) {
+    if (this.proc !== proc) return;
+    this.log(
+      `[${this.workerId}] zcode app-server ${source} failure: ${err?.message || err}`
+    );
+    for (const { reject, timer } of this.pending.values()) {
+      clearTimeout(timer);
+      reject(err);
+    }
+    this.pending.clear();
+    const activeTurn = this.activeTurn;
+    if (activeTurn?.completion && !activeTurn.completion.settled) {
+      activeTurn.completion.reject(err);
+    }
+    this.proc = null;
+    this.rl = null;
+    this.initPromise = null;
+    this.capabilities = null;
+    this.sessionSnapshots.clear();
+    if (kill) {
+      try {
+        if (!proc.killed) proc.kill("SIGTERM");
+      } catch {}
+    }
+    if (this.onExit) this.onExit(this.workerId);
+  }
+
+  sendRaw(obj, onWriteError = null) {
+    const proc = this.proc;
+    if (!proc || !proc.stdin || !proc.stdin.writable || proc.stdin.destroyed) {
       throw new Error("zcode app-server process is not running.");
     }
-    this.proc.stdin.write(`${JSON.stringify(obj)}\n`);
+    const payload = `${JSON.stringify(obj)}\n`;
+    try {
+      proc.stdin.write(payload, (err) => {
+        if (!err) return;
+        if (onWriteError) onWriteError(err);
+        this.handleProcessFailure(
+          proc,
+          new Error(`zcode app-server stdin write failed: ${err.message || err}`),
+          { source: "stdin" }
+        );
+      });
+    } catch (err) {
+      if (onWriteError) onWriteError(err);
+      this.handleProcessFailure(
+        proc,
+        new Error(`zcode app-server stdin write failed: ${err.message || err}`),
+        { source: "stdin" }
+      );
+      throw err;
+    }
   }
 
   request(method, params = {}, timeoutMs = this.defaultSyncTimeoutMs, signal = null) {
@@ -467,6 +675,10 @@ export class ZcodeAppServerClient {
         return;
       }
 
+      const effectiveTimeout =
+        Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+          ? Number(timeoutMs)
+          : 1;
       const id = `${this.workerId}-req-${this.nextId++}`;
       const cleanupListeners = () => {
         clearTimeout(timer);
@@ -482,8 +694,12 @@ export class ZcodeAppServerClient {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         cleanupListeners();
-        reject(new Error(`zcode app-server request '${method}' timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+        reject(
+          new Error(
+            `zcode app-server request '${method}' timed out after ${effectiveTimeout}ms`
+          )
+        );
+      }, effectiveTimeout);
 
       if (signal) signal.addEventListener("abort", onAbort, { once: true });
 
@@ -500,8 +716,15 @@ export class ZcodeAppServerClient {
         method,
       });
 
+      const onWriteError = (err) => {
+        const pendingEntry = this.pending.get(id);
+        if (!pendingEntry) return;
+        this.pending.delete(id);
+        pendingEntry.reject(err);
+      };
+
       try {
-        this.sendRaw({ id, method, params });
+        this.sendRaw({ id, method, params }, onWriteError);
       } catch (err) {
         this.pending.delete(id);
         cleanupListeners();
@@ -559,30 +782,45 @@ export class ZcodeAppServerClient {
 
     if (method === "session/event") {
       this.handleSessionEvent(params);
-      const nested =
-        params?.event || params?.update || params?.state || params?.payload || params;
-      if (
-        nested &&
-        typeof nested === "object" &&
-        (nested.reason === "prompt_completed" || nested.reason === "prompt_failed")
-      ) {
+      const payload =
+        params?.payload && typeof params.payload === "object" ? params.payload : null;
+      const reason = normalizeCompletionReason(
+        params?.reason ||
+          payload?.reason ||
+          payload?.kind ||
+          params?.type ||
+          params?.status
+      );
+      if (reason) {
         this.handleStateUpdated({
-          ...nested,
-          sessionId: nested.sessionId || params?.sessionId,
+          ...(payload || {}),
+          ...params,
+          sessionId: params?.sessionId || payload?.sessionId,
+          turnId: params?.turnId || payload?.turnId,
+          revision: params?.revision ?? payload?.revision,
+          reason,
+          error:
+            params?.error ||
+            payload?.error ||
+            payload?.errorInfo ||
+            params?.errorInfo ||
+            null,
         });
       }
       return;
     }
 
     const state = params?.event || params?.update || params?.state || params;
-    if (
-      state &&
-      typeof state === "object" &&
-      (state.reason === "prompt_completed" || state.reason === "prompt_failed")
-    ) {
+    const reason = normalizeCompletionReason(
+      state?.reason || state?.kind || state?.status || params?.reason
+    );
+    if (state && typeof state === "object" && reason) {
       this.handleStateUpdated({
         ...state,
         sessionId: state.sessionId || params?.sessionId,
+        turnId: state.turnId || params?.turnId,
+        revision: state.revision ?? params?.revision,
+        reason,
       });
     }
   }
@@ -591,24 +829,56 @@ export class ZcodeAppServerClient {
     const turn = this.activeTurn;
     if (!turn || !turn.completion) return;
     if (!params || typeof params !== "object") return;
+    const payload =
+      params.payload && typeof params.payload === "object" ? params.payload : null;
     const nestedState =
       params.state && typeof params.state === "object"
         ? params.state
         : params.data && typeof params.data === "object"
           ? params.data
-          : null;
-    const sessionId = params.sessionId || nestedState?.sessionId;
-    if (sessionId && sessionId !== turn.sessionId) return;
-    const reason =
+          : payload?.state && typeof payload.state === "object"
+            ? payload.state
+            : null;
+    const sessionId = params.sessionId || payload?.sessionId || nestedState?.sessionId;
+    if (!sessionId || sessionId !== turn.sessionId) return;
+
+    const eventTurnId = params.turnId || payload?.turnId || nestedState?.turnId || null;
+    if (turn.turnId && eventTurnId && String(eventTurnId) !== String(turn.turnId)) {
+      return;
+    }
+    if (!turn.turnId && eventTurnId) turn.turnId = String(eventTurnId);
+
+    const revision = Number(
+      params.revision ?? payload?.revision ?? nestedState?.revision
+    );
+    if (Number.isFinite(turn.acceptedRevision) && Number.isFinite(revision)) {
+      // A notification whose state revision is not newer than the revision
+      // returned by session/send belongs to an earlier turn.
+      if (!(revision > turn.acceptedRevision)) return;
+    }
+
+    const reason = normalizeCompletionReason(
       params.reason ||
-      nestedState?.reason ||
-      (typeof params.state === "string" ? params.state : null) ||
-      params.status;
-    if (reason !== "prompt_completed" && reason !== "prompt_failed") return;
+        nestedState?.reason ||
+        payload?.reason ||
+        payload?.kind ||
+        (typeof params.state === "string" ? params.state : null) ||
+        params.status
+    );
+    if (!reason) return;
+
+    turn.terminal = true;
+    turn.terminalReason = reason;
     if (turn.completion.settled) return;
+    if (reason !== "prompt_completed" && reason !== "prompt_failed") return;
     turn.completion.resolve({
       reason,
-      error: params.error || params.errorInfo || nestedState?.error || null,
+      error:
+        params.error ||
+        params.errorInfo ||
+        nestedState?.error ||
+        payload?.error ||
+        null,
       params,
     });
   }
@@ -618,19 +888,61 @@ export class ZcodeAppServerClient {
     if (!turn || !params) return;
     if (params.sessionId && params.sessionId !== turn.sessionId) return;
 
-    const event = params.event || params.update || params;
-    const type = String(event?.type || event?.kind || params.type || "").toLowerCase();
+    const payload =
+      params.payload && typeof params.payload === "object" ? params.payload : null;
+    const event =
+      (payload?.event && typeof payload.event === "object" ? payload.event : null) ||
+      (params.event && typeof params.event === "object" ? params.event : null) ||
+      (params.update && typeof params.update === "object" ? params.update : null) ||
+      payload ||
+      params;
+    const turnId = params.turnId || payload?.turnId || event?.turnId || null;
+    if (turn.turnId && turnId && String(turnId) !== String(turn.turnId)) return;
+    if (!turn.turnId && turnId) turn.turnId = String(turnId);
+
+    const types = [
+      params.type,
+      payload?.type,
+      payload?.kind,
+      event?.type,
+      event?.kind,
+      event?.eventType,
+    ]
+      .filter((value) => typeof value === "string" && value.trim())
+      .map((value) => value.toLowerCase());
+    const type = types.join(" ");
 
     let text = "";
-    if (typeof event?.text === "string") text = event.text;
-    else if (typeof event?.delta === "string") text = event.delta;
-    else if (typeof event?.textDelta === "string") text = event.textDelta;
-    else if (typeof event?.content?.text === "string") text = event.content.text;
-    else if (typeof event?.content === "string") text = event.content;
+    const textCandidates = [
+      payload?.text,
+      payload?.delta,
+      payload?.delta?.text,
+      payload?.delta?.content,
+      payload?.textDelta,
+      payload?.text_delta,
+      payload?.content?.text,
+      payload?.content?.delta?.text,
+      payload?.content,
+      event?.text,
+      event?.delta,
+      event?.delta?.text,
+      event?.delta?.content,
+      event?.textDelta,
+      event?.text_delta,
+      event?.content?.text,
+      event?.content?.delta?.text,
+      event?.content,
+    ];
+    for (const candidate of textCandidates) {
+      if (typeof candidate === "string" && candidate.length > 0) {
+        text = candidate;
+        break;
+      }
+    }
 
     if (
       text &&
-      /(?:text|message|assistant|delta|thought|reasoning)/.test(type) &&
+      /(?:text|message|assistant|delta|thought|reasoning|stream)/.test(type) &&
       !/tool/.test(type)
     ) {
       if (/thought|reasoning/.test(type)) {
@@ -646,23 +958,86 @@ export class ZcodeAppServerClient {
     }
 
     if (/tool/.test(type)) {
-      const id = event.toolCallId || event.callId || event.id || `tc-${turn.toolCalls.size + 1}`;
+      const tool =
+        (payload?.toolCall && typeof payload.toolCall === "object"
+          ? payload.toolCall
+          : null) ||
+        (payload?.toolUpdate && typeof payload.toolUpdate === "object"
+          ? payload.toolUpdate
+          : null) ||
+        (event?.toolCall && typeof event.toolCall === "object" ? event.toolCall : null) ||
+        (payload?.tool && typeof payload.tool === "object" ? payload.tool : null) ||
+        (event?.tool && typeof event.tool === "object" ? event.tool : null) ||
+        {};
+      const id =
+        payload?.toolCallId ||
+        payload?.callId ||
+        tool.toolCallId ||
+        tool.callId ||
+        tool.id ||
+        event?.toolCallId ||
+        event?.callId ||
+        event?.id ||
+        `tc-${turn.toolCalls.size + 1}`;
       const prev = turn.toolCalls.get(id) || {};
+      const title =
+        payload?.toolName ||
+        tool.toolName ||
+        tool.name ||
+        tool.tool ||
+        tool.title ||
+        event?.toolName ||
+        event?.tool ||
+        event?.title ||
+        prev.title ||
+        "";
       turn.toolCalls.set(id, {
         toolCallId: id,
-        title: event.tool || event.title || event.name || prev.title || "",
-        kind: event.kind || prev.kind || "",
-        status: event.state?.status || event.status || prev.status || "",
-        input: event.state?.input || event.input || prev.input,
-        error: event.state?.error || event.error || prev.error,
+        title,
+        kind: tool.kind || payload?.kind || event?.kind || prev.kind || "",
+        status:
+          payload?.status ||
+          payload?.state?.status ||
+          tool.status ||
+          tool.state?.status ||
+          event?.state?.status ||
+          event?.status ||
+          prev.status ||
+          "",
+        input:
+          payload?.input !== undefined
+            ? payload.input
+            : payload?.state?.input !== undefined
+              ? payload.state.input
+              : tool.input !== undefined
+                ? tool.input
+                : tool.state?.input !== undefined
+                  ? tool.state.input
+                  : event?.state?.input !== undefined
+                    ? event.state.input
+                    : event?.input !== undefined
+                      ? event.input
+                      : prev.input,
+        error:
+          payload?.error !== undefined
+            ? payload.error
+            : tool.error !== undefined
+              ? tool.error
+              : event?.state?.error !== undefined
+                ? event.state.error
+                : event?.error !== undefined
+                  ? event.error
+                  : prev.error,
       });
       turn.lastActivity = `Tool: ${turn.toolCalls.get(id).title || id}`;
       this.emitActiveProgress(true);
       return;
     }
 
-    if (event?.status || event?.state) {
-      turn.lastActivity = String(event.status || event.state);
+    if (payload?.status || payload?.state || event?.status || event?.state) {
+      turn.lastActivity = String(
+        payload?.status || payload?.state || event?.status || event?.state
+      );
       this.emitActiveProgress(false);
     }
   }
@@ -692,7 +1067,7 @@ export class ZcodeAppServerClient {
     }
 
     if (method === "session/readReplyLanguage") {
-      replyResult({ replyLanguage: "auto" });
+      replyResult({ language: null });
       return;
     }
 
@@ -716,34 +1091,71 @@ export class ZcodeAppServerClient {
 
   evaluatePermission(params) {
     const turn = this.activeTurn;
+    if (!turn) {
+      return { allow: false, reason: "No active ZCode turn matches this permission request" };
+    }
+
+    const requestSessionId = params?.sessionId;
+    if (!requestSessionId || requestSessionId !== turn.sessionId) {
+      return {
+        allow: false,
+        reason: "Permission request sessionId does not match the active ZCode turn",
+      };
+    }
+    if (params?.turnId && turn.turnId && String(params.turnId) !== String(turn.turnId)) {
+      return {
+        allow: false,
+        reason: "Permission request turnId does not match the active ZCode turn",
+      };
+    }
+
     const toolName = String(params.toolName || params.tool || "unknown");
     const toolKey = toolName.trim().toLowerCase();
     const input = params.input || params.toolInput || params.arguments || null;
-    const policy = turn?.permissionPolicy || "read_only";
+    const policy = turn.permissionPolicy || "read_only";
+    const scopeConfig = turn.scopeConfig;
+    const paths = extractPathsFromToolCall(
+      { name: toolName, title: toolName, input },
+      turn.cwd
+    );
+    const explicitScope = Boolean(scopeConfig?.hasExplicitScope);
+    const sensitiveProtectionActive = Boolean(
+      scopeConfig && scopeConfig.enforced !== false
+    );
+    const scopeMustApply = explicitScope || sensitiveProtectionActive;
 
-    if (policy !== "allow_all") {
-      const allow =
-        READ_ONLY_TOOL_NAMES.has(toolKey) ||
-        isReadOnlyToolCall({ name: toolName, title: toolName, input });
-      if (allow) return { allow: true };
-      const reason = `Blocked by read_only permission policy: ${toolName} is not a read-only tool`;
+    const denyForScope = () => {
+      const evaluation = evaluatePathsAgainstScope(scopeConfig, paths, turn.cwd);
+      if (evaluation.allowed) return null;
+      const reason = `Blocked by scope policy (${evaluation.reason}: ${evaluation.path} vs ${evaluation.matchedRule})`;
       this.recordDeniedAction(params, toolName, reason, input);
       return { allow: false, reason };
-    }
+    };
 
-    const scopeConfig = turn?.scopeConfig;
-    const cwd = turn?.cwd;
-    if (scopeConfig) {
-      const paths = extractPathsFromToolCall(
-        { name: toolName, title: toolName, input },
-        cwd
-      );
-      const evaluation = evaluatePathsAgainstScope(scopeConfig, paths);
-      if (!evaluation.allowed) {
-        const reason = `Blocked by scope policy (${evaluation.reason}: ${evaluation.path} vs ${evaluation.matchedRule})`;
+    if (policy !== "allow_all") {
+      if (!READ_ONLY_TOOL_NAMES.has(toolKey)) {
+        const reason = `Blocked by read_only permission policy: ${toolName} is not a read-only tool`;
         this.recordDeniedAction(params, toolName, reason, input);
         return { allow: false, reason };
       }
+      // Read-only tools can still read sensitive or out-of-scope files. Apply
+      // explicit allowedPaths and sensitive-file forbiddenPaths to reads too.
+      if (scopeMustApply) {
+        const denied = denyForScope();
+        if (denied) return denied;
+      }
+      return { allow: true };
+    }
+
+    if (scopeMustApply) {
+      const mutatingOrShell = MUTATING_TOOL_NAMES.has(toolKey);
+      if (mutatingOrShell && paths.length === 0) {
+        const reason = `Blocked by scope policy (no_target_paths: ${toolName} is mutating/shell and exposed no determinable target paths under the active workspace restrictions)`;
+        this.recordDeniedAction(params, toolName, reason, input);
+        return { allow: false, reason };
+      }
+      const denied = denyForScope();
+      if (denied) return denied;
     }
 
     return { allow: true };
@@ -792,6 +1204,15 @@ export class ZcodeAppServerClient {
     return next;
   }
 
+  async waitForTurnTermination(turn, graceMs) {
+    const end = Date.now() + Math.max(0, graceMs);
+    while (Date.now() < end) {
+      if (turn?.terminal) return true;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    return Boolean(turn?.terminal);
+  }
+
   async runPrompt(
     args,
     {
@@ -804,6 +1225,10 @@ export class ZcodeAppServerClient {
       sessionConfirmed = false,
     } = {}
   ) {
+    const timeoutMs = this.resolveTimeoutMs(args, isAsync);
+    const deadline = Date.now() + timeoutMs;
+    const remainingMs = () => Math.max(1, Math.ceil(deadline - Date.now()));
+
     return this.enqueue(async () => {
       if (signal?.aborted) {
         throw createAbortError("Job cancelled");
@@ -816,13 +1241,22 @@ export class ZcodeAppServerClient {
 
       const cwd = this.resolveCwd(args.cwd);
       const permissionPolicy = args.permissionPolicy === "allow_all" ? "allow_all" : "read_only";
-      const timeoutMs = this.resolveTimeoutMs(args, isAsync);
-      const turnScopeConfig = scopeConfig || args.scopeConfig || null;
-      const mode =
-        permissionPolicy === "read_only" || turnScopeConfig?.hasExplicitScope
-          ? "guarded"
-          : "yolo";
+      const turnScopeConfig =
+        scopeConfig || args.scopeConfig || resolveScopeConfig(args);
+      const explicitScope = Boolean(turnScopeConfig?.hasExplicitScope);
+      const yoloAllowed =
+        permissionPolicy === "allow_all" &&
+        !explicitScope &&
+        args.allowSensitiveFiles === true;
+      const mode = yoloAllowed ? "yolo" : "build";
       const workspace = { workspacePath: cwd, workspaceKey: cwd };
+      const readOnlyToolParams =
+        permissionPolicy === "read_only"
+          ? {
+              toolAllowlist: [...ZCODE_READ_ONLY_ALLOWLIST],
+              toolDenylist: [...ZCODE_MUTATING_DENYLIST],
+            }
+          : {};
 
       if (onProgress) {
         onProgress({
@@ -832,7 +1266,7 @@ export class ZcodeAppServerClient {
         });
       }
 
-      await this.ensureStarted();
+      await this.ensureStarted(remainingMs());
 
       let sessionId = args.sessionId ? String(args.sessionId) : null;
       const resumingExisting = Boolean(sessionId);
@@ -849,9 +1283,14 @@ export class ZcodeAppServerClient {
             mode,
             titleGenerationEnabled: false,
             persistence: "deferred",
-            ...(permissionPolicy === "read_only" ? { toolDenylist: [...READ_ONLY_DENYLIST] } : {}),
+            ...readOnlyToolParams,
           };
-          const created = await this.request("session/create", createParams, 30_000, signal);
+          const created = await this.request(
+            "session/create",
+            createParams,
+            remainingMs(),
+            signal
+          );
           sessionId = created?.session?.sessionId || created?.sessionId || null;
           if (!sessionId) {
             throw new Error(
@@ -864,43 +1303,65 @@ export class ZcodeAppServerClient {
           this.sessionSnapshots.set(sessionId, snapshot);
           if (onSessionBound) onSessionBound(sessionId);
         } else if (!this.sessionSnapshots.has(sessionId)) {
-          try {
-            snapshot = await this.request(
-              "session/resume",
-              { sessionId, workspace },
-              30_000,
-              signal
-            );
-          } catch (err) {
-            if (isInvalidSessionError(err)) {
-              if (onSessionInvalidated) onSessionInvalidated(sessionId);
-              throw err;
-            }
-            throw err;
-          }
+          const resumed = await this.request(
+            "session/resume",
+            { sessionId, workspace, ...readOnlyToolParams },
+            remainingMs(),
+            signal
+          );
+          assertWorkspaceMatches(resumed, cwd, "session/resume");
+          snapshot = resumed;
           confirmedSession = true;
           this.sessionSnapshots.set(sessionId, snapshot || {});
           if (onSessionBound) onSessionBound(sessionId);
         } else {
+          assertWorkspaceMatches(snapshot, cwd, "Cached ZCode session");
           confirmedSession = true;
         }
 
         // Keep the requested mode aligned on resumed or pre-existing sessions.
-        const currentMode = snapshot?.settings?.mode || snapshot?.mode || null;
-        if (currentMode && currentMode !== mode) {
+        // `build` is the restrictive mode used for read_only and all mediated
+        // scoped writes, so failure to enter it must never be silently ignored.
+        const currentMode = extractSnapshotMode(snapshot);
+        if (currentMode !== mode) {
           try {
-            await this.request(
+            const setModeRes = await this.request(
               "session/setMode",
               { sessionId, mode },
-              15_000,
+              remainingMs(),
               signal
             );
+            const effectiveMode = extractSnapshotMode(setModeRes);
+            if (effectiveMode && effectiveMode !== mode) {
+              throw new Error(
+                `session/setMode returned '${effectiveMode}' but '${mode}' is required`
+              );
+            }
             if (snapshot && typeof snapshot === "object") {
-              snapshot.settings = { ...(snapshot.settings || {}), mode };
+              snapshot.settings = {
+                ...(snapshot.settings || {}),
+                mode: {
+                  ...(snapshot.settings?.mode &&
+                  typeof snapshot.settings.mode === "object"
+                    ? snapshot.settings.mode
+                    : {}),
+                  current: mode,
+                },
+              };
+              snapshot.session = {
+                ...(snapshot.session || {}),
+                mode,
+              };
+              this.sessionSnapshots.set(sessionId, snapshot);
             }
           } catch (err) {
             if (err.name === "AbortError") throw err;
-            modeWarning = `Could not switch zcode session mode to ${mode} (${err.message}); continued with ${currentMode}.`;
+            if (mode === "build") {
+              throw new Error(
+                `Could not enforce required zcode session mode 'build' (${err.message})`
+              );
+            }
+            modeWarning = `Could not switch zcode session mode to ${mode} (${err.message}); continued with ${currentMode || "unknown"}.`;
             this.log(`[${this.workerId}] ${modeWarning}`);
           }
         }
@@ -909,7 +1370,7 @@ export class ZcodeAppServerClient {
           await this.request(
             "session/subscribe",
             { sessionId, deliveryKind: "desktop-continuous", includeSnapshot: false },
-            15_000,
+            remainingMs(),
             signal
           );
         } catch (err) {
@@ -954,7 +1415,7 @@ export class ZcodeAppServerClient {
                   },
                   persistAsWorkspaceLastUsed: false,
                 },
-                15_000,
+                remainingMs(),
                 signal
               );
               const updated =
@@ -965,6 +1426,26 @@ export class ZcodeAppServerClient {
                 reasoningLevel:
                   updated.options?.reasoningLevel || activeModel?.reasoningLevel || null,
               };
+              if (snapshot && typeof snapshot === "object") {
+                snapshot.settings = {
+                  ...(snapshot.settings || {}),
+                  model: {
+                    ...(snapshot.settings?.model || {}),
+                    current: {
+                      ...(snapshot.settings?.model?.current || {}),
+                      providerId: activeModel.providerId,
+                      modelId: activeModel.modelId,
+                      options: {
+                        ...(snapshot.settings?.model?.current?.options || {}),
+                        ...(activeModel.reasoningLevel
+                          ? { reasoningLevel: activeModel.reasoningLevel }
+                          : {}),
+                      },
+                    },
+                  },
+                };
+                this.sessionSnapshots.set(sessionId, snapshot);
+              }
             } catch (err) {
               if (err.name === "AbortError") throw err;
               modelSwitchWarning = `Could not switch zcode model to ${resolved.value} (${err.message}); continued with ${
@@ -990,7 +1471,11 @@ export class ZcodeAppServerClient {
                 .filter(Boolean);
             }
           }
-          if (supportedLevels && supportedLevels.length > 0 && !supportedLevels.includes(requestedLevel)) {
+          if (
+            supportedLevels &&
+            supportedLevels.length > 0 &&
+            !supportedLevels.includes(requestedLevel)
+          ) {
             this.log(
               `[${this.workerId}] thoughtLevel '${requestedLevel}' unsupported (available: ${supportedLevels.join(
                 ", "
@@ -1005,7 +1490,7 @@ export class ZcodeAppServerClient {
                   thoughtLevel: requestedLevel,
                   persistAsWorkspaceLastUsed: false,
                 },
-                15_000,
+                remainingMs(),
                 signal
               );
               if (activeModel) activeModel.reasoningLevel = requestedLevel;
@@ -1017,20 +1502,37 @@ export class ZcodeAppServerClient {
           }
         }
 
+        // Establish a forward-only cursor before sending. A backward cursor can
+        // miss the newest message when the backend filters rows, which would
+        // leak old history into this turn's response.
         let beforeMessageId = null;
+        const seenMessageIds = new Set();
         if (resumingExisting) {
+          let beforeRes;
           try {
-            const beforeRes = await this.request(
+            beforeRes = await this.request(
               "session/messages",
-              { sessionId, direction: "backward", limit: 1 },
-              15_000,
+              { sessionId, direction: "forward" },
+              remainingMs(),
               signal
             );
-            const messages = extractMessageArray(beforeRes);
-            beforeMessageId = messageIdOf(messages[messages.length - 1]);
           } catch (err) {
             if (err.name === "AbortError") throw err;
-            this.log(`[${this.workerId}] session/messages snapshot warning: ${err.message}`);
+            throw new Error(
+              `Unable to establish a safe pre-turn message cursor for resumed ZCode session '${sessionId}': ${err.message}`
+            );
+          }
+          const messages = extractMessageArray(beforeRes);
+          for (const message of messages) {
+            const id = messageIdOf(message);
+            if (id) seenMessageIds.add(String(id));
+          }
+          for (let idx = messages.length - 1; idx >= 0; idx -= 1) {
+            const id = messageIdOf(messages[idx]);
+            if (id) {
+              beforeMessageId = id;
+              break;
+            }
           }
         }
 
@@ -1050,26 +1552,41 @@ export class ZcodeAppServerClient {
           lastEmit: 0,
           lastActivity: null,
           completion: null,
+          acceptedRevision: null,
+          turnId: null,
+          terminal: false,
+          terminalReason: null,
         };
+        const turn = this.activeTurn;
 
-        const completion = this.createCompletion(sessionId, timeoutMs, signal);
-        this.activeTurn.completion = completion;
+        const completion = this.createCompletion(sessionId, timeoutMs, signal, deadline);
+        turn.completion = completion;
         this.emitActiveProgress(true);
 
         const sendParams = {
           sessionId,
           content: prompt,
           ...(permissionPolicy === "read_only"
-            ? { toolDenylist: [...READ_ONLY_DENYLIST] }
+            ? { toolDenylist: [...ZCODE_MUTATING_DENYLIST] }
             : {}),
         };
 
+        let sendRes;
         try {
-          await this.request("session/send", sendParams, 30_000, signal);
+          sendRes = await this.request("session/send", sendParams, remainingMs(), signal);
         } catch (err) {
           completion.cancel();
           throw err;
         }
+
+        const acceptedRevision = Number(sendRes?.stateRevision);
+        if (Number.isFinite(acceptedRevision)) {
+          turn.acceptedRevision = acceptedRevision;
+        }
+        const acceptedTurnId =
+          sendRes?.turnId || sendRes?.session?.turnId || sendRes?.turn?.turnId || null;
+        if (acceptedTurnId) turn.turnId = String(acceptedTurnId);
+        this.emitActiveProgress(true);
 
         const completionState = await completion.promise;
 
@@ -1080,11 +1597,20 @@ export class ZcodeAppServerClient {
             direction: "forward",
             ...(beforeMessageId ? { afterMessageId: beforeMessageId } : {}),
           },
-          30_000,
+          remainingMs(),
           signal
         );
 
-        const messages = extractMessageArray(messagesRes);
+        const messages = extractMessageArray(messagesRes).filter((message) => {
+          const id = messageIdOf(message);
+          if (id && seenMessageIds.has(String(id))) return false;
+          const msgTurnId =
+            message?.turnId || message?.info?.turnId || message?.info?.turn?.turnId || null;
+          if (turn.turnId && msgTurnId && String(msgTurnId) !== String(turn.turnId)) {
+            return false;
+          }
+          return true;
+        });
         const textChunks = [];
         const toolCalls = [];
         let usage = null;
@@ -1144,8 +1670,8 @@ export class ZcodeAppServerClient {
         }
 
         let responseText = textChunks.join("");
-        if (!responseText && this.activeTurn) {
-          responseText = this.activeTurn.textChunks.join("");
+        if (!responseText && turn) {
+          responseText = turn.textChunks.join("");
         }
 
         if (messageModel) activeModel = messageModel;
@@ -1156,21 +1682,16 @@ export class ZcodeAppServerClient {
           messageError;
 
         if (completionState.reason === "prompt_failed" || messageError) {
-          const detail =
-            completionError?.message ||
-            completionError?.error ||
-            (typeof completionError === "string" ? completionError : null) ||
-            "zcode prompt failed";
-          throw new Error(String(detail));
+          throw toAssistantError(completionError);
         }
 
         const finalToolCalls =
           toolCalls.length > 0
             ? toolCalls
-            : this.activeTurn
-              ? Array.from(this.activeTurn.toolCalls.values())
+            : turn
+              ? Array.from(turn.toolCalls.values())
               : [];
-        const deniedActions = this.activeTurn ? this.activeTurn.deniedActions : [];
+        const deniedActions = turn ? turn.deniedActions : [];
 
         return {
           backend: "zcode-app-server",
@@ -1197,9 +1718,17 @@ export class ZcodeAppServerClient {
         const cancelled = err?.name === "AbortError";
         const timedOut = /timed\s*out/i.test(String(err?.message || ""));
         if ((cancelled || timedOut) && sessionId) {
-          try {
-            await this.request("session/stop", { sessionId }, 5_000);
-          } catch {}
+          const turn = this.activeTurn;
+          this.request("session/stop", { sessionId }, 1_000).catch(() => {});
+          const stoppedCleanly = await this.waitForTurnTermination(turn, 900);
+          if (!stoppedCleanly) {
+            this.log(
+              `[${this.workerId}] Active ZCode turn did not confirm stop within grace period; disposing tainted worker`
+            );
+            this.tainted = true;
+            this.dispose();
+            if (this.onExit) this.onExit(this.workerId);
+          }
         }
         if (cancelled && !(err instanceof Error)) {
           outErr = createAbortError("Job cancelled");
@@ -1215,7 +1744,7 @@ export class ZcodeAppServerClient {
           if (onSessionInvalidated) onSessionInvalidated(sessionId);
         }
         if (outErr && typeof outErr === "object") {
-          if (sessionId && confirmedSession && this.isRunning() && !outErr.sessionId) {
+          if (sessionId && confirmedSession && !outErr.sessionId) {
             outErr.sessionId = sessionId;
           }
           if (!outErr.workerId) outErr.workerId = this.workerId;
@@ -1227,7 +1756,7 @@ export class ZcodeAppServerClient {
     });
   }
 
-  createCompletion(sessionId, timeoutMs, signal) {
+  createCompletion(sessionId, timeoutMs, signal, deadline = Date.now() + timeoutMs) {
     let settled = false;
     let timer = null;
     let resolveFn;
@@ -1270,7 +1799,7 @@ export class ZcodeAppServerClient {
         rejectFn(
           new Error(`zcode app-server prompt timed out after ${timeoutMs}ms`)
         );
-      }, timeoutMs);
+      }, Math.max(0, deadline - Date.now()));
     }
 
     return {
@@ -1342,9 +1871,13 @@ export class ZcodeAppServerClient {
     }
     if (proc) {
       try {
-        proc.removeAllListeners();
-        proc.stderr?.removeAllListeners();
-        proc.stdout?.removeAllListeners();
+        // Process-level listeners can be detached, but leave the stdin/stdout/
+        // stderr "error" listeners attached. Late EPIPE events on closing pipes
+        // must remain handled; they are no-ops because this.proc is now null.
+        proc.removeAllListeners("exit");
+        proc.removeAllListeners("error");
+        proc.stderr?.removeAllListeners("data");
+        proc.stdout?.removeAllListeners("data");
       } catch {}
       if (!proc.killed) {
         try {
@@ -1353,6 +1886,12 @@ export class ZcodeAppServerClient {
       }
     }
   }
+}
+
+function disposedPoolError() {
+  const err = new Error("ZCode app-server pool has been disposed");
+  err.code = "ZCODE_POOL_DISPOSED";
+  return err;
 }
 
 export class ZcodeAppServerPool {
@@ -1371,7 +1910,11 @@ export class ZcodeAppServerPool {
   }) {
     this.zcodeBin = zcodeBin;
     this.zcodeBuiltinConfig = zcodeBuiltinConfig;
-    this.maxConcurrency = Math.min(Math.max(Number(maxConcurrency) || 3, 1), 6);
+    const requestedConcurrency = Number(maxConcurrency);
+    const integerConcurrency = Number.isFinite(requestedConcurrency)
+      ? Math.trunc(requestedConcurrency)
+      : 3;
+    this.maxConcurrency = Math.min(Math.max(integerConcurrency, 1), 6);
     this.idleTimeoutMs = Math.max(Number(idleTimeoutMs) || 600_000, 10_000);
     const parsedBoundIdle = Number(boundSessionIdleTimeoutMs);
     this.boundSessionIdleTimeoutMs =
@@ -1388,13 +1931,16 @@ export class ZcodeAppServerPool {
     this.nextWorkerNum = 1;
     this.slots = new Map();
     this.sessionToWorker = new Map();
+    this.pendingSessions = new Map();
     this.waiters = [];
+    this.disposed = false;
 
     this.reaper = setInterval(() => this.reapIdleWorkers(), 60_000);
     if (typeof this.reaper.unref === "function") this.reaper.unref();
   }
 
   createSlot() {
+    if (this.disposed) throw disposedPoolError();
     const id = `zcode-${this.nextWorkerNum++}`;
     const client = new ZcodeAppServerClient({
       zcodeBin: this.zcodeBin,
@@ -1427,6 +1973,9 @@ export class ZcodeAppServerPool {
         this.sessionToWorker.delete(sid);
       }
     }
+    for (const [sid, ownerId] of this.pendingSessions.entries()) {
+      if (ownerId === workerId) this.pendingSessions.delete(sid);
+    }
     slot.boundSessions.clear();
   }
 
@@ -1446,9 +1995,23 @@ export class ZcodeAppServerPool {
   }
 
   async acquireSlot(sessionId, signal, onProgress) {
+    if (this.disposed) throw disposedPoolError();
     if (signal?.aborted) {
       throw createAbortError("Job cancelled");
     }
+
+    const waitOnSlot = async (target) => {
+      if (onProgress) {
+        onProgress({
+          stage: "queued",
+          workerId: target.id,
+          lastActivity: `Waiting for bound ZCode worker ${target.id}`,
+        });
+      }
+      const waited = await this.waitForSlot((slot) => slot.id === target.id, signal);
+      if (this.disposed) throw disposedPoolError();
+      return waited;
+    };
 
     if (sessionId && this.sessionToWorker.has(sessionId)) {
       const targetId = this.sessionToWorker.get(sessionId);
@@ -1458,28 +2021,38 @@ export class ZcodeAppServerPool {
           target.busy = true;
           return target;
         }
-        if (onProgress) {
-          onProgress({
-            stage: "queued",
-            workerId: target.id,
-            lastActivity: `Waiting for bound ZCode worker ${target.id}`,
-          });
-        }
-        return this.waitForSlot((slot) => slot.id === target.id, signal);
+        return waitOnSlot(target);
       }
       this.sessionToWorker.delete(sessionId);
     }
 
-    const idle = this.pickIdleSlot();
-    if (idle) {
-      idle.busy = true;
-      return idle;
+    // An unbound persisted session is reserved on its first worker immediately,
+    // before session/resume returns. A second concurrent request must queue on
+    // that worker rather than spawning a competing resume on worker 2.
+    if (sessionId && this.pendingSessions.has(sessionId)) {
+      const targetId = this.pendingSessions.get(sessionId);
+      const target = this.slots.get(targetId);
+      if (target) {
+        if (!target.busy) {
+          target.busy = true;
+          return target;
+        }
+        return waitOnSlot(target);
+      }
+      this.pendingSessions.delete(sessionId);
     }
 
+    const reserve = (slot) => {
+      slot.busy = true;
+      if (sessionId) this.pendingSessions.set(sessionId, slot.id);
+      return slot;
+    };
+
+    const idle = this.pickIdleSlot();
+    if (idle) return reserve(idle);
+
     if (this.slots.size < this.maxConcurrency) {
-      const fresh = this.createSlot();
-      fresh.busy = true;
-      return fresh;
+      return reserve(this.createSlot());
     }
 
     if (onProgress) {
@@ -1488,26 +2061,53 @@ export class ZcodeAppServerPool {
         lastActivity: `Waiting for free ZCode pool slot (${this.slots.size}/${this.maxConcurrency} busy)`,
       });
     }
-    return this.waitForSlot(() => true, signal);
+    const slot = await this.waitForSlot(() => true, signal);
+    if (this.disposed) {
+      this.releaseSlot(slot);
+      throw disposedPoolError();
+    }
+    if (sessionId) {
+      const owner = this.sessionToWorker.get(sessionId) || this.pendingSessions.get(sessionId);
+      if (owner && owner !== slot.id) {
+        // Another same-session waiter won a different slot in the same tick.
+        // Give this slot back and queue on the owner instead.
+        this.releaseSlot(slot);
+        return this.acquireSlot(sessionId, signal, onProgress);
+      }
+      this.pendingSessions.set(sessionId, slot.id);
+    }
+    return slot;
   }
 
   waitForSlot(predicate, signal) {
     return new Promise((resolve, reject) => {
+      if (this.disposed) {
+        reject(disposedPoolError());
+        return;
+      }
       if (signal?.aborted) {
         reject(createAbortError("Job cancelled"));
         return;
       }
-      const waiter = {
-        predicate,
-        resolve: (slot) => {
-          if (signal) signal.removeEventListener("abort", onAbort);
-          resolve(slot);
-        },
+      const detach = () => {
+        if (signal) signal.removeEventListener("abort", onAbort);
       };
       const onAbort = () => {
         const idx = this.waiters.indexOf(waiter);
         if (idx !== -1) this.waiters.splice(idx, 1);
+        detach();
         reject(createAbortError("Job cancelled"));
+      };
+      const waiter = {
+        predicate,
+        resolve: (slot) => {
+          detach();
+          resolve(slot);
+        },
+        reject: (err) => {
+          detach();
+          reject(err);
+        },
       };
       if (signal) signal.addEventListener("abort", onAbort, { once: true });
       this.waiters.push(waiter);
@@ -1515,7 +2115,12 @@ export class ZcodeAppServerPool {
   }
 
   releaseSlot(slot) {
+    if (!slot) return;
     slot.lastUsedAt = Date.now();
+    if (this.disposed || !this.slots.has(slot.id)) {
+      slot.busy = false;
+      return;
+    }
     const idx = this.waiters.findIndex((w) => w.predicate(slot));
     if (idx !== -1) {
       const [waiter] = this.waiters.splice(idx, 1);
@@ -1550,8 +2155,10 @@ export class ZcodeAppServerPool {
   }
 
   async runPrompt(args, hooks = {}) {
+    if (this.disposed) throw disposedPoolError();
     const requestedSessionId = args?.sessionId ? String(args.sessionId) : null;
     const slot = await this.acquireSlot(requestedSessionId, hooks.signal, hooks.onProgress);
+    if (this.disposed) throw disposedPoolError();
     const sessionConfirmed = Boolean(
       requestedSessionId &&
         slot.boundSessions.has(requestedSessionId) &&
@@ -1559,12 +2166,18 @@ export class ZcodeAppServerPool {
     );
     const bindSession = (sid) => {
       if (!sid) return;
+      if (this.disposed || !this.slots.has(slot.id)) return;
+      if (requestedSessionId && requestedSessionId !== sid) {
+        this.pendingSessions.delete(requestedSessionId);
+      }
+      this.pendingSessions.delete(sid);
       slot.boundSessions.add(sid);
       this.sessionToWorker.set(sid, slot.id);
     };
     const invalidateSession = (sid) => {
       if (!sid) return;
       slot.boundSessions.delete(sid);
+      this.pendingSessions.delete(sid);
       if (this.sessionToWorker.get(sid) === slot.id) {
         this.sessionToWorker.delete(sid);
       }
@@ -1581,11 +2194,15 @@ export class ZcodeAppServerPool {
       }
       return res;
     } finally {
+      if (requestedSessionId && this.pendingSessions.get(requestedSessionId) === slot.id) {
+        this.pendingSessions.delete(requestedSessionId);
+      }
       this.releaseSlot(slot);
     }
   }
 
   async closeSession(sessionId) {
+    if (this.disposed) throw disposedPoolError();
     if (!sessionId || typeof sessionId !== "string") {
       throw new Error("`sessionId` (string) is required.");
     }
@@ -1602,6 +2219,7 @@ export class ZcodeAppServerPool {
     try {
       const res = await slot.client.closeSession(sessionId);
       slot.boundSessions.delete(sessionId);
+      this.pendingSessions.delete(sessionId);
       if (this.sessionToWorker.get(sessionId) === slot.id) {
         this.sessionToWorker.delete(sessionId);
       }
@@ -1629,17 +2247,32 @@ export class ZcodeAppServerPool {
   }
 
   async ensurePrimaryHandshake() {
+    if (this.disposed) throw disposedPoolError();
     let slot = this.slots.values().next().value;
     if (!slot) slot = this.createSlot();
     return slot.client.ensureStarted();
   }
 
   dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
     clearInterval(this.reaper);
-    for (const slot of this.slots.values()) {
-      slot.client.dispose();
+    const err = disposedPoolError();
+    const waiters = this.waiters.splice(0);
+    for (const waiter of waiters) {
+      try {
+        waiter.reject(err);
+      } catch {}
     }
+    this.pendingSessions.clear();
+    const slots = Array.from(this.slots.values());
     this.slots.clear();
     this.sessionToWorker.clear();
+    for (const slot of slots) {
+      slot.busy = false;
+      slot.boundSessions.clear();
+      slot.client.dispose();
+    }
   }
+
 }

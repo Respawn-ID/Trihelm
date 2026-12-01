@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -124,6 +124,42 @@ test("install.mjs auto-detects ZCode from ZCODE_BIN and omits builtin config whe
     assert.equal(entry.env.ZCODE_BIN, fakeZcode);
     assert.equal(entry.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, undefined);
     assert.equal(entry.env.ZCODE_MAX_CONCURRENCY, undefined);
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("install.mjs rejects non-integer or out-of-range concurrency flags", () => {
+  const sandbox = makeTempDir("trihelm-concurrency-validation-");
+  try {
+    const baseArgs = [
+      INSTALL_SCRIPT,
+      "--dry-run",
+      "--skip-npm",
+      "--plugin-dir",
+      path.join(sandbox, "plugin"),
+      "--mcp-config",
+      path.join(sandbox, "mcp.json"),
+    ];
+    for (const flag of ["--zcode-concurrency", "--dsh-concurrency"]) {
+      for (const value of ["garbage", "0", "7", "2.5"]) {
+        const res = spawnSync(process.execPath, [...baseArgs, flag, value], {
+          encoding: "utf8",
+        });
+        assert.notEqual(res.status, 0, `${flag} ${value} must fail`);
+        assert.match(
+          res.stderr,
+          new RegExp(`${flag.replace(/-/g, "\\-")} must be an integer from 1 to 6`)
+        );
+      }
+    }
+    for (const value of ["1", "6"]) {
+      const res = spawnSync(process.execPath, [...baseArgs, "--zcode-concurrency", value], {
+        encoding: "utf8",
+      });
+      assert.equal(res.status, 0, `valid concurrency ${value} must be accepted`);
+      assert.match(res.stdout, new RegExp(`ZCODE_MAX_CONCURRENCY": "${value}"`));
+    }
   } finally {
     fs.rmSync(sandbox, { recursive: true, force: true });
   }

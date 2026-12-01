@@ -61,19 +61,24 @@ Report: 列出改动文件、实际执行命令的最后 10-20 行输出；凡�
 **ZCode 派发示例**（默认不传 `provider` / `model`，自动沿用本机已配置的 ZCode 默认模型）：
 
 ```js
-await zcode_run({
+const job = await zcode_run({
   cwd: worktreePath,
   taskId: "api-idempotency-fix",
   acceptance: "重复请求返回同一结果，原有单测全绿",
   prompt: "按上面四段契约修复幂等键冲突，并补 3 条单测。",
   allowedPaths: ["src/api/**", "test/api/**"],
   forbiddenPaths: [".env*", ".git/"],
-  reasoningEffort: "low",   // 简单修 Bug / 样板 / 单测用 low；复杂多文件用 high；整仓 1M 用 max + async
+  permissionPolicy: "allow_all", // 写任务必须显式允许编辑；服务端仍会以 build 模式逐次校验路径
+  reasoningEffort: "low",        // 简单修 Bug / 样板 / 单测用 low；复杂多文件用 high；整仓 1M 用 max + async
   async: true
 });
 
-// 收尾：释放该 ZCode 会话
-await zcode_close(sessionId);
+// 异步任务不会直接返回 sessionId：先等到 job 完成，再从 job_status 的结果里取。
+const completed = await job_status({ jobId: job.jobId, waitSeconds: 0 });
+const sessionId = completed.result.sessionId;
+
+// 收尾：必须以对象参数释放该 ZCode 会话
+await zcode_close({ sessionId });
 ```
 
 ---
@@ -158,4 +163,4 @@ await zcode_close(sessionId);
 ### 3. 会话卫生
 - **返工**：复用原实现方的 `sessionId`（DSH / ZCode 并发池按亲和路由回原进程）或 `threadId`（Codex）。
 - **验收**：永远开新会话（`verdictMode: true` 强制拒绝传 `sessionId`/`threadId`）。
-- **收尾**：任务结束后调用 `dsh_close(sessionId)` 或 `zcode_close(sessionId)` 释放会话；清理已合并的临时 Worktree。
+- **收尾**：任务结束后调用 `dsh_close({ sessionId })` 或 `zcode_close({ sessionId })` 释放会话；清理已合并的临时 Worktree。

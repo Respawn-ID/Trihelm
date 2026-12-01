@@ -29,6 +29,15 @@ const PLUGIN_ID = "codex-dsh-orchestrator";
 const COPY_ITEMS = ["plugin.json", "assets", "rules", "skills", "server"];
 const SKIP_NAMES = new Set(["node_modules", ".git", ".DS_Store", "test"]);
 
+function parseConcurrency(value, flag) {
+  if (typeof value !== "string" || !/^[1-6]$/.test(value)) {
+    throw new Error(
+      `${flag} must be an integer from 1 to 6 (received: ${JSON.stringify(value)})`
+    );
+  }
+  return value;
+}
+
 function parseArgs(argv) {
   const home = os.homedir();
   const opts = {
@@ -60,9 +69,12 @@ function parseArgs(argv) {
     else if (a === "--data-dir" && argv[i + 1]) opts.dataDir = path.resolve(argv[++i]);
     else if (a === "--codex-bin" && argv[i + 1]) opts.codexBin = argv[++i];
     else if (a === "--dsh-bin" && argv[i + 1]) opts.dshBin = argv[++i];
-    else if (a === "--dsh-concurrency" && argv[i + 1]) opts.dshConcurrency = argv[++i];
-    else if (a === "--zcode-bin" && argv[i + 1]) opts.zcodeBin = argv[++i];
-    else if (a === "--zcode-concurrency" && argv[i + 1]) opts.zcodeConcurrency = argv[++i];
+    else if (a === "--dsh-concurrency" && argv[i + 1]) {
+      opts.dshConcurrency = parseConcurrency(argv[++i], "--dsh-concurrency");
+    } else if (a === "--zcode-bin" && argv[i + 1]) opts.zcodeBin = argv[++i];
+    else if (a === "--zcode-concurrency" && argv[i + 1]) {
+      opts.zcodeConcurrency = parseConcurrency(argv[++i], "--zcode-concurrency");
+    }
     else if (a === "--node-bin" && argv[i + 1]) opts.nodeBin = argv[++i];
     else if (a === "-h" || a === "--help") {
       printHelp();
