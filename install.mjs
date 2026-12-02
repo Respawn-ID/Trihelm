@@ -163,24 +163,13 @@ function isFile(p) {
 
 /**
  * Resolves the builtin provider config for the ZCode binary being installed.
- * A bundled macOS config is only valid for binaries inside that same app
- * bundle; otherwise an ambient ZCODE_BUILTIN_PROVIDER_CONFIG_FILE from the
- * host would leak into an install that targets a different (or fake) binary.
+ * The shared path helper only accepts a bundled macOS config when the selected
+ * binary lives inside that same app bundle; otherwise an ambient
+ * ZCODE_BUILTIN_PROVIDER_CONFIG_FILE from the host must not leak into an
+ * install that targets a different (or fake) binary.
  */
 function resolveInstallerZcodeBuiltin(zcodeBin) {
-  const fromEnv = process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE?.trim();
-  if (fromEnv) {
-    const marker = ".app/Contents/";
-    const at = fromEnv.indexOf(marker);
-    if (at === -1) return fromEnv;
-    const appRoot = path.resolve(fromEnv.slice(0, at + 4));
-    const resolvedBin = zcodeBin ? path.resolve(zcodeBin) : "";
-    if (resolvedBin === appRoot || resolvedBin.startsWith(`${appRoot}${path.sep}`)) {
-      return fromEnv;
-    }
-    // Stale host-bundle config: infer from the explicitly selected binary.
-  }
-  return resolveZcodeBuiltinConfig(zcodeBin, { env: {} });
+  return resolveZcodeBuiltinConfig(zcodeBin, { env: process.env });
 }
 
 function runNpmInstall(serverDir) {

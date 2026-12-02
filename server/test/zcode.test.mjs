@@ -1608,7 +1608,9 @@ test("ZCode waiter handoff restores session ownership before resolving a third a
 
     // Simulate the bound worker failing while the second caller is queued.
     pool.handleWorkerExit(first.id);
-    assert.equal(pool.pendingSessions.has(sessionId), false);
+    // The active lease survives until releaseSlot; the queued caller must not
+    // let a third acquire bind the same session to a second worker.
+    assert.equal(pool.pendingSessions.get(sessionId), first.id);
     assert.equal(pool.sessionToWorker.has(sessionId), false);
 
     pool.releaseSlot(first);

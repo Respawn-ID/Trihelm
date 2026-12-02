@@ -40,8 +40,14 @@ export class ZcodeAppServerClient {
     env = process.env,
   }) {
     this.zcodeBin = zcodeBin;
-    this.zcodeBuiltinConfig =
-      zcodeBuiltinConfig || resolveZcodeBuiltinConfig(zcodeBin) || null;
+    this.env = env || process.env;
+    // Resolve explicit overrides and ambient env through the same bundle
+    // compatibility helper used by install.mjs and index.mjs. A config that
+    // belongs to a different macOS ZCode.app bundle is never accepted.
+    this.zcodeBuiltinConfig = resolveZcodeBuiltinConfig(zcodeBin, {
+      env: this.env,
+      explicitConfig: zcodeBuiltinConfig,
+    });
     this.defaultSyncTimeoutMs = defaultSyncTimeoutMs;
     this.resolveCwd = resolveCwd;
     this.resolveTimeoutMs = resolveTimeoutMs;
@@ -49,7 +55,6 @@ export class ZcodeAppServerClient {
     this.log = log;
     this.workerId = workerId;
     this.onExit = onExit;
-    this.env = env || process.env;
 
     this.proc = null;
     this.rl = null;
@@ -73,6 +78,10 @@ export class ZcodeAppServerClient {
     const env = { ...this.env };
     if (this.zcodeBuiltinConfig) {
       env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = this.zcodeBuiltinConfig;
+    } else {
+      // Never leak an incompatible ambient ZCode.app config inherited by the
+      // MCP server into a child process running an unrelated binary.
+      delete env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE;
     }
     return env;
   }
@@ -1616,6 +1625,10 @@ export class ZcodeAppServerClient {
         // must remain handled; they are no-ops because this.proc is now null.
         proc.removeAllListeners("exit");
         proc.removeAllListeners("error");
+        // Late asynchronous spawn errors (ENOENT/EACCES) can fire after
+        // dispose removed the generation-aware handler. Keep a no-op sink
+        // attached so they can never become an uncaught 'error' event.
+        proc.on("error", () => {});
         proc.stderr?.removeAllListeners("data");
         proc.stdout?.removeAllListeners("data");
       } catch {}

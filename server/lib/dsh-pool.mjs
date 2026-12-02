@@ -261,6 +261,7 @@ export class DshAcpClient {
     log = () => {},
     workerId = "dsh-1",
     onExit = null,
+    cancelGraceMs = 800,
   }) {
     this.dshBin = dshBin;
     this.dshArgs = dshArgs;
@@ -271,6 +272,11 @@ export class DshAcpClient {
     this.log = log;
     this.workerId = workerId;
     this.onExit = onExit;
+    const parsedCancelGrace = Number(cancelGraceMs);
+    this.cancelGraceMs =
+      Number.isFinite(parsedCancelGrace) && parsedCancelGrace >= 0
+        ? parsedCancelGrace
+        : 800;
 
     this.proc = null;
     this.rl = null;
@@ -282,6 +288,7 @@ export class DshAcpClient {
     this.activeTurn = null;
     this.sessionModels = new Map();
     this.queue = Promise.resolve();
+    this.tainted = false;
   }
 
   isRunning() {
@@ -294,7 +301,13 @@ export class DshAcpClient {
     }
 
     this.initPromise = (async () => {
-      const proc = spawn(this.dshBin, this.dshArgs, {
+      // JS bundles must run through the current Node executable; executing a
+      // `.mjs`/`.cjs` file directly relies on slow/ambiguous shebang handling
+      // (and fails entirely on hosts without a node on PATH).
+      const useNodeBundle = /\.(?:cjs|js|mjs)$/i.test(String(this.dshBin));
+      const command = useNodeBundle ? process.execPath : this.dshBin;
+      const args = useNodeBundle ? [this.dshBin, ...this.dshArgs] : this.dshArgs;
+      const proc = spawn(command, args, {
         stdio: ["pipe", "pipe", "pipe"],
         env: process.env,
       });
@@ -441,7 +454,8 @@ export class DshAcpClient {
     }
   }
 
-  request(method, params, timeoutMs = this.defaultSyncTimeoutMs, signal = null) {
+  request(method, params, timeoutMs = this.defaultSyncTimeoutMs, signal = null, options = {}) {
+    const { keepPendingOnDetach = false, onSettled = null } = options;
     return new Promise((resolve, reject) => {
       if (signal?.aborted) {
         reject(createAbortError("Job cancelled"));
@@ -449,21 +463,46 @@ export class DshAcpClient {
       }
 
       const id = this.nextId++;
+      let callerSettled = false;
+      let rpcSettled = false;
+
+      const markRpcSettled = () => {
+        if (rpcSettled) return;
+        rpcSettled = true;
+        if (onSettled) {
+          try {
+            onSettled();
+          } catch {}
+        }
+      };
+
+      const settleCaller = (fn, value) => {
+        if (callerSettled) return;
+        callerSettled = true;
+        fn(value);
+      };
+
       const cleanupListeners = () => {
         clearTimeout(timer);
         if (signal) signal.removeEventListener("abort", onAbort);
       };
 
       const onAbort = () => {
-        this.pending.delete(id);
         cleanupListeners();
-        reject(createAbortError("Job cancelled"));
+        // A cancelled/timed-out prompt may still receive a late terminal
+        // response. Keep its pending entry (when asked) so `onSettled` can
+        // fire and the caller knows the subprocess is quiescent.
+        if (!keepPendingOnDetach) this.pending.delete(id);
+        settleCaller(reject, createAbortError("Job cancelled"));
       };
 
       const timer = setTimeout(() => {
-        this.pending.delete(id);
         cleanupListeners();
-        reject(new Error(`dsh ACP request '${method}' timed out after ${timeoutMs}ms`));
+        if (!keepPendingOnDetach) this.pending.delete(id);
+        settleCaller(
+          reject,
+          new Error(`dsh ACP request '${method}' timed out after ${timeoutMs}ms`)
+        );
       }, timeoutMs);
 
       if (signal) signal.addEventListener("abort", onAbort, { once: true });
@@ -471,11 +510,13 @@ export class DshAcpClient {
       this.pending.set(id, {
         resolve: (val) => {
           cleanupListeners();
-          resolve(val);
+          markRpcSettled();
+          settleCaller(resolve, val);
         },
         reject: (err) => {
           cleanupListeners();
-          reject(err);
+          markRpcSettled();
+          settleCaller(reject, err);
         },
         timer,
         method,
@@ -493,7 +534,8 @@ export class DshAcpClient {
       } catch (err) {
         this.pending.delete(id);
         cleanupListeners();
-        reject(err);
+        markRpcSettled();
+        settleCaller(reject, err);
       }
     });
   }
@@ -614,6 +656,9 @@ export class DshAcpClient {
 
   handleSessionUpdate(params) {
     if (!this.activeTurn || !params) return;
+    // A timed-out/cancelled turn may still receive late chunks while we wait
+    // for its terminal RPC settlement. Never let those pollute a later turn.
+    if (this.activeTurn.aborted) return;
     if (params.sessionId && params.sessionId !== this.activeTurn.sessionId) return;
 
     const update = params.update || params;
@@ -789,19 +834,42 @@ export class DshAcpClient {
         deniedActions: [],
         onProgress,
         lastEmit: 0,
+        aborted: false,
       };
       this.emitActiveProgress(true);
 
-      const onAbortCancel = () => {
+      let cancelAttempted = false;
+      let cancelSucceeded = false;
+      const attemptCancel = () => {
+        if (cancelAttempted) return cancelSucceeded;
+        cancelAttempted = true;
         try {
           this.sendRaw({
             jsonrpc: "2.0",
             method: "session/cancel",
             params: { sessionId },
           });
-        } catch {}
+          cancelSucceeded = true;
+        } catch {
+          cancelSucceeded = false;
+        }
+        return cancelSucceeded;
+      };
+      const onAbortCancel = () => {
+        attemptCancel();
       };
       if (signal) signal.addEventListener("abort", onAbortCancel, { once: true });
+
+      let markPromptSettled;
+      const promptSettled = new Promise((resolve) => {
+        markPromptSettled = resolve;
+      });
+      let promptRpcSettled = false;
+      const onPromptSettled = () => {
+        if (promptRpcSettled) return;
+        promptRpcSettled = true;
+        markPromptSettled();
+      };
 
       try {
         const promptRes = await this.request(
@@ -811,7 +879,8 @@ export class DshAcpClient {
             prompt: [{ type: "text", text: prompt }],
           },
           timeoutMs,
-          signal
+          signal,
+          { keepPendingOnDetach: true, onSettled: onPromptSettled }
         );
 
         const responseText = this.activeTurn.textChunks.join("");
@@ -835,8 +904,43 @@ export class DshAcpClient {
         };
       } catch (err) {
         let outErr = err;
-        if (err?.message?.includes("timed out")) {
-          onAbortCancel();
+        const cancelled = err?.name === "AbortError";
+        const timedOut = /timed\s*out/i.test(String(err?.message || ""));
+
+        if ((cancelled || timedOut) && sessionId) {
+          // Suppress late session/update chunks for the abandoned turn while
+          // waiting for the original RPC to settle.
+          if (this.activeTurn) this.activeTurn.aborted = true;
+          const cancelOk = attemptCancel();
+          let settledCleanly = false;
+          if (cancelOk) {
+            let graceTimer = null;
+            const graceElapsed = new Promise((resolve) => {
+              graceTimer = setTimeout(() => resolve(false), this.cancelGraceMs);
+            });
+            settledCleanly = await Promise.race([
+              promptSettled.then(() => true),
+              graceElapsed,
+            ]);
+            if (graceTimer) clearTimeout(graceTimer);
+          }
+          if (!settledCleanly) {
+            this.log(
+              `[${this.workerId}] session/prompt did not settle after ${
+                cancelled ? "cancellation" : "timeout"
+              } within ${this.cancelGraceMs}ms${
+                cancelOk ? "" : " (session/cancel failed)"
+              }; disposing tainted worker`
+            );
+            this.tainted = true;
+            this.sessionModels.delete(sessionId);
+            this.dispose();
+            if (onSessionInvalidated) onSessionInvalidated(sessionId);
+            if (this.onExit) this.onExit(this.workerId);
+          }
+        }
+
+        if (timedOut) {
           outErr = new Error(
             `${err.message}${isAsync ? "" : " (use async: true for long-running coding tasks)"}`
           );
@@ -907,6 +1011,10 @@ export class DshAcpClient {
         // must remain handled; they are no-ops because this.proc is now null.
         proc.removeAllListeners("exit");
         proc.removeAllListeners("error");
+        // Late asynchronous spawn errors (ENOENT/EACCES) can fire after
+        // dispose removed the generation-aware handler. Keep a no-op sink
+        // attached so they can never become an uncaught 'error' event.
+        proc.on("error", () => {});
         proc.stderr?.removeAllListeners("data");
         proc.stdout?.removeAllListeners("data");
       } catch {}
@@ -931,6 +1039,7 @@ export class DshAcpPool extends WorkerPool {
     resolveTimeoutMs,
     truncate,
     log = () => {},
+    cancelGraceMs = 800,
   }) {
     super({
       workerPrefix: "dsh",
@@ -951,6 +1060,7 @@ export class DshAcpPool extends WorkerPool {
           log,
           workerId,
           onExit,
+          cancelGraceMs,
         }),
     });
 
@@ -960,5 +1070,6 @@ export class DshAcpPool extends WorkerPool {
     this.resolveCwd = resolveCwd;
     this.resolveTimeoutMs = resolveTimeoutMs;
     this.truncate = truncate;
+    this.cancelGraceMs = cancelGraceMs;
   }
 }

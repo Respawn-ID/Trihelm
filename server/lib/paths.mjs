@@ -221,9 +221,52 @@ export function resolveZcodeBin({
   return firstExisting(fallbacks) || "zcode";
 }
 
-export function resolveZcodeBuiltinConfig(zcodeBin, { env = process.env } = {}) {
-  const explicit = env?.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE?.trim();
-  if (explicit) return explicit;
+function resolveRealPath(filePath) {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+function macAppBundleRoot(filePath) {
+  if (!filePath || typeof filePath !== "string") return null;
+  const resolved = resolveRealPath(filePath);
+  const match = /^(.*?\.app)(?:[/\\])Contents(?:[/\\])/i.exec(resolved);
+  if (!match) return null;
+  return process.platform === "win32" ? match[1].toLowerCase() : match[1];
+}
+
+/**
+ * A macOS `ZCode.app` bundle provider config is only valid for binaries that
+ * live inside that same app bundle. Standalone config files (or explicitly
+ * selected non-bundle paths) remain portable and are always accepted.
+ */
+export function isZcodeBuiltinConfigCompatible(zcodeBin, configPath) {
+  if (!configPath || typeof configPath !== "string") return false;
+  const configAppRoot = macAppBundleRoot(configPath);
+  if (!configAppRoot) return true;
+  if (!zcodeBin || typeof zcodeBin !== "string") return false;
+  const binAppRoot = macAppBundleRoot(zcodeBin);
+  return Boolean(binAppRoot && binAppRoot === configAppRoot);
+}
+
+export function resolveZcodeBuiltinConfig(
+  zcodeBin,
+  { env = process.env, explicitConfig = null } = {}
+) {
+  const explicit =
+    typeof explicitConfig === "string" ? explicitConfig.trim() : "";
+  if (explicit) {
+    return isZcodeBuiltinConfigCompatible(zcodeBin, explicit) ? explicit : null;
+  }
+
+  const fromEnv = env?.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE?.trim();
+  if (fromEnv) {
+    if (isZcodeBuiltinConfigCompatible(zcodeBin, fromEnv)) return fromEnv;
+    // Ambient bundle config for a different binary (or an unrelated standalone
+    // binary) must not leak into this spawn; fall through to inference.
+  }
 
   if (!zcodeBin || typeof zcodeBin !== "string") return null;
   const binDir = path.dirname(zcodeBin);
@@ -231,7 +274,8 @@ export function resolveZcodeBuiltinConfig(zcodeBin, { env = process.env } = {}) 
     path.join(binDir, "..", "config", "provider", "zcode-builtin.json"),
     path.join(binDir, "provider", "zcode-builtin.json"),
   ];
-  return firstExisting(candidates) || null;
+  const found = firstExisting(candidates) || null;
+  return found && isZcodeBuiltinConfigCompatible(zcodeBin, found) ? found : null;
 }
 
 export function resolveZcodeSpawnSpec(

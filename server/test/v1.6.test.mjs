@@ -5,12 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { DshAcpClient, DshAcpPool } from "../lib/dsh-pool.mjs";
 import * as zcodePoolModule from "../lib/zcode-pool.mjs";
 import * as zcodeProtocol from "../lib/zcode-protocol.mjs";
-import { normalizeConcurrency } from "../lib/worker-pool.mjs";
+import { normalizeConcurrency, WorkerPool } from "../lib/worker-pool.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_ENTRY = path.resolve(__dirname, "../index.mjs");
@@ -133,6 +133,141 @@ rl.on("line", (line) => {
   );
   fs.chmodSync(file, 0o755);
   return file;
+}
+
+function createStubPool(maxConcurrency) {
+  return new WorkerPool({
+    workerPrefix: "stub",
+    maxConcurrency,
+    idleTimeoutMs: 10_000,
+    boundSessionIdleTimeoutMs: 20_000,
+    log: () => {},
+    createClient: () => ({
+      isRunning: () => true,
+      dispose: () => {},
+      closeSession: async () => ({ closed: true }),
+      runPrompt: async () => ({}),
+    }),
+  });
+}
+
+function writeStubbornDsh(tmpDir, { name = "stubborn-dsh" } = {}) {
+  const file = path.join(tmpDir, `${name}.mjs`);
+  fs.writeFileSync(
+    file,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+
+// Deliberately ignore SIGTERM so the client must detach a dirty process
+// instead of relying on the child to die promptly. The self-exit timer keeps
+// the stray process from lingering after the test completes.
+process.on("SIGTERM", () => {});
+setTimeout(() => process.exit(0), 700);
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const fallbackSessionId = "stubborn-session";
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "stubborn-dsh" } } });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: fallbackSessionId, configOptions: [] } });
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    const text = (msg.params && msg.params.prompt && msg.params.prompt[0] && msg.params.prompt[0].text) || "";
+    const sessionId = (msg.params && msg.params.sessionId) || fallbackSessionId;
+    if (text.includes("FIRST_TIMEOUT")) {
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "STALE" } },
+          },
+        });
+      }, 90);
+      setTimeout(() => {
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }, 170);
+    } else {
+      setTimeout(() => {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "CURRENT" } },
+          },
+        });
+      }, 130);
+      setTimeout(() => {
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      }, 140);
+    }
+    return;
+  }
+
+  if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+
+  send({ jsonrpc: "2.0", id: msg.id, result: {} });
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
+function runNodeScript(script, timeoutMs = 8_000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {}
+      reject(new Error(`child node script timed out\n${stderr}`));
+    }, timeoutMs);
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("exit", (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal, stdout, stderr });
+    });
+  });
 }
 
 function createDshPool(mockDsh, tmpDir, options = {}) {
@@ -399,7 +534,9 @@ test("DshAcpPool serializes concurrent unbound resumes and preserves single-owne
     assert.equal(handoffPool.getPoolStats().queuedWaiters, 1);
 
     handoffPool.handleWorkerExit(first.id);
-    assert.equal(handoffPool.pendingSessions.has(sessionId), false);
+    // A busy slot keeps its active lease until releaseSlot; dropping it here
+    // would let a concurrent acquire bind the same session to a second worker.
+    assert.equal(handoffPool.pendingSessions.get(sessionId), first.id);
     assert.equal(handoffPool.sessionToWorker.has(sessionId), false);
 
     handoffPool.releaseSlot(first);
@@ -589,4 +726,363 @@ test("orchestrator_status probes DSH and ZCode concurrently and isolates failure
     await server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// v1.6.0 Codex Sol review regressions
+// ---------------------------------------------------------------------------
+
+test("WorkerPool keeps a busy session lease through worker exit and never double-owns", async () => {
+  const pool = createStubPool(2);
+  try {
+    const a = await pool.acquireSlot("same");
+    assert.equal(a.id, "stub-1");
+    assert.equal(pool.pendingSessions.get("same"), a.id);
+    assert.equal(a.activeSessionId, "same");
+
+    const queued = pool.acquireSlot("same");
+    await delay(0);
+    assert.equal(pool.getPoolStats().queuedWaiters, 1);
+
+    pool.handleWorkerExit(a.id);
+    // The busy lease must survive the exit notification until releaseSlot.
+    assert.equal(pool.pendingSessions.get("same"), a.id);
+    assert.equal(pool.sessionToWorker.has("same"), false);
+
+    const newer = pool.acquireSlot("same");
+    await delay(0);
+    assert.equal(pool.getPoolStats().queuedWaiters, 2);
+    assert.equal(pool.slots.size, 1, "a newer caller must not bind a second worker");
+
+    pool.releaseSlot(a);
+    const queuedSlot = await queued;
+    assert.equal(queuedSlot.id, a.id);
+    assert.equal(pool.pendingSessions.get("same"), a.id);
+    assert.equal(pool.getPoolStats().busyWorkers, 1);
+
+    pool.releaseSlot(queuedSlot);
+    const newerSlot = await newer;
+    assert.equal(newerSlot.id, a.id);
+    assert.equal(pool.pendingSessions.get("same"), a.id);
+    assert.equal(pool.getPoolStats().busyWorkers, 1);
+    assert.equal(pool.slots.size, 1);
+
+    pool.releaseSlot(newerSlot);
+    assert.equal(pool.getPoolStats().busyWorkers, 0);
+  } finally {
+    pool.dispose();
+  }
+});
+
+test("WorkerPool keeps same-session waiters strictly FIFO across owner exit", async () => {
+  const pool = createStubPool(2);
+  try {
+    const order = [];
+    const first = await pool.acquireSlot("fifo-session");
+    order.push(1);
+
+    const secondPromise = pool.acquireSlot("fifo-session").then((slot) => {
+      order.push(2);
+      return slot;
+    });
+    await delay(0);
+    assert.equal(pool.getPoolStats().queuedWaiters, 1);
+
+    // The owner "exits" while the second caller is queued. A newer acquire
+    // must queue behind it instead of grabbing a fresh second worker.
+    pool.handleWorkerExit(first.id);
+    const thirdPromise = pool.acquireSlot("fifo-session").then((slot) => {
+      order.push(3);
+      return slot;
+    });
+    await delay(0);
+    assert.equal(pool.getPoolStats().queuedWaiters, 2);
+    assert.equal(pool.slots.size, 1, "the newer caller must not spawn a second worker");
+
+    pool.releaseSlot(first);
+    const second = await secondPromise;
+    assert.deepEqual(order, [1, 2], "the earlier waiter must execute first");
+    assert.equal(second.id, first.id);
+    assert.equal(pool.getPoolStats().busyWorkers, 1);
+
+    pool.releaseSlot(second);
+    const third = await thirdPromise;
+    assert.deepEqual(order, [1, 2, 3]);
+    assert.equal(third.id, first.id);
+    pool.releaseSlot(third);
+  } finally {
+    pool.dispose();
+  }
+});
+
+test("DshAcpClient disposes a stubborn timed-out worker so late STALE chunks never leak", async () => {
+  const tmpDir = makeTempDir("trihelm-v16-dsh-stale-");
+  const mockDsh = writeStubbornDsh(tmpDir);
+  const pool = createDshPool(mockDsh, tmpDir, {
+    maxConcurrency: 1,
+    cancelGraceMs: 50,
+  });
+  try {
+    await assert.rejects(
+      () => pool.runPrompt({ prompt: "FIRST_TIMEOUT", cwd: tmpDir, timeoutMs: 60 }),
+      /timed out/i
+    );
+
+    const slot = pool.slots.get("dsh-1");
+    assert.ok(slot, "the pool slot must still exist after a tainted timeout");
+    assert.equal(slot.client.tainted, true);
+    assert.equal(slot.client.proc, null);
+    assert.equal(pool.sessionToWorker.has("stubborn-session"), false);
+    assert.equal(pool.pendingSessions.has("stubborn-session"), false);
+
+    const current = await pool.runPrompt({
+      prompt: "CURRENT",
+      cwd: tmpDir,
+      sessionId: "stubborn-session",
+      timeoutMs: 2_000,
+    });
+    assert.match(current.response, /CURRENT/);
+    assert.doesNotMatch(current.response, /STALE/);
+    assert.equal(current.response.includes("STALECURRENT"), false);
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Immediate dispose after spawning a missing binary never emits an uncaught ENOENT error", async () => {
+  const tmpDir = makeTempDir("trihelm-v16-missing-bin-");
+  const missing = path.join(tmpDir, "definitely-not-a-real-binary");
+  const dshUrl = pathToFileURL(path.resolve(__dirname, "../lib/dsh-pool.mjs")).href;
+  const zcodeUrl = pathToFileURL(path.resolve(__dirname, "../lib/zcode-pool.mjs")).href;
+  const script = `
+import { DshAcpClient } from ${JSON.stringify(dshUrl)};
+import { ZcodeAppServerClient } from ${JSON.stringify(zcodeUrl)};
+
+let uncaught = 0;
+let unhandled = 0;
+process.on("uncaughtException", (err) => {
+  uncaught += 1;
+  process.stderr.write("UNCAUGHT:" + (err?.message || err) + "\\n");
+});
+process.on("unhandledRejection", (err) => {
+  unhandled += 1;
+  process.stderr.write("UNHANDLED:" + (err?.message || err) + "\\n");
+});
+
+const missing = ${JSON.stringify(missing)};
+
+async function startThenDispose(client) {
+  const started = client.ensureStarted();
+  started.catch(() => {});
+  client.dispose();
+  let rejected = false;
+  try {
+    await started;
+  } catch {
+    rejected = true;
+  }
+  return rejected;
+}
+
+const dshRejected = await startThenDispose(new DshAcpClient({
+  dshBin: missing,
+  dshArgs: [],
+  resolveCwd: (cwd) => cwd,
+  resolveTimeoutMs: () => 1000,
+  truncate: (s) => s,
+  log: () => {},
+}));
+
+const zcodeRejected = await startThenDispose(new ZcodeAppServerClient({
+  zcodeBin: missing,
+  resolveCwd: (cwd) => cwd,
+  resolveTimeoutMs: () => 1000,
+  truncate: (s) => s,
+  log: () => {},
+  env: {},
+}));
+
+await new Promise((resolve) => setTimeout(resolve, 200));
+process.stdout.write("RESULT:" + JSON.stringify({ dshRejected, zcodeRejected, uncaught, unhandled }) + "\\n");
+process.exitCode = dshRejected && zcodeRejected && uncaught === 0 && unhandled === 0 ? 0 : 1;
+`;
+
+  try {
+    const result = await runNodeScript(script);
+    assert.equal(result.code, 0, `child crashed or counted errors:\n${result.stderr}`);
+    const line = result.stdout
+      .split("\n")
+      .find((entry) => entry.startsWith("RESULT:"));
+    assert.ok(line, `missing RESULT line:\n${result.stdout}\n${result.stderr}`);
+    const parsed = JSON.parse(line.slice("RESULT:".length));
+    assert.equal(parsed.dshRejected, true);
+    assert.equal(parsed.zcodeRejected, true);
+    assert.equal(parsed.uncaught, 0);
+    assert.equal(parsed.unhandled, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("WorkerPool.closeSession rejects cleanly when dispose wins the waiter handoff", async () => {
+  let closeCalls = 0;
+  const pool = new WorkerPool({
+    workerPrefix: "close",
+    maxConcurrency: 2,
+    idleTimeoutMs: 10_000,
+    boundSessionIdleTimeoutMs: 20_000,
+    log: () => {},
+    createClient: () => ({
+      isRunning: () => true,
+      dispose: () => {},
+      closeSession: async () => {
+        closeCalls += 1;
+        return { closed: true };
+      },
+      runPrompt: async () => ({}),
+    }),
+  });
+
+  try {
+    const slot = await pool.acquireSlot("close-session");
+    slot.boundSessions.add("close-session");
+    pool.pendingSessions.delete("close-session");
+    pool.sessionToWorker.set("close-session", slot.id);
+
+    const closing = pool.closeSession("close-session");
+    await delay(0);
+    assert.equal(pool.getPoolStats().queuedWaiters, 1);
+
+    // Wake the waiter and dispose in the same synchronous turn, before its
+    // continuation can touch the backend.
+    pool.releaseSlot(slot);
+    pool.dispose();
+
+    await assert.rejects(closing, /disposed|aborted/i);
+    assert.equal(closeCalls, 0);
+  } finally {
+    pool.dispose();
+  }
+});
+
+test("ZcodeAppServerClient resolves bundle-compatible configs and strips incompatible ambient env", async () => {
+  const tmpDir = makeTempDir("trihelm-v16-zcode-bundle-");
+  try {
+    const mockZcode = writeMockZcode(tmpDir, { name: "mock-zcode-bundle" });
+    const appRoot = path.join(tmpDir, "ZCode.app");
+    const appConfig = path.join(
+      appRoot,
+      "Contents",
+      "Resources",
+      "config",
+      "provider",
+      "zcode-builtin.json"
+    );
+    fs.mkdirSync(path.dirname(appConfig), { recursive: true });
+    fs.writeFileSync(appConfig, "{}\n", "utf8");
+
+    // Unrelated binary: an inherited ZCode.app config must be deleted.
+    const unrelated = new zcodePoolModule.ZcodeAppServerClient({
+      zcodeBin: mockZcode,
+      resolveCwd: (cwd) => cwd || tmpDir,
+      resolveTimeoutMs: () => 5_000,
+      truncate: (s) => s,
+      log: () => {},
+      env: { ...process.env, ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: appConfig },
+    });
+    try {
+      const caps = await unrelated.ensureStarted();
+      assert.equal(caps.builtinConfigEnv, null);
+      assert.equal(unrelated.zcodeBuiltinConfig, null);
+    } finally {
+      unrelated.dispose();
+    }
+
+    // Compatible explicit override: a bundle binary inside the same app root
+    // keeps the explicit config (and forwards it to the child process).
+    const bundleBin = path.join(appRoot, "Contents", "Resources", "glm", "zcode.mjs");
+    fs.mkdirSync(path.dirname(bundleBin), { recursive: true });
+    fs.copyFileSync(mockZcode, bundleBin);
+    fs.chmodSync(bundleBin, 0o755);
+
+    const compatible = new zcodePoolModule.ZcodeAppServerClient({
+      zcodeBin: bundleBin,
+      zcodeBuiltinConfig: appConfig,
+      resolveCwd: (cwd) => cwd || tmpDir,
+      resolveTimeoutMs: () => 5_000,
+      truncate: (s) => s,
+      log: () => {},
+      env: {
+        ...process.env,
+        // A different ambient bundle config must lose to the compatible
+        // explicit override for this binary.
+        ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: path.join(
+          tmpDir,
+          "Other.app",
+          "Contents",
+          "Resources",
+          "config",
+          "provider",
+          "zcode-builtin.json"
+        ),
+      },
+    });
+    try {
+      const caps = await compatible.ensureStarted();
+      assert.equal(caps.builtinConfigEnv, appConfig);
+      assert.equal(compatible.zcodeBuiltinConfig, appConfig);
+    } finally {
+      compatible.dispose();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("normalizeConcurrency clamps defaults and rejects non-primitive types cleanly", () => {
+  // Defaults are clamped through [min, max] exactly like explicit values.
+  assert.equal(normalizeConcurrency(undefined, { min: 4, max: 6 }), 4);
+  assert.equal(normalizeConcurrency(null, { min: 4, max: 6 }), 4);
+  assert.equal(normalizeConcurrency("", { min: 4, max: 6 }), 4);
+  assert.equal(
+    normalizeConcurrency(undefined, { min: 4, max: 6, strict: true }),
+    4
+  );
+  assert.equal(
+    normalizeConcurrency(undefined, { defaultValue: 2, min: 4, max: 6 }),
+    4
+  );
+
+  // Non-primitive runtime inputs fall back safely instead of throwing an
+  // incidental TypeError from Number(Symbol()) or JSON.stringify(2n).
+  assert.equal(normalizeConcurrency(Symbol("x")), 3);
+  assert.equal(normalizeConcurrency(2n), 3);
+  assert.equal(normalizeConcurrency({}), 3);
+  assert.equal(
+    normalizeConcurrency(Symbol("x"), { defaultValue: 5, min: 4, max: 6 }),
+    5
+  );
+
+  // Strict installer mode must raise the documented validation Error.
+  for (const value of [2n, Symbol("x"), {}]) {
+    assert.throws(
+      () => normalizeConcurrency(value, { strict: true }),
+      (err) => {
+        assert.equal(err.name, "Error");
+        assert.match(err.message, /must be an integer from 1 to 6/);
+        return true;
+      }
+    );
+  }
+});
+
+test("orchestrate-review skill uses configured concurrency for the busy-pool threshold", () => {
+  const skillPath = path.resolve(
+    __dirname,
+    "../../skills/orchestrate-review/SKILL.md"
+  );
+  const skill = fs.readFileSync(skillPath, "utf8");
+  assert.match(skill, /busyWorkers >= maxConcurrency/);
+  assert.doesNotMatch(skill, /3 个 worker 全在忙/);
 });
