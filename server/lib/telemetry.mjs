@@ -7,18 +7,33 @@ const MAX_LOOPS_RETAINED = 100;
 const TASK_TTL_MS = 24 * 60 * 60 * 1000;
 const LOOP_TTL_MS = 2 * 60 * 60 * 1000;
 
-export const COOLDOWN_POLICY = {
-  rate_limited: { ttlMs: 3 * 60 * 1000, blocksDispatch: true },
-  quota_exhausted: { ttlMs: 30 * 60 * 1000, blocksDispatch: true },
-  auth_error: { ttlMs: 15 * 60 * 1000, blocksDispatch: false },
-};
+export const ROUTING_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
+export const ROUTING_EMA_ALPHA = 0.3;
 
-const NON_LOOP_ERROR_KINDS = new Set([
+export const VALID_TASK_TYPES = [
+  "feature",
+  "bugfix",
+  "test",
+  "refactor",
+  "large_context",
+  "review",
+  "general",
+];
+
+const VALID_TASK_TYPE_SET = new Set(VALID_TASK_TYPES);
+
+export const NON_LOOP_ERROR_KINDS = new Set([
   "quota_exhausted",
   "rate_limited",
   "auth_error",
   "cancelled",
 ]);
+
+export const COOLDOWN_POLICY = {
+  rate_limited: { ttlMs: 3 * 60 * 1000, blocksDispatch: true },
+  quota_exhausted: { ttlMs: 30 * 60 * 1000, blocksDispatch: true },
+  auth_error: { ttlMs: 15 * 60 * 1000, blocksDispatch: false },
+};
 
 function toNullProtoDict(obj) {
   const dict = Object.create(null);
@@ -41,6 +56,139 @@ function localDateKey(ts = Date.now()) {
   const m = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
   return `${y}-${m}-${day}`;
+}
+
+function normalizeHalfLifeMs(value, fallback = ROUTING_HALF_LIFE_MS) {
+  const parsed = Number(value);
+  if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  const fallbackParsed = Number(fallback);
+  return Number.isFinite(fallbackParsed) && fallbackParsed > 0
+    ? fallbackParsed
+    : ROUTING_HALF_LIFE_MS;
+}
+
+export function normalizeTaskType(raw, { tool, verdictMode } = {}) {
+  const normalized = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (VALID_TASK_TYPE_SET.has(normalized)) return normalized;
+  if (verdictMode === true || tool === "codex_review") return "review";
+  return "general";
+}
+
+export function resolvePoolId(tool) {
+  const value = typeof tool === "string" ? tool.trim() : "";
+  if (value.startsWith("dsh_")) return "dsh";
+  if (value.startsWith("zcode_")) return "zcode";
+  if (value.startsWith("codex_")) return "codex";
+  return null;
+}
+
+function emptyRoutingEntry() {
+  return {
+    alpha: 0,
+    beta: 0,
+    samples: 0,
+    cleanRuns: 0,
+    scopeViolations: 0,
+    confirmedReworks: 0,
+    avgDurationMs: 0,
+    lastUpdatedAt: null,
+  };
+}
+
+function finiteNonNegative(value, fallback = 0) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+function normalizeRoutingEntry(entry) {
+  const out = emptyRoutingEntry();
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return out;
+  out.alpha = finiteNonNegative(entry.alpha);
+  out.beta = finiteNonNegative(entry.beta);
+  out.samples = finiteNonNegative(entry.samples);
+  out.cleanRuns = finiteNonNegative(entry.cleanRuns);
+  out.scopeViolations = finiteNonNegative(entry.scopeViolations);
+  out.confirmedReworks = finiteNonNegative(entry.confirmedReworks);
+  out.avgDurationMs = finiteNonNegative(entry.avgDurationMs);
+  out.lastUpdatedAt =
+    typeof entry.lastUpdatedAt === "string" && entry.lastUpdatedAt
+      ? entry.lastUpdatedAt
+      : null;
+  return out;
+}
+
+export function decayRoutingEntry(entry, now = Date.now(), halfLifeMs = ROUTING_HALF_LIFE_MS) {
+  const normalized = normalizeRoutingEntry(entry);
+  const halfLife = normalizeHalfLifeMs(halfLifeMs);
+  const timestamp = normalized.lastUpdatedAt ? Date.parse(normalized.lastUpdatedAt) : NaN;
+  const elapsedMs = Number.isFinite(timestamp) ? Math.max(0, Number(now) - timestamp) : 0;
+  const factor = elapsedMs > 0 ? Math.pow(0.5, elapsedMs / halfLife) : 1;
+  return {
+    alpha: normalized.alpha * factor,
+    beta: normalized.beta * factor,
+    // Raw integer counters are intentionally never decayed so sample counts
+    // stay truthful even after the Beta posterior has faded back to its prior.
+    samples: normalized.samples,
+    cleanRuns: normalized.cleanRuns,
+    scopeViolations: normalized.scopeViolations,
+    confirmedReworks: normalized.confirmedReworks,
+    avgDurationMs: normalized.avgDurationMs,
+    lastUpdatedAt: normalized.lastUpdatedAt,
+  };
+}
+
+function ensureRoutingStats(state) {
+  if (!state.routingStats || typeof state.routingStats !== "object") {
+    state.routingStats = Object.create(null);
+  }
+  return state.routingStats;
+}
+
+function readRoutingStats(raw) {
+  const routingStats = Object.create(null);
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return routingStats;
+  for (const [taskType, pools] of Object.entries(raw)) {
+    if (taskType === "__proto__" || taskType === "prototype") continue;
+    const poolDict = Object.create(null);
+    if (pools && typeof pools === "object" && !Array.isArray(pools)) {
+      for (const [poolId, entry] of Object.entries(pools)) {
+        if (poolId === "__proto__" || poolId === "prototype") continue;
+        poolDict[poolId] = normalizeRoutingEntry(entry);
+      }
+    }
+    routingStats[taskType] = poolDict;
+  }
+  return routingStats;
+}
+
+function getOrCreateRoutingEntry(state, taskType, poolId) {
+  const routingStats = ensureRoutingStats(state);
+  if (!hasOwn(routingStats, taskType) || !routingStats[taskType]) {
+    routingStats[taskType] = Object.create(null);
+  }
+  const byPool = routingStats[taskType];
+  if (!hasOwn(byPool, poolId) || !byPool[poolId]) {
+    byPool[poolId] = emptyRoutingEntry();
+  }
+  return byPool[poolId];
+}
+
+function mutateRoutingEntry(state, taskType, poolId, now, halfLifeMs, mutate) {
+  if (!taskType || !poolId) return null;
+  const current = getOrCreateRoutingEntry(state, taskType, poolId);
+  const decayed = decayRoutingEntry(current, now, halfLifeMs);
+  mutate(decayed);
+  decayed.lastUpdatedAt = new Date(now).toISOString();
+  ensureRoutingStats(state)[taskType][poolId] = decayed;
+  return decayed;
+}
+
+function updateRoutingEma(previous, durationMs, emaAlpha = ROUTING_EMA_ALPHA) {
+  const dur = Math.max(0, Math.round(Number(durationMs) || 0));
+  const prev = Math.max(0, Number(previous) || 0);
+  const alpha = Math.min(1, Math.max(Number.EPSILON, Number(emaAlpha) || ROUTING_EMA_ALPHA));
+  if (prev <= 0) return dur;
+  return Math.round(prev * (1 - alpha) + dur * alpha);
 }
 
 export function resolveModelKey(tool, args = {}, result = null) {
@@ -114,17 +262,25 @@ function resolveLoopScopeKey(args = {}) {
 }
 
 export class TelemetryStore {
-  constructor(metricsPath) {
+  constructor(metricsPath, options = {}) {
     this.metricsPath = metricsPath;
+    this.routingHalfLifeMs = normalizeHalfLifeMs(
+      options?.routingHalfLifeMs ?? options?.halfLifeMs,
+      ROUTING_HALF_LIFE_MS
+    );
+    this.routingEmaAlpha = Number.isFinite(Number(options?.routingEmaAlpha))
+      ? Number(options.routingEmaAlpha)
+      : ROUTING_EMA_ALPHA;
   }
 
   readState() {
     const empty = {
-      version: 2,
+      version: 3,
       daily: Object.create(null),
       cooldowns: Object.create(null),
       tasks: Object.create(null),
       loops: Object.create(null),
+      routingStats: Object.create(null),
     };
     if (!this.metricsPath || !fs.existsSync(this.metricsPath)) return empty;
     try {
@@ -134,11 +290,12 @@ export class TelemetryStore {
         daily[dayKey] = toNullProtoDict(daily[dayKey]);
       }
       return {
-        version: 2,
+        version: 3,
         daily,
         cooldowns: toNullProtoDict(parsed?.cooldowns),
         tasks: toNullProtoDict(parsed?.tasks),
         loops: toNullProtoDict(parsed?.loops),
+        routingStats: readRoutingStats(parsed?.routingStats),
       };
     } catch {
       return empty;
@@ -241,6 +398,19 @@ export class TelemetryStore {
     const state = this.readState();
     this.prune(state, now);
 
+    const halfLifeMs = normalizeHalfLifeMs(
+      args?.routingHalfLifeMs ?? args?.halfLifeMs,
+      this.routingHalfLifeMs
+    );
+    const emaAlpha = Number.isFinite(Number(args?.routingEmaAlpha))
+      ? Number(args.routingEmaAlpha)
+      : this.routingEmaAlpha;
+    const verdictMode = Boolean(args?.verdictMode);
+    const taskType = normalizeTaskType(args?.taskType, { tool, verdictMode });
+    const poolId = resolvePoolId(tool);
+    const isReviewTurn = verdictMode || tool === "codex_review";
+    const isWorkerPool = poolId === "dsh" || poolId === "zcode";
+
     if (!hasOwn(state.daily, day)) state.daily[day] = Object.create(null);
     const bucket = hasOwn(state.daily[day], key)
       ? state.daily[day][key]
@@ -325,6 +495,41 @@ export class TelemetryStore {
       }
     }
 
+    // ---------------------------------------------------------------------
+    // Routing quality attribution (workers only; reviews are attributed via
+    // explicit verdicts below). Environment/quota/auth/cancel failures are
+    // strictly excluded so they can never pollute routing quality.
+    // ---------------------------------------------------------------------
+    const scopeViolations = Array.isArray(result?.scopeAudit?.violations)
+      ? result.scopeAudit.violations
+      : [];
+    const scopeViolated = scopeViolations.length > 0;
+    const failureKind = ok ? null : errorInfo?.errorKind || "backend_error";
+    const environmentFailure = Boolean(failureKind && NON_LOOP_ERROR_KINDS.has(failureKind));
+
+    if (!isReviewTurn && isWorkerPool) {
+      if (!ok && !environmentFailure) {
+        mutateRoutingEntry(state, taskType, poolId, now, halfLifeMs, (entry) => {
+          entry.beta += 1;
+          entry.samples += 1;
+        });
+      } else if (ok && scopeViolated) {
+        mutateRoutingEntry(state, taskType, poolId, now, halfLifeMs, (entry) => {
+          entry.beta += 1;
+          entry.scopeViolations += 1;
+          entry.samples += 1;
+          entry.avgDurationMs = updateRoutingEma(entry.avgDurationMs, dur, emaAlpha);
+        });
+      } else if (ok && !scopeViolated) {
+        mutateRoutingEntry(state, taskType, poolId, now, halfLifeMs, (entry) => {
+          entry.alpha += 1;
+          entry.cleanRuns += 1;
+          entry.samples += 1;
+          entry.avgDurationMs = updateRoutingEma(entry.avgDurationMs, dur, emaAlpha);
+        });
+      }
+    }
+
     // Task attempt & rework tracking (when taskId is provided)
     let taskSummary = null;
     const rawTaskId =
@@ -344,17 +549,77 @@ export class TelemetryStore {
             acceptance: null,
             lastTool: null,
             lastStatus: null,
+            authorPoolId: null,
+            authorTaskType: null,
+            pendingRejection: false,
             createdAt: new Date(now).toISOString(),
             updatedAt: new Date(now).toISOString(),
           };
+      if (typeof task.pendingRejection !== "boolean") task.pendingRejection = false;
+      if (typeof task.authorPoolId !== "string") task.authorPoolId = null;
+      if (typeof task.authorTaskType !== "string") task.authorTaskType = null;
+
       task.attempts += 1;
-      if (task.attempts > 1 && !args?.verdictMode) {
+      const isRework = task.attempts > 1 && !args?.verdictMode;
+      if (isRework) {
         task.reworkAttempts += 1;
         bucket.reworkCalls += 1;
       }
       if (isVerdictRejected) {
         task.verdictRejections += 1;
       }
+
+      if (
+        isRework &&
+        !isReviewTurn &&
+        task.pendingRejection === true &&
+        task.authorPoolId &&
+        !environmentFailure
+      ) {
+        // A real rework after a review rejection is proof the reviewer was
+        // correct. Only now do we penalize the authoring pool, which avoids
+        // punishing pools for hallucinated reviewer findings. Environment
+        // failures are excluded so a rate-limited retry proves nothing.
+        mutateRoutingEntry(
+          state,
+          task.authorTaskType || taskType,
+          task.authorPoolId,
+          now,
+          halfLifeMs,
+          (entry) => {
+            entry.beta += 1;
+            entry.confirmedReworks += 1;
+          }
+        );
+        task.pendingRejection = false;
+      }
+
+      if (!isReviewTurn && isWorkerPool) {
+        // First/most-recent non-verdict worker pool that authored this task.
+        task.authorPoolId = poolId;
+        task.authorTaskType = taskType;
+      }
+
+      if (isReviewTurn && task.authorPoolId) {
+        if (isVerdictAccepted) {
+          mutateRoutingEntry(
+            state,
+            task.authorTaskType || taskType,
+            task.authorPoolId,
+            now,
+            halfLifeMs,
+            (entry) => {
+              entry.alpha += 0.5;
+            }
+          );
+          task.pendingRejection = false;
+        } else if (isVerdictRejected) {
+          // Do not penalize immediately: wait for a genuine rework to confirm
+          // that the rejection reflected a real defect.
+          task.pendingRejection = true;
+        }
+      }
+
       task.totalDurationMs += dur;
       if (Number.isFinite(inTok) && inTok > 0) task.inputTokens += inTok;
       if (Number.isFinite(outTok) && outTok > 0) task.outputTokens += outTok;
@@ -461,7 +726,24 @@ export class TelemetryStore {
     return { key, taskSummary, loopStatus };
   }
 
-  getSummary(now = Date.now()) {
+  getRoutingStatsSnapshot(now = Date.now(), options = {}) {
+    const state = this.readState();
+    const halfLifeMs = normalizeHalfLifeMs(
+      options?.routingHalfLifeMs ?? options?.halfLifeMs,
+      this.routingHalfLifeMs
+    );
+    const snapshot = Object.create(null);
+    for (const [taskType, pools] of Object.entries(state.routingStats)) {
+      const poolSnapshot = Object.create(null);
+      for (const [poolId, entry] of Object.entries(pools || {})) {
+        poolSnapshot[poolId] = decayRoutingEntry(entry, now, halfLifeMs);
+      }
+      snapshot[taskType] = poolSnapshot;
+    }
+    return snapshot;
+  }
+
+  getSummary(now = Date.now(), options = {}) {
     const day = localDateKey(now);
     const state = this.readState();
     this.prune(state, now);
@@ -497,6 +779,7 @@ export class TelemetryStore {
       verdictRejectionsToday,
       todayByModel,
       activeCooldowns: { ...state.cooldowns },
+      routingStats: this.getRoutingStatsSnapshot(now, options),
       ...(activeLoops.length > 0 ? { activeLoops } : {}),
       ...(recentTasks.length > 0 ? { recentTasks } : {}),
     };
