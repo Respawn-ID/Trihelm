@@ -1447,6 +1447,14 @@ export class DagExecutor {
     if (!state.nodes || typeof state.nodes !== "object") state.nodes = {};
 
     const spec = { ...state.spec, nodes: state.spec.nodes.map((node) => ({ ...node })) };
+    // An explicit resume preference applies to every auto-routed node that is
+    // still pending, without mutating completed-node history.
+    if (typeof resumeOptions.preference === "string" && resumeOptions.preference.trim()) {
+      spec.preference = resumeOptions.preference.trim().toLowerCase();
+    }
+    if (Number.isInteger(resumeOptions.maxConcurrency) && resumeOptions.maxConcurrency > 0) {
+      spec.maxConcurrency = resumeOptions.maxConcurrency;
+    }
     const nodeById = new Map(spec.nodes.map((node) => [node.id, node]));
     const warnings = [];
 

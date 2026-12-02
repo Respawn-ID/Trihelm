@@ -798,11 +798,11 @@ test("MCP stdio E2E: zcode_run verdict/toolCalls/spill, zcode status handshake, 
   try {
     const init = await call("initialize", { protocolVersion: "2025-03-26" });
     assert.equal(init.result.serverInfo.version, EXPECTED_VERSION);
-    assert.equal(EXPECTED_VERSION, "1.7.0");
+    assert.equal(EXPECTED_VERSION, "1.8.0");
 
     const listed = await call("tools/list", {});
     const toolNames = listed.result.tools.map((tool) => tool.name);
-    assert.equal(toolNames.length, 13);
+    assert.equal(toolNames.length, 15);
     for (const expected of [
       "zcode_run",
       "zcode_close",
@@ -819,7 +819,7 @@ test("MCP stdio E2E: zcode_run verdict/toolCalls/spill, zcode status handshake, 
       arguments: {},
     });
     const status = JSON.parse(statusRes.result.content[0].text);
-    assert.equal(status.version, "1.7.0");
+    assert.equal(status.version, "1.8.0");
     assert.equal(status.zcode.bin, mockZcode);
     assert.equal(status.zcode.exists, true);
     assert.equal(status.zcode.builtinConfig, builtinConfig);

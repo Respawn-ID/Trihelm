@@ -7,11 +7,14 @@ description: >-
   Sol): pre-flight complexity triage (L0/L1A/L1B/L2), dual-pool parallel fan-out,
   2-failure escalation, brief contracts with path ownership guardrails, Git
   worktree parallelization, 30-min async job tracking, deterministic checks,
-  adaptive routing telemetry (`taskType`), evidence-checked fresh-context
-  structured Verdict cross-verification, and verify-before-rework triage.
+  adaptive routing telemetry (`taskType`), multi-objective weighting
+  (`preference`), lightweight `dag_run` / `dag_resume` DAG orchestration with
+  zero-LLM shell nodes and local re-planning,
+  evidence-checked fresh-context structured Verdict cross-verification, and
+  verify-before-rework triage.
 ---
 
-# 主控自主路由、多模型协作与验收规范（Trihelm v1.7.0）
+# 主控自主路由、多模型协作与验收规范（Trihelm v1.8.0）
 
 Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派单、Worktree 隔离与串行合并、失败升级、确定性检查与独立复查）**，统筹本机 **DeepSeek Harness（`dsh` 3 槽并发池）**、**ZCode（`zcode_run`，`zcode app-server --stdio` 3 槽并发池，优先使用 GLM 路由组如 `group/glm` / 1M 上下文 GLM 模型）**、**Codex CLI（`GPT-6.2 Astra` / `GPT-6.2 Sol`）** 以及 **Antigravity 本体模型（Gemini 4 Neon / 内建 Claude Opus 5.5）**。
 
@@ -20,6 +23,8 @@ Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派
 > **v1.6.0 内部统一**：DSH 与 ZCode 现在共用 `server/lib/worker-pool.mjs` 这一套并发池底座——stdio 管道断开时不会把进程带崩、同一会话的续接会排队执行、等待中的任务交接不会丢失、结束时能干净退出并释放资源。`orchestrator_status` 会同时检查 Codex CLI、DSH ACP 和 ZCode app-server 的连通状态，启动排查更快。
 
 > **v1.7.0 新增**：`orchestrator_status` 会按任务类型给出路由建议（Thompson Sampling 探索/利用 + 14 天衰减），派单时带上 `taskType` 统计才准；复查结果新增 `confidence` 和 `trigger_path`，服务端还会拿仓库里的真实文件和行号核对，对不上就在 `verdictEvidenceWarnings` 里提醒——返工前先核实，别为复查方看错的问题白改一轮。
+
+> **v1.8.0 新增**：池子推荐改为多目标加权，可在 `orchestrator_status` / `dag_run` / `dag_resume` 传 `preference: "balanced" | "quality" | "fast" | "economy"`，服务端会把成功率、返工后的端到端耗时和相对成本放在一起比较，并给出每个候选的 `breakdown` 与 `metrics`。新增 `dag_run` / `dag_resume`：把“2～4 条并行实现 → 本地 `shell` 校验 → 跨家族只读 `review`”写成一张 DAG 一次跑完；中途失败或额度暂停时用 `dag_resume` 就地改节点、加节点或跳过误报，已完成的节点不会重跑。
 
 ---
 
@@ -43,7 +48,7 @@ Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派
 2. **常规多文件改动 / 修 Bug / 补单测** → 挑当前**空闲且健康**的那个 L1A 池；正在冷却、或 `busyWorkers >= maxConcurrency`（该池 worker 全在忙，两个池均支持 1–6 路并发）的池直接跳过。两边都空闲时，常规聚焦改动**默认 `dsh_run`**；用户偏好 GLM 或上下文偏大时改走 **`zcode_run`**。
 3. **2～4 条独立轨道** → 每条轨道单独 `worktree_create`，然后**同时**分给 `dsh_run` 和 `zcode_run` 并行跑，不要把所有活堆在同一个池子里。
 
-### 自适应路由统计与 `taskType`（v1.7.0）
+### 自适应路由统计与 `taskType`（v1.7.0+）
 
 `orchestrator_status` 新增 `routing` 概览：按任务类型分别记录各池子最近的表现，用 Thompson Sampling 在**探索（explore，换个池子试试）**和**利用（exploit，继续用表现更好的那个）**之间做权衡，并按 14 天衰减让旧结果逐渐变轻。每个任务类型会标出当前处在哪个阶段：
 
@@ -53,6 +58,56 @@ Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派
 - 建议的池子不可用时**回退（fallback）**到其他健康且空闲的池子，不要硬等。
 
 派单时请带上 `taskType`：`feature`（新功能）、`bugfix`（修 Bug）、`test`（补测试）、`refactor`（重构）、`large_context`（整仓/大上下文）、`review`（只读复查）。其中 `review` 只是遥测标签，复查仍走跨模型家族的验证规则，因此 `routing.activeRecommendation` 对 `review` 返回 `mode: "not_applicable"`，不会伪造 worker-pool 建议；自适应建议只覆盖实现类 `taskType`。同一任务线复用同一个 `taskId`，不同 `taskId` 分开记账——这样某个任务碰到额度不足/限流，只会进冷却和配额统计，不会被算成这个池子“能力不行”；复查方提出的问题也要等主控核实后才计数，没被证实的误报不会拉低任何池子的评分。
+
+### 多目标加权与 `preference`（v1.8.0）
+
+`orchestrator_status({ taskType, preference })` 和 `dag_run` / `dag_resume` 都支持同四个偏好：
+
+- `balanced`（默认）：成功率、速度、成本比较均衡；
+- `quality`：更看重稳定成功和少返工；
+- `fast`：更看重端到端完成速度；
+- `economy`：更看重相对成本和每日软预算。
+
+速度依据的是**返工后的端到端有效耗时**，成本依据池子的相对 `costWeight` 和当天的软预算压力；这些只是排序权重，不会硬性拦住派单。用 `DSH_COST_WEIGHT` / `ZCODE_COST_WEIGHT` 调整相对成本，用 `DSH_DAILY_SOFT_CALLS` / `ZCODE_DAILY_SOFT_CALLS` 设每日软预算。偏好值写错会在 MCP 入口直接报 `Invalid preference`，不会带着错误参数去探测后端。
+
+### DAG 编排：`dag_run` / `dag_resume`（v1.8.0）
+
+**什么时候用 `dag_run`，什么时候逐个调工具**：
+
+- 任务本身就是有依赖的图，尤其“**2～4 条并行实现 → 本地确定性校验 → 跨家族只读复查**” → 用 `dag_run` 一次描述清楚，让服务端按依赖调度、自动开 worktree、统一落 checkpoint。
+- 只有一两个互不依赖的普通调用，或需要边看结果边决定下一步 → 继续逐个调 `dsh_run` / `zcode_run` / `codex_run` / `worktree_*`，不要把简单任务硬塞进 DAG。
+- 节点类型只有三种：`worker`（真正的模型实现）、`shell`（**不调模型**的本地命令，适合跑测试、构建、格式化、确定性检查）、`review`（强制全新只读上下文 + `verdictMode`，自动优先选不同模型家族）。
+
+示例：
+
+```js
+const run = await dag_run({
+  cwd: repoPath,
+  preference: "fast",
+  autoWorktree: true,
+  async: true,
+  nodes: [
+    { id: "api", kind: "worker", backend: "dsh", taskType: "feature",
+      prompt: "实现 API 幂等修复", allowedPaths: ["src/api/**"] },
+    { id: "ui", kind: "worker", backend: "zcode", taskType: "feature",
+      prompt: "实现设置页交互", allowedPaths: ["src/ui/**"] },
+    { id: "verify", kind: "shell", dependsOn: ["api", "ui"],
+      argv: ["npm", "test"] },
+    { id: "review", kind: "review", dependsOn: ["verify"],
+      prompt: "独立复查这轮改动：{{nodes.verify.summary}}" }
+  ]
+});
+// 长任务默认 async: true，用返回的 waitCommand / job_status 等完成。
+```
+
+**失败后就地重规划，不要从头再跑**：
+
+- `patchNodes`：改某个还没完成的节点（提示词、后端、命令、依赖等）；例如 DSH 额度暂停后，经用户同意改成 `{ id: "api", backend: "zcode" }` 再续跑。
+- `addNodes` + `rewireDependencies`：插入一个修复/复验节点，把原来的依赖边重新接上。
+- `skipNodes`：确认是复查误报或不需要的节点，直接跳过并放行下游。
+- `retryFailed`：默认会把失败/暂停/阻塞的节点重新排队；已完成和已跳过的节点不会重跑。
+
+**`paused_quota` 必须先汇报再切换**：节点因额度/限流/冷却暂停时，结果会带 `status: "paused_quota"`、`pausedQuotaNodeIds`、`reportBeforeFallback: true` 和 `resumeHint`。这时先一句话告诉用户哪个后端、哪条轨道停了、已完成什么、建议接棒谁，等用户确认后再用 `dag_resume` 打补丁切后端；不要静默换模型，也不要对已经冷却的后端反复重试。`dag_run` / `dag_resume` 自身不重复记一次顶层调用，只有真正跑模型的子节点会进入每日统计和路由统计。
 
 ---
 

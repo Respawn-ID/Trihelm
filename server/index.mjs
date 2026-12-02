@@ -29,14 +29,27 @@ import {
 import { auditScopeAfterRun, captureGitSnapshot, resolveScopeConfig } from "./lib/scope.mjs";
 import { TelemetryStore, VALID_TASK_TYPES } from "./lib/telemetry.mjs";
 import { parseVerdictResponse, prepareVerdictArgs } from "./lib/verdict.mjs";
-import { buildRoutingOverview } from "./lib/router.mjs";
+import {
+  normalizePreference,
+  recommendWorkerPool,
+  resolveWorkerProfiles,
+  VALID_PREFERENCES,
+  WORKER_PROFILES,
+  buildRoutingOverview,
+} from "./lib/router.mjs";
+import {
+  DAG_LIMITS,
+  DagExecutor,
+  VALID_NODE_KINDS,
+  validateDagSpec,
+} from "./lib/dag.mjs";
 import { normalizeConcurrency } from "./lib/worker-pool.mjs";
 import { worktreeCleanup, worktreeCreate, worktreeList } from "./lib/worktree.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WAIT_JOB_SCRIPT = path.join(__dirname, "wait-job.mjs");
 
-const SERVER_VERSION = "1.7.0";
+const SERVER_VERSION = "1.8.0";
 const CODEX_BIN = resolveCodexBin();
 const DSH_BIN = resolveDshBin();
 const DSH_MAX_CONCURRENCY = normalizeConcurrency(process.env.DSH_MAX_CONCURRENCY);
@@ -55,7 +68,17 @@ const JOBS_DIR =
   );
 const METRICS_FILE =
   process.env.METRICS_FILE || path.join(path.dirname(JOBS_DIR), "metrics.json");
+const DAGS_DIR = path.join(JOBS_DIR, "dags");
 const telemetry = new TelemetryStore(METRICS_FILE);
+const workerProfiles = resolveWorkerProfiles(WORKER_PROFILES, process.env);
+// `resolveWorkerProfiles` embeds each pool's soft budget on its profile; expose
+// the flat `{ poolId: budget }` shape the router also accepts so callers can
+// override or introspect budgets without duplicating the env parsing.
+const softBudgets = Object.fromEntries(
+  Object.entries(workerProfiles)
+    .map(([id, profile]) => [id, profile.softBudget ?? profile.dailySoftCalls])
+    .filter(([, budget]) => Number.isFinite(Number(budget)) && Number(budget) > 0)
+);
 
 const DEFAULT_SYNC_TIMEOUT_MS = 150_000; // 2.5 min (safely under 3 min MCP call limit)
 const DEFAULT_ASYNC_TIMEOUT_MS = 1_800_000; // 30 min for deep reasoning / large tasks
@@ -765,10 +788,284 @@ async function runPooledBackend({
 }
 
 // ---------------------------------------------------------------------------
+// 3b. Lightweight dynamic DAG orchestration (v1.8)
+// ---------------------------------------------------------------------------
+
+function normalizeDagBackend(raw) {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (value === "dsh" || value === "zcode" || value === "codex") return value;
+  return null;
+}
+
+function dagToolForBackend(backend) {
+  if (backend === "codex") return "codex_run";
+  if (backend === "dsh") return "dsh_run";
+  if (backend === "zcode") return "zcode_run";
+  return null;
+}
+
+function buildDagCallArgs(node, ctx, backend, { verdictMode = false } = {}) {
+  const cwd = ctx?.cwd || node?.cwd || node?.resolvedCwd;
+  const permissionPolicy = verdictMode
+    ? "read_only"
+    : node?.permissionPolicy === "read_only"
+      ? "read_only"
+      : "allow_all";
+  const taskId = node?.taskId || `${ctx?.dagId}:${node?.id}`;
+  const callArgs = {
+    prompt: node?.prompt,
+    cwd,
+    taskId,
+    permissionPolicy,
+    ...(node?.model ? { model: String(node.model) } : {}),
+    ...(node?.reasoningEffort ? { reasoningEffort: String(node.reasoningEffort) } : {}),
+    ...(node?.taskType ? { taskType: node.taskType } : {}),
+    ...(node?.acceptance ? { acceptance: String(node.acceptance) } : {}),
+    ...(Array.isArray(node?.allowedPaths) ? { allowedPaths: [...node.allowedPaths] } : {}),
+    ...(Array.isArray(node?.forbiddenPaths) ? { forbiddenPaths: [...node.forbiddenPaths] } : {}),
+    ...(node?.ignoreCooldown === true ? { ignoreCooldown: true } : {}),
+    ...(node?.allowSensitiveFiles === true ? { allowSensitiveFiles: true } : {}),
+  };
+  if (verdictMode) callArgs.verdictMode = true;
+  if (backend === "codex") {
+    callArgs.sandboxMode = verdictMode
+      ? "read-only"
+      : permissionPolicy === "allow_all"
+        ? "workspace-write"
+        : "read-only";
+  }
+  return callArgs;
+}
+
+function validateDagCallArgs(backend, callArgs) {
+  if (backend === "codex") validateCodexArgs(callArgs);
+  else if (backend === "dsh") validateDshArgs(callArgs);
+  else if (backend === "zcode") validateZcodeArgs(callArgs);
+  else throw new Error(`Unsupported DAG backend: ${backend}`);
+}
+
+async function runDagBackend({ backend, callArgs, ctx, toolName }) {
+  const startedAt = Date.now();
+  const hooks = {
+    signal: ctx?.signal,
+    isAsync: ctx?.isAsync === true,
+    onProgress: ctx?.onProgress,
+  };
+  try {
+    const result =
+      backend === "codex"
+        ? await runCodex(callArgs, hooks)
+        : await runPooledBackend({
+            backend,
+            pool: backend === "dsh" ? dshPool : zcodePool,
+            args: callArgs,
+            hooks,
+            toolCallsPrefix: backend === "zcode" ? "zcode-tool-calls" : null,
+            spillPrefix: backend === "zcode" ? "zcode-run" : "dsh-run",
+          });
+    // A backend may resolve with a structured failure payload instead of
+    // throwing; record that as a failure so routing/cooldown evidence stays
+    // truthful instead of counting it as a clean turn.
+    const resultFailed =
+      result &&
+      typeof result === "object" &&
+      (result.ok === false ||
+        result.status === "failed" ||
+        (result.errorInfo && typeof result.errorInfo === "object"));
+    const errorInfo = resultFailed
+      ? classifyBackendError(
+          result.errorInfo || result.error || result.message || "DAG node failed",
+          toolName
+        )
+      : null;
+    telemetry.recordCall({
+      tool: toolName,
+      args: callArgs,
+      ok: !resultFailed,
+      durationMs: Date.now() - startedAt,
+      usage: result?.usage || null,
+      ...(errorInfo ? { errorInfo } : {}),
+      result,
+    });
+    return result;
+  } catch (err) {
+    const errorInfo = classifyBackendError(err, toolName);
+    telemetry.recordCall({
+      tool: toolName,
+      args: callArgs,
+      ok: false,
+      durationMs: Date.now() - startedAt,
+      errorInfo,
+    });
+    if (err && typeof err === "object" && !err.errorInfo) {
+      err.errorInfo = errorInfo;
+    }
+    throw err;
+  }
+}
+
+async function executeDagWorker(node, ctx = {}) {
+  const backend = normalizeDagBackend(node?.backend || ctx.backend);
+  if (!backend) {
+    throw new Error(
+      `DAG worker node "${node?.id}" has no resolved backend (expected dsh, zcode, or codex).`
+    );
+  }
+  const toolName = dagToolForBackend(backend);
+  const callArgs = buildDagCallArgs(node, ctx, backend);
+  // Validate and cooldown-check before consuming a backend turn. A blocked
+  // cooldown throws with `reportBeforeFallback: true`, so DagExecutor pauses
+  // the node as `paused_quota` instead of silently switching families.
+  validateDagCallArgs(backend, callArgs);
+  enforceCooldownCheck(toolName, callArgs);
+  return runDagBackend({ backend, callArgs, ctx, toolName });
+}
+
+async function executeDagReview(node, ctx = {}) {
+  const backend = normalizeDagBackend(node?.backend || ctx.backend);
+  if (!backend) {
+    throw new Error(
+      `DAG review node "${node?.id}" has no resolved backend (expected dsh, zcode, or codex).`
+    );
+  }
+  const toolName = dagToolForBackend(backend);
+  // Reviews always use a fresh read-only context: no sessionId/threadId is
+  // copied from the node, and verdictMode forces read-only/read-only sandbox.
+  const callArgs = buildDagCallArgs(node, ctx, backend, { verdictMode: true });
+  validateDagCallArgs(backend, callArgs);
+  enforceCooldownCheck(toolName, callArgs);
+  return runDagBackend({ backend, callArgs, ctx, toolName });
+}
+
+function recommendDagPool({ taskType = "general", preference = "balanced", cwd } = {}) {
+  void cwd;
+  const dshStats = dshPool.getPoolStats();
+  const zcodeStats = zcodePool.getPoolStats();
+  return recommendWorkerPool({
+    taskType,
+    preference,
+    routingStats: telemetry.getRoutingStatsSnapshot(),
+    poolStates: {
+      dsh: {
+        available: fs.existsSync(DSH_BIN),
+        busyWorkers: dshStats.busyWorkers,
+        maxConcurrency: dshStats.maxConcurrency,
+      },
+      zcode: {
+        available: fs.existsSync(ZCODE_BIN),
+        busyWorkers: zcodeStats.busyWorkers,
+        maxConcurrency: zcodeStats.maxConcurrency,
+      },
+    },
+    activeCooldowns: telemetry.getSummary().activeCooldowns,
+    todayCallsByPool: telemetry.getTodayCallsByPool(),
+    profiles: workerProfiles,
+    softBudgets,
+  });
+}
+
+function createDagWorktree({ repoCwd, name, symlinkDirs, copyEnv }) {
+  return worktreeCreate({ repoCwd, name, symlinkDirs, copyEnv });
+}
+
+function isDagBackendAvailable(backend) {
+  const normalized = normalizeDagBackend(backend);
+  if (normalized === "codex") return fs.existsSync(CODEX_BIN);
+  if (normalized === "dsh") return fs.existsSync(DSH_BIN);
+  if (normalized === "zcode") return fs.existsSync(ZCODE_BIN);
+  return false;
+}
+
+const dagExecutor = new DagExecutor({
+  dagsDir: DAGS_DIR,
+  executeWorker: executeDagWorker,
+  executeReview: executeDagReview,
+  recommendPool: recommendDagPool,
+  createWorktree: createDagWorktree,
+  isBackendAvailable: isDagBackendAvailable,
+  spillOutput: spillLargeOutput,
+});
+
+function prepareDagRunArgs(args = {}) {
+  // Validate the whole spec (cycles, ids, depth, concurrency safety) before a
+  // job starts, so bad plans never consume a job slot or a backend turn.
+  const preference = normalizePreference(args?.preference, { strict: true });
+  const defaultCwd = resolveCwd(args?.cwd);
+  const spec = {
+    nodes: args?.nodes,
+    defaultCwd,
+    preference,
+    ...(args?.autoWorktree !== undefined ? { autoWorktree: args.autoWorktree } : {}),
+    ...(args?.maxConcurrency !== undefined ? { maxConcurrency: args.maxConcurrency } : {}),
+    ...(args?.failFast !== undefined ? { failFast: args.failFast } : {}),
+    ...(args?.symlinkDirs !== undefined ? { symlinkDirs: args.symlinkDirs } : {}),
+  };
+  validateDagSpec(spec, { defaultCwd });
+  return { spec, preference, defaultCwd };
+}
+
+function prepareDagResumeArgs(args = {}) {
+  if (typeof args?.dagId !== "string" || !args.dagId.trim()) {
+    throw new Error("`dagId` (string) is required.");
+  }
+  const preference =
+    args?.preference === undefined
+      ? "balanced"
+      : normalizePreference(args.preference, { strict: true });
+  const checkpointFile = dagExecutor.checkpointPath(args.dagId);
+  if (!fs.existsSync(checkpointFile)) {
+    throw new Error(`DAG checkpoint not found: ${checkpointFile}`);
+  }
+  const resumeOptions = {
+    ...(Array.isArray(args?.patchNodes) ? { patchNodes: args.patchNodes } : {}),
+    ...(Array.isArray(args?.addNodes) ? { addNodes: args.addNodes } : {}),
+    ...(Array.isArray(args?.rewireDependencies)
+      ? { rewireDependencies: args.rewireDependencies }
+      : {}),
+    ...(Array.isArray(args?.skipNodes) ? { skipNodes: args.skipNodes } : {}),
+    ...(args?.retryFailed !== undefined ? { retryFailed: args.retryFailed } : {}),
+    ...(args?.failFast !== undefined ? { failFast: args.failFast } : {}),
+    ...(args?.maxConcurrency !== undefined ? { maxConcurrency: args.maxConcurrency } : {}),
+    ...(args?.preference !== undefined ? { preference } : {}),
+  };
+  return { dagId: args.dagId, resumeOptions, preference };
+}
+
+async function handleDagRun(args = {}, onProgress = null) {
+  const prepared = prepareDagRunArgs(args);
+  const run = (hooks = {}) =>
+    dagExecutor.run(prepared.spec, {
+      signal: hooks.signal,
+      onProgress: hooks.onProgress || onProgress,
+      failFast: prepared.spec.failFast,
+    });
+  if (args?.async !== false) {
+    return jobManager.start("dag_run", args, run);
+  }
+  return run({ onProgress });
+}
+
+async function handleDagResume(args = {}, onProgress = null) {
+  const prepared = prepareDagResumeArgs(args);
+  const run = (hooks = {}) =>
+    dagExecutor.resume(prepared.dagId, prepared.resumeOptions, {
+      signal: hooks.signal,
+      onProgress: hooks.onProgress || onProgress,
+    });
+  if (args?.async !== false) {
+    return jobManager.start("dag_resume", args, run);
+  }
+  return run({ onProgress });
+}
+
+// ---------------------------------------------------------------------------
 // 4. Async Job Manager (Immune to 3-minute MCP call ceiling, durable on disk)
 // ---------------------------------------------------------------------------
 
 const TERMINAL_STATES = new Set(["completed", "failed", "cancelled"]);
+// DAG child nodes record their own per-backend telemetry. Recording the parent
+// job as well would double-count daily calls and pollute orchestrator buckets.
+const DAG_JOB_TOOLS = new Set(["dag_run", "dag_resume"]);
 
 class JobManager {
   constructor(jobsDir) {
@@ -948,14 +1245,16 @@ class JobManager {
         job.finishedAt = Date.now();
         job.updatedAt = job.finishedAt;
         job.progress = { ...(job.progress || {}), stage: "completed" };
-        const rec = telemetry.recordCall({
-          tool,
-          args,
-          ok: true,
-          durationMs: job.finishedAt - job.startedAt,
-          usage: res?.usage || null,
-          result: res,
-        });
+        const rec = DAG_JOB_TOOLS.has(tool)
+          ? null
+          : telemetry.recordCall({
+              tool,
+              args,
+              ok: true,
+              durationMs: job.finishedAt - job.startedAt,
+              usage: res?.usage || null,
+              result: res,
+            });
         job.result = attachTelemetryOutcome(res, rec);
         this.broadcastProgress(job, job.progress);
         this.persist(job);
@@ -971,13 +1270,15 @@ class JobManager {
           job.status = "failed";
           job.error = err?.message || String(err);
           const errInfo = classifyBackendError(err, tool);
-          const rec = telemetry.recordCall({
-            tool,
-            args,
-            ok: false,
-            durationMs: Date.now() - job.startedAt,
-            errorInfo: errInfo,
-          });
+          const rec = DAG_JOB_TOOLS.has(tool)
+            ? null
+            : telemetry.recordCall({
+                tool,
+                args,
+                ok: false,
+                durationMs: Date.now() - job.startedAt,
+                errorInfo: errInfo,
+              });
           job.errorInfo = rec?.loopStatus ? { ...errInfo, loopWarning: rec.loopStatus } : errInfo;
         }
         job.finishedAt = Date.now();
@@ -1151,7 +1452,8 @@ class JobManager {
 const jobManager = new JobManager(JOBS_DIR);
 
 async function checkStatus(args = {}) {
-  // Fail fast on invalid taskType before probing three backend processes.
+  // Fail fast on invalid routing inputs before probing three backend processes.
+  const requestedPreference = normalizePreference(args?.preference, { strict: true });
   validateTaskType(args?.taskType);
   const result = {
     version: SERVER_VERSION,
@@ -1257,6 +1559,10 @@ async function checkStatus(args = {}) {
     },
     activeCooldowns: result.telemetry.activeCooldowns,
     taskType: requestedTaskType,
+    preference: requestedPreference,
+    profiles: workerProfiles,
+    todayCallsByPool: telemetry.getTodayCallsByPool(),
+    softBudgets,
   });
 
   return result;
@@ -1359,6 +1665,185 @@ const TASK_CONTROL_PROPERTIES = {
   },
 };
 
+const DAG_NODE_PROPERTIES = {
+  id: {
+    type: "string",
+    description: "Unique node id (letters, digits, dot, underscore, hyphen; max 64 chars).",
+  },
+  kind: {
+    type: "string",
+    enum: VALID_NODE_KINDS,
+    description:
+      "worker = LLM worker turn, shell = zero-LLM local command, review = fresh read-only cross-family verdict.",
+  },
+  dependsOn: {
+    type: "array",
+    items: { type: "string" },
+    description: "Node ids that must complete (or be skipped) before this node becomes ready.",
+  },
+  prompt: { type: "string", description: "Worker/review prompt. Supports {{nodes.<id>.<field>}} interpolation." },
+  backend: {
+    type: "string",
+    enum: ["auto", "dsh", "zcode", "codex"],
+    description:
+      "Worker backend (auto routes through weighted pool scoring; worker defaults to auto). Review backend accepts auto/codex/dsh/zcode.",
+  },
+  command: { type: "string", description: "Shell command to run through the platform shell (shell nodes)." },
+  argv: {
+    type: "array",
+    items: { type: "string" },
+    description: "Shell argv array executed without a shell (shell nodes; alternative to command).",
+  },
+  cwd: { type: "string", description: "Optional repo-relative or absolute working directory override." },
+  worktree: {
+    type: "boolean",
+    description: "Run this worker in an isolated git worktree/branch.",
+  },
+  permissionPolicy: {
+    type: "string",
+    enum: ["read_only", "allow_all"],
+    description: "Worker permission policy (default allow_all; review nodes always run read-only).",
+  },
+  model: { type: "string", description: "Optional model override for the resolved backend." },
+  reasoningEffort: {
+    type: "string",
+    description: "Optional reasoning effort for the resolved backend.",
+  },
+  taskType: {
+    type: "string",
+    enum: VALID_TASK_TYPES,
+    description: "Adaptive routing task category used for worker pool scoring and telemetry.",
+  },
+  taskId: {
+    type: "string",
+    description: "Optional stable taskId shared across nodes for rework attribution.",
+  },
+  acceptance: { type: "string", description: "Optional acceptance criteria appended to the prompt." },
+  allowedPaths: { type: "array", items: { type: "string" }, description: "Optional allowed path prefixes/globs." },
+  forbiddenPaths: { type: "array", items: { type: "string" }, description: "Optional forbidden path prefixes/globs." },
+  retries: {
+    type: "integer",
+    minimum: 0,
+    maximum: DAG_LIMITS.maxNodeRetries,
+    description: `Automatic retries for retryable failures (0-${DAG_LIMITS.maxNodeRetries}).`,
+  },
+  timeoutMs: { type: "number", description: "Optional per-node timeout in milliseconds." },
+};
+
+const DAG_NODE_SCHEMA = {
+  type: "object",
+  properties: DAG_NODE_PROPERTIES,
+  required: ["id", "kind"],
+  additionalProperties: true,
+};
+
+const DAG_RUN_PROPERTIES = {
+  nodes: {
+    type: "array",
+    items: DAG_NODE_SCHEMA,
+    minItems: 1,
+    maxItems: DAG_LIMITS.maxNodes,
+    description:
+      "DAG nodes (max 20, depth 8). Parallel worker tracks are auto-worktree-isolated when they share a cwd.",
+  },
+  cwd: { type: "string", description: "Absolute default repository cwd for nodes." },
+  preference: {
+    type: "string",
+    enum: VALID_PREFERENCES,
+    description: "Multi-objective routing preference for auto worker nodes (default balanced).",
+  },
+  autoWorktree: {
+    type: "boolean",
+    description: "Automatically give concurrent writers isolated git worktrees (recommended).",
+  },
+  maxConcurrency: {
+    type: "number",
+    minimum: 1,
+    maximum: DAG_LIMITS.maxConcurrency,
+    description: `Maximum parallel nodes (1-${DAG_LIMITS.maxConcurrency}, default ${DAG_LIMITS.defaultConcurrency}).`,
+  },
+  failFast: {
+    type: "boolean",
+    description: "Stop scheduling and abort in-flight branches after the first terminal failure.",
+  },
+  async: {
+    type: "boolean",
+    description: "If true (default), return a jobId immediately; poll with job_status or wait-job.mjs.",
+  },
+  timeoutMs: {
+    type: "number",
+    description: "Job timeout in milliseconds (default 150000 sync, 1800000 async).",
+  },
+};
+
+const DAG_RESUME_PROPERTIES = {
+  dagId: { type: "string", description: "DAG checkpoint id returned by dag_run." },
+  patchNodes: {
+    type: "array",
+    items: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        forceRerun: { type: "boolean" },
+        ...DAG_NODE_PROPERTIES,
+      },
+      required: ["id"],
+      additionalProperties: true,
+    },
+    description: "Patch existing non-completed nodes (prompt/backend/command/argv/dependsOn/etc.).",
+  },
+  addNodes: {
+    type: "array",
+    items: DAG_NODE_SCHEMA,
+    description: "Append new fix/verification nodes during local re-planning.",
+  },
+  rewireDependencies: {
+    type: "array",
+    items: {
+      type: "object",
+      properties: {
+        nodeId: { type: "string" },
+        dependsOn: { type: "array", items: { type: "string" } },
+      },
+      required: ["nodeId", "dependsOn"],
+      additionalProperties: false,
+    },
+    description: "Rewrite dependsOn edges to insert a fix node between existing nodes.",
+  },
+  skipNodes: {
+    type: "array",
+    items: { type: "string" },
+    description: "Mark confirmed false-positive nodes skipped so dependents can continue.",
+  },
+  retryFailed: {
+    type: "boolean",
+    description: "Reset failed/paused/blocked/cancelled nodes before resuming (default true).",
+  },
+  preference: {
+    type: "string",
+    enum: VALID_PREFERENCES,
+    description: "Optional preference override for auto worker nodes rescheduled by this resume.",
+  },
+  maxConcurrency: {
+    type: "number",
+    minimum: 1,
+    maximum: DAG_LIMITS.maxConcurrency,
+    description: `Maximum parallel nodes (1-${DAG_LIMITS.maxConcurrency}).`,
+  },
+  failFast: {
+    type: "boolean",
+    description: "Stop after the first terminal failure during this resume.",
+  },
+  async: {
+    type: "boolean",
+    description: "If true (default), return a jobId immediately; poll with job_status or wait-job.mjs.",
+  },
+  timeoutMs: {
+    type: "number",
+    description: "Job timeout in milliseconds (default 1800000 for async).",
+  },
+};
+
 const TOOLS = [
   {
     name: "orchestrator_status",
@@ -1376,6 +1861,12 @@ const TOOLS = [
           enum: VALID_TASK_TYPES,
           description:
             "Optional task category to include a focused `routing.activeRecommendation` for that task type.",
+        },
+        preference: {
+          type: "string",
+          enum: VALID_PREFERENCES,
+          description:
+            "Optional multi-objective routing preference: balanced (default), quality, fast, or economy. Applies to the whole `routing` overview and its breakdown/metrics.",
         },
       },
       additionalProperties: false,
@@ -1640,6 +2131,28 @@ const TOOLS = [
     },
   },
   {
+    name: "dag_run",
+    description:
+      "Run a lightweight multi-stage/multi-track DAG (worker, zero-LLM shell, and fresh read-only review nodes) with persist/resume checkpoints. Auto worker nodes use multi-objective pool scoring with `preference`. Defaults to async=true; poll via job_status or wait-job.mjs. Nodes that hit quota/cooldown pause as `paused_quota` (report before fallback).",
+    inputSchema: {
+      type: "object",
+      properties: DAG_RUN_PROPERTIES,
+      required: ["nodes"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "dag_resume",
+    description:
+      "Resume a paused/failed/cancelled DAG from its checkpoint with local re-planning: patch nodes, add fix nodes, rewire dependencies, skip confirmed false positives, and retry failed nodes. Completed nodes are never re-run. Defaults to async=true.",
+    inputSchema: {
+      type: "object",
+      properties: DAG_RESUME_PROPERTIES,
+      required: ["dagId"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "job_status",
     description:
       "Check live progress or retrieve the final result of a background async job started with codex_run/codex_review/dsh_run/zcode_run (async=true). Optionally long-poll up to 120 seconds via waitSeconds (wakes up immediately on completion and forwards MCP progress notifications).",
@@ -1841,6 +2354,10 @@ async function handleMcpRequest(msg) {
         payload = worktreeList(toolArgs);
       } else if (name === "worktree_cleanup") {
         payload = worktreeCleanup(toolArgs);
+      } else if (name === "dag_run") {
+        payload = await handleDagRun(toolArgs, onProgress);
+      } else if (name === "dag_resume") {
+        payload = await handleDagResume(toolArgs, onProgress);
       } else if (name === "job_status") {
         payload = await jobManager.getStatus(toolArgs.jobId, toolArgs.waitSeconds, { onProgress });
       } else if (name === "job_cancel") {

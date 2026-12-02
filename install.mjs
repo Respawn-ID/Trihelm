@@ -274,7 +274,7 @@ function install(opts) {
   console.log(`[3/3] Registered "${PLUGIN_ID}" in ${opts.mcpConfig}`);
 
   console.log(`\nDone! Next steps:`);
-  console.log(`  1. Restart Antigravity (or reload MCP servers) to activate Trihelm v1.7.0.`);
+  console.log(`  1. Restart Antigravity (or reload MCP servers) to activate Trihelm v1.8.0.`);
   console.log(`  2. Verify inside Antigravity by asking: "检查编排器状态" (runs orchestrator_status).`);
   if (!codexFound) {
     console.log(`  - Optional: install Codex CLI and sign in to enable GPT-6.2 Sol/Astra & ChatGPT image_gen.`);

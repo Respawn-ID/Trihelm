@@ -4,10 +4,11 @@ This file is written for **AI coding agents** (Antigravity, Claude Code, Codex, 
 
 > **Repository role**: Trihelm is a portable multi-model orchestration plugin + MCP server (`codex-dsh-orchestrator`) for **Antigravity**. It installs into `~/.gemini/config/plugins/codex-dsh-orchestrator` and registers its MCP server cleanly in `~/.gemini/config/mcp_config.json`.
 
-## What's New in v1.7.0
+## What's New in v1.8.0
 
-- **Adaptive routing telemetry (`orchestrator_status.routing`)**: Trihelm now records per-`taskType` outcomes (`feature`, `bugfix`, `test`, `refactor`, `large_context`, `review`) and recommends a pool with Thompson Sampling explore/exploit plus a 14-day decay, reporting a `cold_start` / `warming` / `confident` stage and falling back to a healthy idle pool when the recommendation is unavailable. Pass `taskType` on `dsh_run` / `zcode_run` / `codex_run` calls so stats accumulate cleanly.
-- **Evidence-checked verdicts (`verdictMode: true`)**: Every finding now carries `confidence` (`high` / `medium` / `low`) and `trigger_path` (call path, condition, or minimal reproduction). Verdict parsing grounds cited files and 1-based line ranges against the repository `cwd` and reports `evidenceWarnings` (surfaced as `verdictEvidenceWarnings` on job payloads) for missing files, directories, paths escaping `cwd`, out-of-range or inverted line ranges, and blocking findings that are low-confidence or missing a trigger path—without deleting the original findings.
+- **Multi-objective weighted routing (`preference`)**: `orchestrator_status` accepts `preference` = `balanced` (default) / `quality` / `fast` / `economy` and now scores pool candidates on expected success, end-to-end effective duration (including rework), direct-rework evidence, and relative cost. Each candidate exposes its `breakdown` + `metrics`. Tune cost pressure with `DSH_COST_WEIGHT` / `ZCODE_COST_WEIGHT`; set optional soft daily call budgets with `DSH_DAILY_SOFT_CALLS` / `ZCODE_DAILY_SOFT_CALLS` (budgets bias scoring only, never hard-block dispatch). Invalid preferences fail fast with a clear error.
+- **Lightweight DAG orchestration (`dag_run` / `dag_resume`)**: Describe a multi-stage or 2–4-track graph once and let Trihelm schedule it with real dependency/parallelism limits. Nodes are `worker` (pooled DSH/ZCode/Codex turns with normal cooldown + telemetry), `shell` (zero-LLM local commands for tests/builds), and `review` (fresh read-only cross-family verdict). Results are compact and checkpointed; `dag_resume` supports local re-planning via `patchNodes`, `addNodes`, `rewireDependencies`, and `skipNodes` without re-running completed nodes. A quota/cooldown hit pauses as `paused_quota` with `reportBeforeFallback: true` (report to the user before patching backends).
+- **Evidence-checked verdicts (`verdictMode: true`)**: Every finding carries `confidence` (`high` / `medium` / `low`) and `trigger_path` (call path, condition, or minimal reproduction). Verdict parsing grounds cited files and 1-based line ranges against the repository `cwd` and reports `evidenceWarnings` (surfaced as `verdictEvidenceWarnings` on job payloads) for missing files, directories, paths escaping `cwd`, out-of-range or inverted line ranges, and blocking findings that are low-confidence or missing a trigger path—without deleting the original findings.
 - **Verify-before-rework**: Inspect `verdictEvidenceWarnings` and each blocking finding's `trigger_path` before dispatching rework; confirm disputed concurrency/logic findings in source or with a minimal repro, ignore proven reviewer false positives, and never let pure style/naming suggestions (always `low`) block `ACCEPTED`.
 
 ---
@@ -62,7 +63,7 @@ This automatically:
 *(Optional cleanup: if you cloned into `${TMPDIR:-/tmp}/trihelm-install`, you may remove that temporary clone after `node install.mjs` succeeds, since all runtime files are now copied into `~/.gemini/config/plugins/codex-dsh-orchestrator`.)*
 
 ### Step 5 · Handoff & Post-Install Verification
-1. Tell the user to **restart Antigravity (or reload MCP servers)** so the `codex-dsh-orchestrator` MCP server starts with all 13 tools.
+1. Tell the user to **restart Antigravity (or reload MCP servers)** so the `codex-dsh-orchestrator` MCP server starts with all 15 tools.
 2. In Antigravity, link the plugin page directly as:
    `[Trihelm](customization://codex-dsh-orchestrator)`
    *(Important: always key `customization://` on the directory name `codex-dsh-orchestrator`, never `Trihelm`.)*
@@ -70,7 +71,7 @@ This automatically:
    - **Codex CLI**: ready if `FOUND`; otherwise tell the user they can install Codex CLI and sign in to enable `gpt-6.2-sol`, `gpt-6.2-astra`, `codex_review`, and ChatGPT built-in `image_gen`.
    - **DeepSeek Harness (`dsh`)**: ready if `FOUND`; otherwise tell the user they can install DeepSeek Harness to enable the 3-worker DSH ACP coding pool.
    - **ZCode (`zcode`)**: ready if `FOUND`; otherwise tell the user they can install ZCode to enable the 3-worker `app-server` coding pool (`zcode_run`, 1M-context GLM models, preferring a GLM routing group like `group/glm` when configured). On macOS, the `ZCode.app` bundle path is detected automatically.
-4. Once Antigravity reloads, verify live health by calling the MCP tool `orchestrator_status` and confirming `version: "1.7.0"` (the response also exposes the `routing` recommendations).
+4. Once Antigravity reloads, verify live health by calling the MCP tool `orchestrator_status` and confirming `version: "1.8.0"` (the response also exposes the `routing` recommendations).
 
 ---
 
@@ -94,4 +95,4 @@ When editing files inside this repository, always run the full test suite before
 ```bash
 cd server && npm install && npm test
 ```
-All tests (`v1.2.test.mjs`, `v1.3.test.mjs`, `v1.7-verdict.test.mjs`, `portable.test.mjs`, plus the v1.4–v1.6 and zcode suites) must pass with zero personal paths or secrets committed.
+All tests (`v1.2.test.mjs`, `v1.3.test.mjs`, `v1.7-verdict.test.mjs`, `v1.8-e2e.test.mjs`, `portable.test.mjs`, plus the v1.4–v1.6, v1.8 DAG/weighting, and zcode suites) must pass with zero personal paths or secrets committed.

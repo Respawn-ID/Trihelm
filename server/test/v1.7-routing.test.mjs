@@ -939,7 +939,7 @@ test("MCP E2E: status returns routing overview and dsh_run/zcode_run persist tas
 
   try {
     const init = await server.call("initialize", { protocolVersion: "2025-03-26" });
-    assert.equal(init.result.serverInfo.version, "1.7.0");
+    assert.equal(init.result.serverInfo.version, "1.8.0");
 
     const listed = await server.call("tools/list", {});
     const tools = Object.fromEntries(listed.result.tools.map((tool) => [tool.name, tool]));
@@ -957,7 +957,7 @@ test("MCP E2E: status returns routing overview and dsh_run/zcode_run persist tas
     });
     assert.notEqual(statusRes.result.isError, true);
     const status = JSON.parse(statusRes.result.content[0].text);
-    assert.equal(status.version, "1.7.0");
+    assert.equal(status.version, "1.8.0");
     assert.equal(status.routing.algorithm, "thompson_sampling_beta_decay");
     assert.equal(status.routing.halfLifeDays, 14);
     assert.equal(status.routing.activeRecommendation.taskType, "feature");
@@ -1814,7 +1814,7 @@ test("MCP strict taskType validation rejects invalid strings/numbers and accepts
 
   try {
     const init = await server.call("initialize", { protocolVersion: "2025-03-26" });
-    assert.equal(init.result.serverInfo.version, "1.7.0");
+    assert.equal(init.result.serverInfo.version, "1.8.0");
 
     const invalidNumber = await server.call("tools/call", {
       name: "orchestrator_status",

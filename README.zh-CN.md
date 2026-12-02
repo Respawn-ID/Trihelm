@@ -10,14 +10,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.7.0"><img src="https://img.shields.io/badge/version-v1.7.0-2563eb" alt="Version v1.7.0" /></a>
+  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.8.0"><img src="https://img.shields.io/badge/version-v1.8.0-2563eb" alt="Version v1.8.0" /></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A518-339933" alt="Node.js >= 18" />
-  <img src="https://img.shields.io/badge/MCP%20%E5%B7%A5%E5%85%B7-13-7c3aed" alt="13 个 MCP 工具" />
+  <img src="https://img.shields.io/badge/MCP%20%E5%B7%A5%E5%85%B7-15-7c3aed" alt="15 个 MCP 工具" />
   <img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT 协议" />
 </p>
 
 <p align="center">
-  以 <strong>Antigravity</strong> 作为总控，按任务难度与模型特长自动调度本地 <strong>DeepSeek Harness（DSH）</strong>、<strong>ZCode</strong>（<code>app-server</code>，支持 1M 上下文）、<strong>Codex CLI</strong>（Sol / Astra 与 ChatGPT 内置生图）以及 Antigravity 内建模型——集成 Git Worktree 并行隔离、自适应路由推荐、带证据核对的独立复查与零轮询异步唤醒。
+  以 <strong>Antigravity</strong> 作为总控，按任务难度与模型特长自动调度本地 <strong>DeepSeek Harness（DSH）</strong>、<strong>ZCode</strong>（<code>app-server</code>，支持 1M 上下文）、<strong>Codex CLI</strong>（Sol / Astra 与 ChatGPT 内置生图）以及 Antigravity 内建模型——集成 Git Worktree 并行隔离、多目标加权路由、轻量 DAG 编排、带证据核对的独立复查与零轮询异步唤醒。
 </p>
 
 ---
@@ -29,7 +29,8 @@ flowchart TB
   User["你的需求"] --> Main["Antigravity 主控（L0）<br/>拆解规划 · 派单路由 · 看 Diff · 跑测试 · 合并"]
 
   Main -->|"问答 / 文档配置 / 30 行内单文件小改"| Direct["主控直接完成"]
-  Main -->|"常规编码与测试（>=2 文件或 >30 行）<br/>自适应推荐（汤普森采样 + 14 天衰减）"| L1A["L1A 双并发工作池"]
+  Main -->|"常规编码与测试（>=2 文件或 >30 行）<br/>多目标加权推荐 + 14 天衰减"| L1A["L1A 双并发工作池"]
+  Main -->|"多阶段 / 2～4 条并行轨道<br/>dag_run · dag_resume"| DAG["轻量 DAG 执行器<br/>worker · shell · review"]
   Main -->|"初版前端视觉设计 / 重型架构重构"| L1B["内建 Claude Opus 5.5<br/>（切换前先询问）"]
   Main -->|"跨家族独立复查 / 生图修图"| Review["Codex Sol（gpt-6.2-sol）<br/>verdictMode + 证据核验"]
   Main -->|"连卡 2 次 / 深层疑难死锁"| L2["Codex Astra（gpt-6.2-astra）<br/>低频只读诊断"]
@@ -37,6 +38,9 @@ flowchart TB
   subgraph Pools["Git Worktree 隔离 · 共用 WorkerPool 底座"]
     L1A --> DSH["DSH ACP 池（3 路并发）<br/>dsh_run / dsh_close"]
     L1A --> ZCode["ZCode App-Server 池（3 路并发）<br/>zcode_run / zcode_close（1M 上下文）"]
+    DAG --> DSH
+    DAG --> ZCode
+    DAG --> Review
   end
 
   DSH & ZCode -->|"范围核查 + 本地实跑测试 + 证据复核"| Main
@@ -67,7 +71,7 @@ node install.mjs
 2. 在 `server/` 中安装唯一运行依赖 `@openai/codex-sdk`；
 3. 自动探测本机的 `node`、`codex`、`dsh`、`zcode` 路径，将 `codex-dsh-orchestrator` 安全合并进 `~/.gemini/config/mcp_config.json`，完整保留你已有的其他 MCP 配置。
 
-> **为什么注册在全局 `mcp_config.json`？** 这样可以绕开 Antigravity 插件内置 MCP 加载器偶尔丢失工具参数定义的问题，保证全部 13 个工具稳定可用。
+> **为什么注册在全局 `mcp_config.json`？** 这样可以绕开 Antigravity 插件内置 MCP 加载器偶尔丢失工具参数定义的问题，保证全部 15 个工具稳定可用。
 
 重启 Antigravity（或重载 MCP Server）后，在对话里问一句 **“检查编排器状态”** 即可验活。
 
@@ -80,7 +84,7 @@ node install.mjs
 | 层级 | 使用模型 / 工具 | 负责场景 |
 | :--- | :--- | :--- |
 | **L0 · 主控** | **Antigravity 主模型**（如 Gemini 4 Neon） | 方案拆解、读代码、改文档配置、30 行以内的单文件微调、跑本地测试、审查 `git diff` 并依次合并代码。 |
-| **L1A · 编码与测试主力** | **DSH（`dsh_run`）+ ZCode（`zcode_run`）** | 涉及 `≥ 2` 个文件或 `> 30` 行的功能、修 Bug、单元测试默认走这两个 3 路并发池。2～4 条独立任务拆到多个 Git Worktree 并行跑；单任务时，跨大量文件/整仓大改优先 **ZCode**（1M 上下文 GLM），常规多文件改动参考自适应推荐榜和池子空闲状态分流。 |
+| **L1A · 编码与测试主力** | **DSH（`dsh_run`）+ ZCode（`zcode_run`）** | 涉及 `≥ 2` 个文件或 `> 30` 行的功能、修 Bug、单元测试默认走这两个 3 路并发池。2～4 条独立任务拆到多个 Git Worktree 并行跑；单任务时，跨大量文件/整仓大改优先 **ZCode**（1M 上下文 GLM），常规多文件改动参考多目标加权推荐（`preference`）和池子空闲状态分流。 |
 | **L1B · 初版前端与重型重构** | **内建 Claude Opus 5.5** | 初版前端视觉设计与复杂架构重构。在非 Opus 会话里会先一句话询问是否切换；视觉定型后的日常增改再交回 DSH / ZCode 省额度。 |
 | **复查与生图主力** | **Codex Sol（`gpt-6.2-sol`）** | 日常跨家族代码复查（`verdictMode`）、跨文件排错、L1A 池子忙碌/缺额时的兜底编码，以及优先调用 **ChatGPT 内置 `image_gen`** 生图/修图/抠图（支持本地参考图 `images`）。 |
 | **L2 · 低频攻坚** | **Codex Astra（`gpt-6.2-astra`）** | 严格控频，仅用于极难算法、久攻不下的并发死锁或连卡 2 次后的单次只读诊断，落地实现和后续复查交回 L1A / Sol。 |
@@ -93,17 +97,26 @@ node install.mjs
 
 ## 核心能力
 
-### 1. 自适应多池调度推荐（`v1.7.0`）
+### 1. 自适应与多目标加权推荐（`v1.7.0` → `v1.8.0`）
 - **带 14 天衰减的汤普森采样（`server/lib/router.mjs`）**：按任务类型（`feature` / `bugfix` / `test` / `refactor` / `large_context` / `general`）持续统计各工作池的实际表现，在“优先用表现稳的池子”和“给新池子/低样本池子试活机会”之间自动平衡；在 `orchestrator_status.routing` 中透明展示成熟度（`cold_start` / `warming` / `confident`）、推荐模式（`explore` / `exploit` / `fallback`）与池子饱和状态。
+- **四种偏好（`v1.8.0`）**：`orchestrator_status`、`dag_run`、`dag_resume` 都可以传 `preference`：`balanced`（默认）、`quality`、`fast`、`economy`。服务端会把成功率、返工后的端到端耗时、返工记录和相对成本放在一起比较，并在每个候选里给出 `breakdown` 与 `metrics`，方便你判断为什么推荐这个池子。
+- **成本与每日软预算**：`DSH_COST_WEIGHT` / `ZCODE_COST_WEIGHT` 调整相对成本，`DSH_DAILY_SOFT_CALLS` / `ZCODE_DAILY_SOFT_CALLS` 设置可选的每日软预算。它们只影响排序，不会硬拦调用。
 - **按 `taskId` 干净归因（`server/lib/telemetry.mjs`）**：额度耗尽、限流、登录失效、取消等环境故障绝不扣模型能力分；复查返回 `REJECTED` 后，只有主控核实并完成合规返工才计入原写代码池的返工扣分，避免审查误判或越界重试污染统计。
 - **易于接入新模型**：未来新增工作池只需在 `WORKER_PROFILES` 中登记能力画像，即可自动获得冷启动探索名额与独立统计。
 
-### 2. 防幻觉与证据核验复查（`v1.7.0`）
+### 2. 轻量 DAG 编排（`v1.8.0`）
+- **`dag_run` / `dag_resume`**：把“2～4 条并行实现 → 本地确定性校验 → 跨家族只读复查”这类有依赖关系的活写成一张图，一次跑完。执行器会按依赖顺序调度，限制最多 20 个节点、8 层深度、4 路并发。
+- **三种节点（`server/lib/dag.mjs`）**：`worker` 是真正的模型实现（复用 DSH / ZCode / Codex 的并发池、冷却和统计）；`shell` 是**不花模型额度**的本地命令，适合跑测试、构建、格式化；`review` 强制全新只读会话，并优先挑与上游不同家族的模型来复查。
+- **断点续跑与就地改图**：每次运行都会把检查点写到 `jobs/dags/`。失败或暂停后，用 `dag_resume` 的 `patchNodes` 改节点、`addNodes` + `rewireDependencies` 插入修复节点、`skipNodes` 跳过确认的误报；已完成的节点不会重跑。
+- **额度暂停先汇报**：节点碰到额度/限流/冷却会停在 `paused_quota`，结果里带 `reportBeforeFallback: true` 和 `pausedQuotaNodeIds`。这时先跟用户说清楚哪条轨道停了、做完了什么、建议换谁，确认后再用 `dag_resume` 改后端，不要悄悄换模型。
+- **不重复计数**：`dag_run` / `dag_resume` 本身只是协调任务，不会额外记一次每日调用；只有真正跑模型的子节点会进入调用统计和路由统计。
+
+### 3. 防幻觉与证据核验复查（`v1.7.0`）
 - **独立只读双检（`verdictMode: true`）**：强制全新只读会话，一次同时检查“需求/验收条件是否做全”和“代码有没有真问题”；若复查模型一边列出严重/高危问题一边又给 `ACCEPTED`，服务端会自动改判为 `REJECTED`。
 - **仓库实证硬核验（`server/lib/verdict.mjs`）**：每条问题都要求写明 `confidence`（`high` / `medium` / `low`）和具体 `trigger_path`（触发路径/条件）。服务端自动核对每条引用的真实文件与行号——拦截符号链接越界读取（规范路径 + `O_NOFOLLOW` + 打开后复验 `dev`/`ino`）、识别二进制文件、限制读取字节预算（单文件 `512 KiB` / 单次复查 `2 MiB`），通过 `verdictEvidenceWarnings` 高亮提示可疑幻觉，同时完整保留原始结论。
 - **先核实再返工**：主控收到 `REJECTED` 后会先检查 `verdictEvidenceWarnings` 与 `trigger_path`，对有争议的并发或逻辑问题先查源码或跑最小复现；确认是复查方误判就直接忽略，纯风格建议固定为 `low` 不卡主流程。
 
-### 3. 工程级并发与护栏保障
+### 4. 工程级并发与护栏保障
 - **统一加固的并发池底座（`server/lib/worker-pool.mjs`）**：DSH 和 ZCode 共用同一套槽位与会话交接逻辑，支持独立租约追踪、同会话严格按顺序交接、`EPIPE` 管道断开防护、取消/结束瞬间同步吊销权限，以及 `SIGTERM` 超时后强制 `SIGKILL` 清理。
 - **严格路径护栏（`server/lib/scope.mjs`）**：`allowedPaths` / `forbiddenPaths`（默认保护 `.env*` 和 `.git/`）实时限制写入并全量核查未提交改动、回合内提交、符号链接和 `git mv` 重命名，附带精确 `diffStat`。
 - **Git Worktree 并行与冲突预检（`server/lib/worktree.mjs`）**：`worktree_create` / `worktree_cleanup` 隔离并行开发；`worktree_list` 对已提交分支走只读 `git merge-tree` 查真冲突，对未提交改动走文件名重合检查，避免重复报错。
@@ -133,21 +146,24 @@ node install.mjs --uninstall --purge-data        # 卸载并清理本地任务�
 ```
 
 如需固定默认模型，可在 `~/.gemini/config/mcp_config.json` 的 `codex-dsh-orchestrator.env` 中配置（不设则自动沿用各工具本机当前模型）：
-- **DSH**：`DSH_DEFAULT_PROVIDER`、`DSH_DEFAULT_MODEL`、`DSH_MAX_CONCURRENCY`
-- **ZCode**：`ZCODE_DEFAULT_PROVIDER`、`ZCODE_DEFAULT_MODEL`、`ZCODE_MAX_CONCURRENCY`、`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`
+- **DSH**：`DSH_DEFAULT_PROVIDER`、`DSH_DEFAULT_MODEL`、`DSH_MAX_CONCURRENCY`、`DSH_COST_WEIGHT`、`DSH_DAILY_SOFT_CALLS`
+- **ZCode**：`ZCODE_DEFAULT_PROVIDER`、`ZCODE_DEFAULT_MODEL`、`ZCODE_MAX_CONCURRENCY`、`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`、`ZCODE_COST_WEIGHT`、`ZCODE_DAILY_SOFT_CALLS`
+
+`*_COST_WEIGHT` 和 `*_DAILY_SOFT_CALLS` 只接受正数。软预算只用来影响 `preference` 的排序，不会阻止调用；填 0、负数或非数字会被安全忽略。
 
 ---
 
-## 提供的 13 个 MCP 工具
+## 提供的 15 个 MCP 工具
 
 | 分类 | 工具 | 核心能力 |
 | :--- | :--- | :--- |
-| **状态与推荐** | `orchestrator_status` | 并行检查各后端连通性、并发池负载、冷却状态与按 `taskType` 分桶的自适应路由推荐。 |
+| **状态与推荐** | `orchestrator_status` | 并行检查各后端连通性、并发池负载、冷却状态，以及按 `taskType` / `preference` 给出的自适应多目标推荐。 |
+| **DAG 编排** | `dag_run`、`dag_resume` | 多阶段/并行的 `worker` + 零模型 `shell` + 只读 `review` 节点，自动隔离 Worktree，支持 `patchNodes` / `addNodes` / `rewireDependencies` / `skipNodes` 断点续跑。 |
 | **Codex / 复查 / 生图** | `codex_run`、`codex_review` | 支持 `verdictMode`、`taskType`、`images`、路径护栏、`taskId`/`acceptance` 与异步后台。 |
 | **DeepSeek Harness** | `dsh_run`、`dsh_close` | 3 路 ACP 并发池、会话亲和、`verdictMode`、`taskType`、实时路径拦截与异步后台。 |
 | **ZCode** | `zcode_run`、`zcode_close` | 3 路 `app-server` 并发池、1M 上下文 GLM、`verdictMode`、`taskType`、实时路径拦截与异步后台。 |
 | **Git 并行隔离** | `worktree_create`、`worktree_list`、`worktree_cleanup` | 独立并行分支、`copyEnv`、`symlinkDirs` 与无重复的合并冲突预检。 |
-| **异步后台任务** | `job_status`、`job_cancel`、`job_list` | 30 分钟长任务持久化管理，配合 `server/wait-job.mjs` 实现零轮询自动唤醒。 |
+| **异步后台任务** | `job_status`、`job_cancel`、`job_list` | 30 分钟长任务持久化管理，配合 `server/wait-job.mjs` 实现零轮询自动唤醒；`dag_run` / `dag_resume` 也走这套。 |
 
 ---
 
@@ -168,15 +184,16 @@ trihelm/
     │   ├── dsh-pool.mjs        # DeepSeek Harness ACP 客户端与池
     │   ├── zcode-pool.mjs      # ZCode app-server 客户端与池
     │   ├── zcode-protocol.mjs  # 纯协议解析与模型匹配
-    │   ├── router.mjs          # 汤普森采样自适应推荐引擎
-    │   ├── telemetry.mjs       # v3 统计、冷却、防循环与干净归因
+    │   ├── router.mjs          # 多目标加权自适应推荐引擎
+    │   ├── telemetry.mjs       # v4 统计、冷却、返工与端到端耗时归因
+    │   ├── dag.mjs             # 轻量 DAG 校验、调度与断点续跑
     │   ├── verdict.mjs         # 结构化复查与仓库实证核验
     │   ├── scope.mjs           # 路径、提交与重命名范围护栏
     │   ├── worktree.mjs        # Git Worktree 管理与冲突预检
     │   ├── errors.mjs          # 报错与额度/限流分类
     │   ├── output.mjs          # 日志折叠与超长输出落盘
     │   └── paths.mjs           # 跨平台路径与配置探测
-    └── test/                   # 137 项单元、集成、通用性与端到端测试
+    └── test/                   # 177 项单元、集成、通用性与端到端测试
 ```
 
 本地运行全套测试：

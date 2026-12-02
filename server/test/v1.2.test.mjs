@@ -393,7 +393,7 @@ rl.on("line", (l) => {
 
     const listed = await rpc("tools/list", {});
     const toolNames = listed.result.tools.map((t) => t.name);
-    assert.equal(toolNames.length, 13);
+    assert.equal(toolNames.length, 15);
     for (const expected of ["worktree_create", "worktree_list", "worktree_cleanup", "codex_run", "dsh_run"]) {
       assert.ok(toolNames.includes(expected), `Missing tool ${expected}`);
     }

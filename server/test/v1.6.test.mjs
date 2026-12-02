@@ -799,10 +799,10 @@ test("orchestrator_status probes DSH and ZCode concurrently and isolates failure
   let badServer = null;
   try {
     const init = await server.call("initialize", { protocolVersion: "2025-03-26" });
-    assert.equal(init.result.serverInfo.version, "1.7.0");
+    assert.equal(init.result.serverInfo.version, "1.8.0");
 
     const listed = await server.call("tools/list", {});
-    assert.equal(listed.result.tools.length, 13);
+    assert.equal(listed.result.tools.length, 15);
 
     const started = Date.now();
     const statusRes = await server.call("tools/call", {
@@ -812,7 +812,7 @@ test("orchestrator_status probes DSH and ZCode concurrently and isolates failure
     const elapsed = Date.now() - started;
     const status = JSON.parse(statusRes.result.content[0].text);
 
-    assert.equal(status.version, "1.7.0");
+    assert.equal(status.version, "1.8.0");
     assert.equal(status.dsh.acpHandshake.ok, true);
     assert.equal(status.zcode.appServerHandshake.ok, true);
     assert.equal(status.zcode.appServerHandshake.capabilities.protocolVersion, "mock-status-1");
@@ -842,7 +842,7 @@ test("orchestrator_status probes DSH and ZCode concurrently and isolates failure
       arguments: {},
     });
     const failedStatus = JSON.parse(failed.result.content[0].text);
-    assert.equal(failedStatus.version, "1.7.0");
+    assert.equal(failedStatus.version, "1.8.0");
     assert.equal(failedStatus.dsh.acpHandshake.ok, false);
     assert.ok(failedStatus.dsh.acpHandshake.error);
     assert.equal(failedStatus.zcode.appServerHandshake.ok, true);

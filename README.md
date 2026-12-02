@@ -10,14 +10,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.7.0"><img src="https://img.shields.io/badge/version-v1.7.0-2563eb" alt="Version v1.7.0" /></a>
+  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.8.0"><img src="https://img.shields.io/badge/version-v1.8.0-2563eb" alt="Version v1.8.0" /></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A518-339933" alt="Node.js >= 18" />
-  <img src="https://img.shields.io/badge/MCP%20tools-13-7c3aed" alt="13 MCP Tools" />
+  <img src="https://img.shields.io/badge/MCP%20tools-15-7c3aed" alt="15 MCP Tools" />
   <img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" />
 </p>
 
 <p align="center">
-  Turn <strong>Antigravity</strong> into a single controller that routes coding, large-context refactors, image generation, and independent cross-family code reviews across local <strong>DeepSeek Harness (DSH)</strong>, <strong>ZCode</strong> (<code>app-server</code>), <strong>Codex CLI</strong> (Sol / Astra), and Antigravity's built-in models — with isolated Git worktrees, adaptive Thompson Sampling routing, evidence-checked verdicts, and zero-polling async wakeups.
+  Turn <strong>Antigravity</strong> into a single controller that routes coding, large-context refactors, image generation, and independent cross-family code reviews across local <strong>DeepSeek Harness (DSH)</strong>, <strong>ZCode</strong> (<code>app-server</code>), <strong>Codex CLI</strong> (Sol / Astra), and Antigravity's built-in models — with isolated Git worktrees, adaptive multi-objective routing, lightweight DAG orchestration, evidence-checked verdicts, and zero-polling async wakeups.
 </p>
 
 ---
@@ -29,7 +29,8 @@ flowchart TB
   User["User Request"] --> Main["Antigravity Controller (L0)<br/>Plan · Route · Inspect Diff · Run Tests · Merge"]
 
   Main -->|"Q&A / Docs / <30-line single file"| Direct["Direct Execution"]
-  Main -->|"Standard Coding & Tests (>=2 files or >30 lines)<br/>Adaptive Routing (Thompson Sampling + 14d Decay)"| L1A["L1A Dual Worker Pools"]
+  Main -->|"Standard Coding & Tests (>=2 files or >30 lines)<br/>Multi-Objective Weighted Routing + 14d Decay"| L1A["L1A Dual Worker Pools"]
+  Main -->|"Multi-Stage / 2–4 Track Graph<br/>dag_run · dag_resume"| DAG["Lightweight DAG Executor<br/>worker · shell · review"]
   Main -->|"First-Pass UI Design / Heavy Refactor"| L1B["Built-in Claude Opus 5.5<br/>(Asks Before Switching)"]
   Main -->|"Independent Cross-Family Review / Image Gen"| Review["Codex Sol (gpt-6.2-sol)<br/>verdictMode + Evidence Audit"]
   Main -->|"2-Failure Escalation / Hard Deadlocks"| L2["Codex Astra (gpt-6.2-astra)<br/>Read-Only Diagnosis"]
@@ -37,6 +38,9 @@ flowchart TB
   subgraph Pools["Isolated Git Worktrees · Shared WorkerPool Base"]
     L1A --> DSH["DSH ACP Pool (3 workers)<br/>dsh_run / dsh_close"]
     L1A --> ZCode["ZCode App-Server Pool (3 workers)<br/>zcode_run / zcode_close (1M Context)"]
+    DAG --> DSH
+    DAG --> ZCode
+    DAG --> Review
   end
 
   DSH & ZCode -->|"Scope Audit + Local Tests + Grounded Verdict"| Main
@@ -67,7 +71,7 @@ The zero-dependency installer automatically:
 2. Installs the single runtime dependency (`@openai/codex-sdk`) inside `server/`.
 3. Auto-detects `node`, `codex`, `dsh`, and `zcode` on your system and merges `codex-dsh-orchestrator` into `~/.gemini/config/mcp_config.json` while preserving all existing MCP servers.
 
-> **Why `~/.gemini/config/mcp_config.json`?** Registering globally avoids an Antigravity plugin-bundled MCP loader issue where tool parameter schemas can drop to `null`, ensuring all 13 MCP tools load cleanly.
+> **Why `~/.gemini/config/mcp_config.json`?** Registering globally avoids an Antigravity plugin-bundled MCP loader issue where tool parameter schemas can drop to `null`, ensuring all 15 MCP tools load cleanly.
 
 Restart Antigravity (or reload MCP servers), then run a quick check:
 
@@ -82,7 +86,7 @@ Trihelm applies routing automatically (`rules/AGENTS.md` + `skills/orchestrate-r
 | Tier | Model / Backend | Best Used For |
 | :--- | :--- | :--- |
 | **L0 · Controller** | **Antigravity Main Model** (e.g., Gemini 4 Neon) | Planning, codebase reading, docs/config edits, single-file tweaks `< 30` lines, local test execution, `git diff` review, and sequential merges. |
-| **L1A · Coding & Tests** | **DSH (`dsh_run`) + ZCode (`zcode_run`)** | Default pool for any feature, bugfix, or unit test touching `>= 2` files or `> 30` lines. Both run 3 concurrent workers on a shared hardened `WorkerPool`. Split 2–4 independent tracks across Git worktrees and fan out across both pools; for single tasks, large-context/repo-wide work prefers **ZCode** (1M-context GLM), while focused edits follow adaptive routing recommendations and pool health. |
+| **L1A · Coding & Tests** | **DSH (`dsh_run`) + ZCode (`zcode_run`)** | Default pool for any feature, bugfix, or unit test touching `>= 2` files or `> 30` lines. Both run 3 concurrent workers on a shared hardened `WorkerPool`. Split 2–4 independent tracks across Git worktrees and fan out across both pools; for single tasks, large-context/repo-wide work prefers **ZCode** (1M-context GLM), while focused edits follow multi-objective routing recommendations (`preference`) and pool health. |
 | **L1B · Aesthetic UI & Heavy Refactors** | **Built-in Claude Opus 5.5** | First-pass frontend visual design and complex architectural refactors. In non-Opus sessions, asks in one line before switching; routine follow-ups return to DSH/ZCode. |
 | **Review & Image Gen** | **Codex Sol (`gpt-6.2-sol`)** | Daily cross-family `verdictMode` reviews, cross-file debugging, fallback coding when L1A pools are depleted, and priority raster image generation/editing via ChatGPT built-in `image_gen` (`images: [...]`). |
 | **L2 · Escalation Only** | **Codex Astra (`gpt-6.2-astra`)** | Throttled specialist for frontier algorithms, deep unresolved deadlocks, or 2-failure escalations (single `read-only` diagnosis; implementation returns to L1A/Sol). |
@@ -95,17 +99,26 @@ Trihelm applies routing automatically (`rules/AGENTS.md` + `skills/orchestrate-r
 
 ## Core Capabilities
 
-### 1. Adaptive Multi-Pool Routing (`v1.7.0`)
+### 1. Adaptive & Multi-Objective Routing (`v1.7.0` → `v1.8.0`)
 - **Thompson Sampling with 14-Day Decay (`server/lib/router.mjs`)**: Tracks clean completion rates per `taskType` (`feature`, `bugfix`, `test`, `refactor`, `large_context`, `general`) using exact log-space Beta/Gamma sampling and reports each bucket's maturity (`cold_start` / `warming` / `confident`), mode (`explore` / `exploit` / `fallback`), and saturation state inside `orchestrator_status.routing`.
+- **Weighted Preferences (`v1.8.0`)**: Pass `preference` = `balanced` (default), `quality`, `fast`, or `economy` to `orchestrator_status`, `dag_run`, or `dag_resume`. Candidates are scored on expected success, end-to-end effective duration (including rework), direct-rework evidence, and relative cost, then exposed as `breakdown` + `metrics`.
+- **Cost & Soft Budgets**: `DSH_COST_WEIGHT` / `ZCODE_COST_WEIGHT` tune relative cost; `DSH_DAILY_SOFT_CALLS` / `ZCODE_DAILY_SOFT_CALLS` add optional daily budget pressure. These only bias ranking—they never hard-block dispatch.
 - **Clean Cross-`taskId` Attribution (`server/lib/telemetry.mjs`)**: Quota, rate-limit, auth, and cancellation events never reduce a pool's quality score. Review `REJECTED` verdicts only penalize the original authoring pool after a confirmed, scope-compliant rework—preventing reviewer false positives or failed retries from skewing routing stats.
 - **Extensible Worker Registry**: Adding future worker pools only requires registering a profile in `WORKER_PROFILES` (`server/lib/router.mjs`); cold-start exploration and scoring work automatically.
 
-### 2. Anti-Hallucination & Evidence-Checked Verdicts (`v1.7.0`)
+### 2. Lightweight DAG Orchestration (`v1.8.0`)
+- **`dag_run` / `dag_resume`**: Describe multi-stage work once—typically 2–4 parallel implementation tracks → deterministic verification → cross-family review—and let the executor schedule nodes by dependency with bounded concurrency (max 4), depth (8), and node count (20).
+- **Three Node Kinds (`server/lib/dag.mjs`)**: `worker` nodes reuse pooled DSH/ZCode/Codex turns with normal cooldowns and telemetry; `shell` nodes run local commands with **zero LLM cost** (tests, builds, formatting); `review` nodes force fresh read-only `verdictMode` and prefer a different model family from their upstream workers.
+- **Checkpointed Local Re-Planning**: Every run persists an atomic checkpoint under `jobs/dags/`. Use `dag_resume` with `patchNodes`, `addNodes`, `rewireDependencies`, or `skipNodes` to fix a failed/paused branch; completed nodes are never re-run.
+- **Quota-Safe Pauses**: A quota/rate-limit/cooldown hit pauses the node as `paused_quota` with `reportBeforeFallback: true` and `pausedQuotaNodeIds`, so the controller reports to the user before patching to another backend instead of silently switching.
+- **No Double Counting**: Parent `dag_run` / `dag_resume` calls are coordinator jobs; only child backend turns feed daily call counts and `routingStats`.
+
+### 3. Anti-Hallucination & Evidence-Checked Verdicts (`v1.7.0`)
 - **Fresh Read-Only Context (`verdictMode: true`)**: Enforces read-only permissions, blocks session/thread reuse, checks acceptance criteria and code quality in a single pass, and auto-downgrades contradictory `ACCEPTED` verdicts that still contain `critical`/`high` findings.
 - **Repository-Grounded Evidence Audit (`server/lib/verdict.mjs`)**: Every finding requires `confidence` (`high` / `medium` / `low`) and a concrete `trigger_path`. The server verifies every cited file and 1-based line range against `cwd` — blocking symlink escapes (`realpath` + `O_NOFOLLOW` + post-open `dev`/`ino` checks), detecting binary files, enforcing read byte budgets (`512 KiB` per file / `2 MiB` per verdict), and surfacing `verdictEvidenceWarnings` without discarding original findings.
 - **Verify Before Rework**: The controller inspects `verdictEvidenceWarnings` and `trigger_path` (running minimal repros for disputed concurrency/logic claims) before sending work back, ignoring proven reviewer false positives and keeping pure style nits non-blocking (`low`).
 
-### 3. Production Concurrency & Guardrails
+### 4. Production Concurrency & Guardrails
 - **Unified `WorkerPool` Runtime (`server/lib/worker-pool.mjs`)**: Shared by DSH ACP and ZCode `app-server` pools with independent active leases, strict FIFO same-session waiter handoff, EPIPE-safe stdio, synchronous permission revocation on cancel/settlement, and `SIGTERM` → `SIGKILL` cleanup.
 - **Strict Scope Guardrails (`server/lib/scope.mjs`)**: Enforces `allowedPaths` / `forbiddenPaths` (protecting `.env*` and `.git/` by default) across working-tree edits, mid-turn git commits, symlinks, and `git mv` renames, plus accurate `diffStat` summaries.
 - **Git Worktree Parallelism (`server/lib/worktree.mjs`)**: `worktree_create`, `worktree_list` (read-only `git merge-tree` true conflict preview for clean branches; file-overlap fallback for dirty edits), and `worktree_cleanup`.
@@ -135,21 +148,24 @@ node install.mjs --uninstall --purge-data        # Uninstall and delete saved jo
 ```
 
 Optional environment overrides inside `codex-dsh-orchestrator.env` in `~/.gemini/config/mcp_config.json`:
-- **DSH**: `DSH_DEFAULT_PROVIDER`, `DSH_DEFAULT_MODEL`, `DSH_MAX_CONCURRENCY`
-- **ZCode**: `ZCODE_DEFAULT_PROVIDER`, `ZCODE_DEFAULT_MODEL`, `ZCODE_MAX_CONCURRENCY`, `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`
+- **DSH**: `DSH_DEFAULT_PROVIDER`, `DSH_DEFAULT_MODEL`, `DSH_MAX_CONCURRENCY`, `DSH_COST_WEIGHT`, `DSH_DAILY_SOFT_CALLS`
+- **ZCode**: `ZCODE_DEFAULT_PROVIDER`, `ZCODE_DEFAULT_MODEL`, `ZCODE_MAX_CONCURRENCY`, `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`, `ZCODE_COST_WEIGHT`, `ZCODE_DAILY_SOFT_CALLS`
+
+`*_COST_WEIGHT` and `*_DAILY_SOFT_CALLS` accept positive numbers. Soft call budgets are a scoring signal for `preference` routing; they do not block calls. Invalid/zero/negative values are ignored safely.
 
 ---
 
-## MCP Tools (13 Total)
+## MCP Tools (15 Total)
 
 | Category | Tools | Key Features |
 | :--- | :--- | :--- |
-| **Diagnostics & Routing** | `orchestrator_status` | Parallel backend health probes, pool stats, telemetry summary, cooldowns, and adaptive `routing` recommendations (optional `taskType` filter). |
+| **Diagnostics & Routing** | `orchestrator_status` | Parallel backend health probes, pool stats, telemetry summary, cooldowns, and adaptive `routing` recommendations (optional `taskType` + `preference`). |
+| **DAG Orchestration** | `dag_run`, `dag_resume` | Multi-stage/parallel `worker` + zero-LLM `shell` + read-only `review` nodes, auto-worktree isolation, checkpointed resume with `patchNodes`/`addNodes`/`rewireDependencies`/`skipNodes`, `preference`, async jobs. |
 | **Codex / Review / Image** | `codex_run`, `codex_review` | `verdictMode`, `taskType`, `images`, `allowedPaths`/`forbiddenPaths`, `taskId`/`acceptance`, `async`. |
 | **DeepSeek Harness** | `dsh_run`, `dsh_close` | Pooled ACP workers, session affinity, `verdictMode`, `taskType`, real-time scope enforcement, `async`. |
 | **ZCode** | `zcode_run`, `zcode_close` | Pooled `app-server` workers, 1M-context GLM support, `verdictMode`, `taskType`, real-time scope enforcement, `async`. |
 | **Git Worktrees** | `worktree_create`, `worktree_list`, `worktree_cleanup` | Isolated parallel branches, `copyEnv`, `symlinkDirs`, non-redundant `potentialConflicts` check. |
-| **Async Jobs** | `job_status`, `job_cancel`, `job_list` | Durable 30-min background execution paired with `server/wait-job.mjs` event-driven wakeup. |
+| **Async Jobs** | `job_status`, `job_cancel`, `job_list` | Durable 30-min background execution paired with `server/wait-job.mjs` event-driven wakeup; also covers `dag_run` / `dag_resume`. |
 
 ---
 
@@ -170,15 +186,16 @@ trihelm/
     │   ├── dsh-pool.mjs        # DeepSeek Harness ACP client & pool
     │   ├── zcode-pool.mjs      # ZCode app-server client & pool
     │   ├── zcode-protocol.mjs  # Pure ZCode protocol & model normalizers
-    │   ├── router.mjs          # Thompson Sampling adaptive recommender
-    │   ├── telemetry.mjs       # v3 metrics, cooldowns, loop brake & attribution
+    │   ├── router.mjs          # Multi-objective adaptive pool recommender
+    │   ├── telemetry.mjs       # v4 metrics, cooldowns, rework & effective-duration attribution
+    │   ├── dag.mjs             # Lightweight dynamic DAG validation, scheduling & resume
     │   ├── verdict.mjs         # Structured Verdict schema & grounded evidence audit
     │   ├── scope.mjs           # Path & commit/rename scope guardrails
     │   ├── worktree.mjs        # Git worktree lifecycle & merge-tree pre-check
     │   ├── errors.mjs          # Error & quota/rate-limit classifier
     │   ├── output.mjs          # Log compaction & oversized output spillover
     │   └── paths.mjs           # Cross-platform binary & config discovery
-    └── test/                   # 137 automated unit, integration, portability & E2E tests
+    └── test/                   # 177 automated unit, integration, portability & E2E tests
 ```
 
 Run the full test suite locally:
