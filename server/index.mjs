@@ -29,18 +29,19 @@ import {
 import { auditScopeAfterRun, captureGitSnapshot, resolveScopeConfig } from "./lib/scope.mjs";
 import { TelemetryStore } from "./lib/telemetry.mjs";
 import { parseVerdictResponse, prepareVerdictArgs } from "./lib/verdict.mjs";
+import { normalizeConcurrency } from "./lib/worker-pool.mjs";
 import { worktreeCleanup, worktreeCreate, worktreeList } from "./lib/worktree.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WAIT_JOB_SCRIPT = path.join(__dirname, "wait-job.mjs");
 
-const SERVER_VERSION = "1.5.0";
+const SERVER_VERSION = "1.6.0";
 const CODEX_BIN = resolveCodexBin();
 const DSH_BIN = resolveDshBin();
-const DSH_MAX_CONCURRENCY = Number(process.env.DSH_MAX_CONCURRENCY) || 3;
+const DSH_MAX_CONCURRENCY = normalizeConcurrency(process.env.DSH_MAX_CONCURRENCY);
 const ZCODE_BIN = resolveZcodeBin();
 const ZCODE_BUILTIN_CONFIG = resolveZcodeBuiltinConfig(ZCODE_BIN);
-const ZCODE_MAX_CONCURRENCY = Number(process.env.ZCODE_MAX_CONCURRENCY) || 3;
+const ZCODE_MAX_CONCURRENCY = normalizeConcurrency(process.env.ZCODE_MAX_CONCURRENCY);
 const JOBS_DIR =
   process.env.JOBS_DIR ||
   path.join(
@@ -588,76 +589,14 @@ function validateDshArgs(args) {
 }
 
 async function runDsh(args, hooks = {}) {
-  const verdictPrep = validateDshArgs(args);
-  const cwd = resolveCwd(args.cwd);
-  const permissionPolicy = verdictPrep.active
-    ? verdictPrep.permissionPolicy
-    : args.permissionPolicy === "allow_all"
-      ? "allow_all"
-      : "read_only";
-  const scopeConfig = resolveScopeConfig(args);
-  const shouldAuditScope = permissionPolicy === "allow_all" || scopeConfig.hasExplicitScope;
-  const beforeSnapshot = shouldAuditScope ? captureGitSnapshot(cwd) : null;
-
-  const effectiveArgs = {
-    ...args,
-    cwd,
-    prompt: verdictPrep.prompt,
-    permissionPolicy,
-  };
-
-  const payload = await dshPool.runPrompt(effectiveArgs, {
-    ...hooks,
-    scopeConfig,
+  return runPooledBackend({
+    backend: "dsh",
+    pool: dshPool,
+    args,
+    hooks,
+    toolCallsPrefix: null,
+    spillPrefix: "dsh-run",
   });
-
-  const rawResponse = payload.response;
-  if (verdictPrep.active) {
-    payload.verdictMode = true;
-    const parsed = parseVerdictResponse(rawResponse);
-    if (parsed.ok) {
-      payload.parsedVerdict = parsed.verdict;
-      if (parsed.consistencyWarning) {
-        payload.verdictConsistencyWarning = parsed.consistencyWarning;
-      }
-    } else {
-      payload.verdictParseWarning = parsed.warning;
-    }
-  }
-
-  const compactedTools = compactDshToolCalls(payload.toolCalls, { jobsDir: JOBS_DIR });
-  payload.toolCalls = compactedTools.toolCalls;
-  if (compactedTools.toolCallsSummary) {
-    payload.toolCallsSummary = compactedTools.toolCallsSummary;
-  }
-  if (compactedTools.toolCallsLogFile) {
-    payload.toolCallsLogFile = compactedTools.toolCallsLogFile;
-  }
-  if (compactedTools.toolCallsSpillWarning) {
-    payload.toolCallsSpillWarning = compactedTools.toolCallsSpillWarning;
-  }
-
-  const spilled = spillLargeOutput(rawResponse, {
-    jobsDir: JOBS_DIR,
-    prefix: "dsh-run",
-    inlineLimit: args.maxResponseChars || DEFAULT_INLINE_LIMIT,
-  });
-  payload.response = spilled.text;
-  if (spilled.truncated) {
-    payload.outputTruncated = true;
-    payload.outputTotalChars = spilled.totalChars;
-    payload.outputTotalLines = spilled.totalLines;
-    if (spilled.extractedErrorLines > 0) {
-      payload.extractedErrorLines = spilled.extractedErrorLines;
-    }
-    payload.outputFile = spilled.outputFile;
-  }
-
-  if (beforeSnapshot) {
-    payload.scopeAudit = auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig);
-  }
-
-  return payload;
 }
 
 // ---------------------------------------------------------------------------
@@ -688,7 +627,31 @@ function validateZcodeArgs(args) {
 }
 
 async function runZcode(args, hooks = {}) {
-  const verdictPrep = validateZcodeArgs(args);
+  return runPooledBackend({
+    backend: "zcode",
+    pool: zcodePool,
+    args,
+    hooks,
+    toolCallsPrefix: "zcode-tool-calls",
+    spillPrefix: "zcode-run",
+  });
+}
+
+/**
+ * Shared execution pipeline for pooled DSH ACP and ZCode backends. Verdict
+ * parsing, tool-call compaction, large-output spilling, and scope auditing are
+ * identical for both; only the validation entry point and spill prefix differ.
+ */
+async function runPooledBackend({
+  backend,
+  pool,
+  args,
+  hooks = {},
+  toolCallsPrefix = null,
+  spillPrefix,
+}) {
+  const verdictPrep =
+    backend === "zcode" ? validateZcodeArgs(args) : validateDshArgs(args);
   const cwd = resolveCwd(args.cwd);
   const permissionPolicy = verdictPrep.active
     ? verdictPrep.permissionPolicy
@@ -696,7 +659,8 @@ async function runZcode(args, hooks = {}) {
       ? "allow_all"
       : "read_only";
   const scopeConfig = resolveScopeConfig(args);
-  const shouldAuditScope = permissionPolicy === "allow_all" || scopeConfig.hasExplicitScope;
+  const shouldAuditScope =
+    permissionPolicy === "allow_all" || scopeConfig.hasExplicitScope;
   const beforeSnapshot = shouldAuditScope ? captureGitSnapshot(cwd) : null;
 
   const effectiveArgs = {
@@ -706,12 +670,13 @@ async function runZcode(args, hooks = {}) {
     permissionPolicy,
   };
 
-  const payload = await zcodePool.runPrompt(effectiveArgs, {
+  const payload = await pool.runPrompt(effectiveArgs, {
     ...hooks,
     scopeConfig,
   });
 
-  const rawResponse = payload.response || "";
+  const rawResponse =
+    backend === "zcode" ? payload.response || "" : payload.response;
   if (verdictPrep.active) {
     payload.verdictMode = true;
     const parsed = parseVerdictResponse(rawResponse);
@@ -727,7 +692,7 @@ async function runZcode(args, hooks = {}) {
 
   const compactedTools = compactDshToolCalls(payload.toolCalls, {
     jobsDir: JOBS_DIR,
-    prefix: "zcode-tool-calls",
+    ...(toolCallsPrefix ? { prefix: toolCallsPrefix } : {}),
   });
   payload.toolCalls = compactedTools.toolCalls;
   if (compactedTools.toolCallsSummary) {
@@ -742,7 +707,7 @@ async function runZcode(args, hooks = {}) {
 
   const spilled = spillLargeOutput(rawResponse, {
     jobsDir: JOBS_DIR,
-    prefix: "zcode-run",
+    prefix: spillPrefix,
     inlineLimit: args.maxResponseChars || DEFAULT_INLINE_LIMIT,
   });
   payload.response = spilled.text;
@@ -1183,44 +1148,105 @@ async function checkStatus() {
     telemetry: telemetry.getSummary(),
   };
 
-  if (result.codex.exists) {
-    try {
-      const ver = await runProcess(CODEX_BIN, ["--version"], { timeoutMs: 10_000 });
-      result.codex.version = (ver.stdout || ver.stderr).trim();
-    } catch (err) {
-      result.codex.error = err.message;
-    }
-  }
+  // Run all three backend probes concurrently. Each probe owns its error
+  // handling so one backend's failure cannot mask or reject the others.
+  const codexCheck = result.codex.exists
+    ? (async () => {
+        try {
+          const ver = await runProcess(CODEX_BIN, ["--version"], {
+            timeoutMs: 10_000,
+          });
+          result.codex.version = (ver.stdout || ver.stderr).trim();
+        } catch (err) {
+          result.codex.error = err.message;
+        }
+      })()
+    : Promise.resolve();
 
-  if (result.dsh.exists) {
-    try {
-      const init = await dshPool.ensurePrimaryHandshake();
-      result.dsh.acpHandshake = {
-        ok: true,
-        protocolVersion: init?.protocolVersion ?? null,
-        agentInfo: init?.agentInfo ?? null,
-        sessionCapabilities: init?.agentCapabilities?.sessionCapabilities ?? null,
-      };
-      result.dsh.pool = dshPool.getPoolStats();
-    } catch (err) {
-      result.dsh.acpHandshake = { ok: false, error: err.message };
-    }
-  }
+  const dshCheck = result.dsh.exists
+    ? (async () => {
+        try {
+          const init = await dshPool.ensurePrimaryHandshake();
+          result.dsh.acpHandshake = {
+            ok: true,
+            protocolVersion: init?.protocolVersion ?? null,
+            agentInfo: init?.agentInfo ?? null,
+            sessionCapabilities: init?.agentCapabilities?.sessionCapabilities ?? null,
+          };
+          result.dsh.pool = dshPool.getPoolStats();
+        } catch (err) {
+          result.dsh.acpHandshake = { ok: false, error: err.message };
+        }
+      })()
+    : Promise.resolve();
 
-  if (result.zcode.exists) {
-    try {
-      const capabilities = await zcodePool.ensurePrimaryHandshake();
-      result.zcode.appServerHandshake = {
-        ok: true,
-        capabilities: capabilities ?? null,
-      };
-      result.zcode.pool = zcodePool.getPoolStats();
-    } catch (err) {
-      result.zcode.appServerHandshake = { ok: false, error: err.message };
-    }
-  }
+  const zcodeCheck = result.zcode.exists
+    ? (async () => {
+        try {
+          const capabilities = await zcodePool.ensurePrimaryHandshake();
+          result.zcode.appServerHandshake = {
+            ok: true,
+            capabilities: capabilities ?? null,
+          };
+          result.zcode.pool = zcodePool.getPoolStats();
+        } catch (err) {
+          result.zcode.appServerHandshake = { ok: false, error: err.message };
+        }
+      })()
+    : Promise.resolve();
+
+  await Promise.all([codexCheck, dshCheck, zcodeCheck]);
 
   return result;
+}
+
+/**
+ * Shared dispatch path for the four model backends. Validates first (so bad
+ * arguments never consume a cooldown), then either starts a durable async job
+ * or executes synchronously with telemetry and loop detection.
+ */
+async function dispatchBackendTool({
+  toolName,
+  toolArgs,
+  validate,
+  runner,
+  onProgress,
+  includeUsage = false,
+}) {
+  validate(toolArgs);
+  enforceCooldownCheck(toolName, toolArgs);
+
+  if (toolArgs.async === true) {
+    return jobManager.start(toolName, toolArgs, (hooks) => runner(toolArgs, hooks));
+  }
+
+  const t0 = Date.now();
+  try {
+    const payload = await runner(toolArgs, { onProgress });
+    const rec = telemetry.recordCall({
+      tool: toolName,
+      args: toolArgs,
+      ok: true,
+      durationMs: Date.now() - t0,
+      ...(includeUsage ? { usage: payload?.usage || null } : {}),
+      result: payload,
+    });
+    attachTelemetryOutcome(payload, rec);
+    return payload;
+  } catch (err) {
+    const errInfo = classifyBackendError(err, toolName);
+    const rec = telemetry.recordCall({
+      tool: toolName,
+      args: toolArgs,
+      ok: false,
+      durationMs: Date.now() - t0,
+      errorInfo: errInfo,
+    });
+    if (rec?.loopStatus) {
+      err.errorInfo = { ...errInfo, loopWarning: rec.loopStatus };
+    }
+    throw err;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1232,7 +1258,7 @@ const SCOPE_PROPERTIES = {
     type: "array",
     items: { type: "string" },
     description:
-      "Optional repo/cwd-relative allowed path prefixes or globs (e.g. ['src/api/', 'tests/']). Violations are audited via git diff and blocked in DSH ACP.",
+      "Optional repo/cwd-relative allowed path prefixes or globs (e.g. ['src/api/', 'tests/']). Violations are audited via git diff and blocked in DSH ACP and ZCode.",
   },
   forbiddenPaths: {
     type: "array",
@@ -1694,137 +1720,39 @@ async function handleMcpRequest(msg) {
       if (name === "orchestrator_status") {
         payload = await checkStatus();
       } else if (name === "codex_run") {
-        validateCodexArgs(toolArgs);
-        enforceCooldownCheck(name, toolArgs);
-        if (toolArgs.async === true) {
-          payload = jobManager.start("codex_run", toolArgs, (hooks) => runCodex(toolArgs, hooks));
-        } else {
-          const t0 = Date.now();
-          try {
-            payload = await runCodex(toolArgs, { onProgress });
-            const rec = telemetry.recordCall({
-              tool: name,
-              args: toolArgs,
-              ok: true,
-              durationMs: Date.now() - t0,
-              usage: payload?.usage || null,
-              result: payload,
-            });
-            attachTelemetryOutcome(payload, rec);
-          } catch (err) {
-            const errInfo = classifyBackendError(err, name);
-            const rec = telemetry.recordCall({
-              tool: name,
-              args: toolArgs,
-              ok: false,
-              durationMs: Date.now() - t0,
-              errorInfo: errInfo,
-            });
-            if (rec?.loopStatus) {
-              err.errorInfo = { ...errInfo, loopWarning: rec.loopStatus };
-            }
-            throw err;
-          }
-        }
+        payload = await dispatchBackendTool({
+          toolName: name,
+          toolArgs,
+          validate: validateCodexArgs,
+          runner: runCodex,
+          onProgress,
+          includeUsage: true,
+        });
       } else if (name === "codex_review") {
-        resolveCwd(toolArgs?.cwd);
-        enforceCooldownCheck(name, toolArgs);
-        if (toolArgs.async === true) {
-          payload = jobManager.start("codex_review", toolArgs, (hooks) =>
-            runCodexReview(toolArgs, hooks)
-          );
-        } else {
-          const t0 = Date.now();
-          try {
-            payload = await runCodexReview(toolArgs, { onProgress });
-            const rec = telemetry.recordCall({
-              tool: name,
-              args: toolArgs,
-              ok: true,
-              durationMs: Date.now() - t0,
-              result: payload,
-            });
-            attachTelemetryOutcome(payload, rec);
-          } catch (err) {
-            const errInfo = classifyBackendError(err, name);
-            const rec = telemetry.recordCall({
-              tool: name,
-              args: toolArgs,
-              ok: false,
-              durationMs: Date.now() - t0,
-              errorInfo: errInfo,
-            });
-            if (rec?.loopStatus) {
-              err.errorInfo = { ...errInfo, loopWarning: rec.loopStatus };
-            }
-            throw err;
-          }
-        }
+        payload = await dispatchBackendTool({
+          toolName: name,
+          toolArgs,
+          validate: (args) => resolveCwd(args?.cwd),
+          runner: runCodexReview,
+          onProgress,
+        });
       } else if (name === "dsh_run") {
-        validateDshArgs(toolArgs);
-        enforceCooldownCheck(name, toolArgs);
-        if (toolArgs.async === true) {
-          payload = jobManager.start("dsh_run", toolArgs, (hooks) => runDsh(toolArgs, hooks));
-        } else {
-          const t0 = Date.now();
-          try {
-            payload = await runDsh(toolArgs, { onProgress });
-            const rec = telemetry.recordCall({
-              tool: name,
-              args: toolArgs,
-              ok: true,
-              durationMs: Date.now() - t0,
-              result: payload,
-            });
-            attachTelemetryOutcome(payload, rec);
-          } catch (err) {
-            const errInfo = classifyBackendError(err, name);
-            const rec = telemetry.recordCall({
-              tool: name,
-              args: toolArgs,
-              ok: false,
-              durationMs: Date.now() - t0,
-              errorInfo: errInfo,
-            });
-            if (rec?.loopStatus) {
-              err.errorInfo = { ...errInfo, loopWarning: rec.loopStatus };
-            }
-            throw err;
-          }
-        }
+        payload = await dispatchBackendTool({
+          toolName: name,
+          toolArgs,
+          validate: validateDshArgs,
+          runner: runDsh,
+          onProgress,
+        });
       } else if (name === "zcode_run") {
-        validateZcodeArgs(toolArgs);
-        enforceCooldownCheck(name, toolArgs);
-        if (toolArgs.async === true) {
-          payload = jobManager.start("zcode_run", toolArgs, (hooks) => runZcode(toolArgs, hooks));
-        } else {
-          const t0 = Date.now();
-          try {
-            payload = await runZcode(toolArgs, { onProgress });
-            const rec = telemetry.recordCall({
-              tool: name,
-              args: toolArgs,
-              ok: true,
-              durationMs: Date.now() - t0,
-              usage: payload?.usage || null,
-              result: payload,
-            });
-            attachTelemetryOutcome(payload, rec);
-          } catch (err) {
-            const errInfo = classifyBackendError(err, name);
-            const rec = telemetry.recordCall({
-              tool: name,
-              args: toolArgs,
-              ok: false,
-              durationMs: Date.now() - t0,
-              errorInfo: errInfo,
-            });
-            if (rec?.loopStatus) {
-              err.errorInfo = { ...errInfo, loopWarning: rec.loopStatus };
-            }
-            throw err;
-          }
-        }
+        payload = await dispatchBackendTool({
+          toolName: name,
+          toolArgs,
+          validate: validateZcodeArgs,
+          runner: runZcode,
+          onProgress,
+          includeUsage: true,
+        });
       } else if (name === "dsh_close") {
         payload = await dshPool.closeSession(toolArgs.sessionId);
       } else if (name === "zcode_close") {

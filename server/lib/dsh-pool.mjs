@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { extractPathsFromToolCall } from "./scope.mjs";
+import { createAbortError, WorkerPool } from "./worker-pool.mjs";
 
 const READ_ONLY_TOOL_KINDS = new Set(["read", "search", "think", "other"]);
 const READ_ONLY_NAME_PATTERNS = [
@@ -34,12 +35,6 @@ const WRITE_NAME_PATTERNS = [
 
 const INVALID_SESSION_RE =
   /session\s*(?:id\s*)?(?:not\s*found|unknown|invalid|expired|closed|does\s*not\s*exist)|(?:unknown|invalid|expired|missing|closed)\s+session/i;
-
-function createAbortError(message = "Aborted") {
-  const err = new Error(message);
-  err.name = "AbortError";
-  return err;
-}
 
 export function isReadOnlyToolCall(toolCall) {
   const kind = String(toolCall?.kind || "").toLowerCase();
@@ -306,7 +301,23 @@ export class DshAcpClient {
       this.proc = proc;
       this.stderrTail = [];
 
+      // Keep stream "error" listeners attached for the entire lifetime of the
+      // child (including after dispose). A late EPIPE on stdin/stdout must never
+      // become an unhandled EventEmitter error that crashes the parent MCP
+      // server.
+      const streamError = (source) => (err) => {
+        this.handleProcessFailure(
+          proc,
+          new Error(`dsh ACP ${source} stream error: ${err?.message || err}`),
+          { source }
+        );
+      };
+      proc.stdin?.on("error", streamError("stdin"));
+      proc.stdout?.on("error", streamError("stdout"));
+      proc.stderr?.on("error", streamError("stderr"));
+
       proc.stderr.on("data", (chunk) => {
+        if (this.proc !== proc) return;
         const text = chunk.toString();
         this.stderrTail.push(text);
         if (this.stderrTail.length > 30) this.stderrTail.shift();
@@ -314,6 +325,16 @@ export class DshAcpClient {
 
       this.rl = readline.createInterface({ input: proc.stdout, crlfDelay: Infinity });
       this.rl.on("line", (line) => this.handleLine(line));
+      // Route readline failures through the same generation-aware process
+      // failure handler as the raw streams. Without this listener an abruptly
+      // closed stdout can surface as an uncaught EventEmitter error.
+      this.rl.on("error", (err) => {
+        this.handleProcessFailure(
+          proc,
+          new Error(`dsh ACP readline error: ${err?.message || err}`),
+          { source: "readline" }
+        );
+      });
 
       proc.on("exit", (code, signal) => {
         if (this.proc !== proc) return;
@@ -323,53 +344,101 @@ export class DshAcpClient {
             .join("")
             .slice(-1500)}`
         );
-        for (const { reject, timer } of this.pending.values()) {
-          clearTimeout(timer);
-          reject(err);
-        }
-        this.pending.clear();
-        this.proc = null;
-        this.rl = null;
-        this.initPromise = null;
-        this.activeTurn = null;
-        this.sessionModels.clear();
-        if (this.onExit) this.onExit(this.workerId);
+        this.handleProcessFailure(proc, err, { kill: false });
       });
 
       proc.on("error", (err) => {
         if (this.proc !== proc) return;
         this.log(`[${this.workerId}] dsh ACP spawn error: ${err.message}`);
-        for (const { reject, timer } of this.pending.values()) {
-          clearTimeout(timer);
-          reject(err);
-        }
-        this.pending.clear();
-        this.proc = null;
-        this.rl = null;
-        this.initPromise = null;
-        this.sessionModels.clear();
+        this.handleProcessFailure(proc, err);
       });
 
-      const initRes = await this.request(
-        "initialize",
-        {
-          protocolVersion: 1,
-          clientCapabilities: {},
-        },
-        30_000
-      );
-      this.agentInfo = initRes?.agentInfo || null;
-      return initRes;
+      try {
+        const initRes = await this.request(
+          "initialize",
+          {
+            protocolVersion: 1,
+            clientCapabilities: {},
+          },
+          30_000
+        );
+        this.agentInfo = initRes?.agentInfo || null;
+        return initRes;
+      } catch (err) {
+        if (this.proc === proc) {
+          this.handleProcessFailure(proc, err);
+        }
+        throw err;
+      }
     })();
 
-    return this.initPromise;
+    try {
+      return await this.initPromise;
+    } catch (err) {
+      this.initPromise = null;
+      throw err;
+    }
   }
 
-  sendRaw(obj) {
-    if (!this.proc || !this.proc.stdin.writable) {
+  handleProcessFailure(proc, err, { source = "process", kill = true } = {}) {
+    if (this.proc !== proc) return;
+    this.log(`[${this.workerId}] dsh ACP ${source} failure: ${err?.message || err}`);
+    for (const { reject, timer } of this.pending.values()) {
+      clearTimeout(timer);
+      reject(err);
+    }
+    this.pending.clear();
+    const rl = this.rl;
+    this.proc = null;
+    this.rl = null;
+    this.initPromise = null;
+    this.activeTurn = null;
+    this.sessionModels.clear();
+    if (rl) {
+      try {
+        // Detach line/error listeners and close the reader, but intentionally
+        // leave the raw stdin/stdout/stderr "error" listeners attached for the
+        // life of the child so a late EPIPE can never escape uncaught.
+        rl.removeAllListeners();
+        // readline re-emits the underlying stdout error after detaching; keep
+        // a no-op sink so that re-emit cannot become an uncaught error.
+        rl.on("error", () => {});
+        rl.close();
+      } catch {}
+    }
+    if (kill) {
+      try {
+        if (!proc.killed) proc.kill("SIGTERM");
+      } catch {}
+    }
+    if (this.onExit) this.onExit(this.workerId);
+  }
+
+  sendRaw(obj, onWriteError = null) {
+    const proc = this.proc;
+    if (!proc || !proc.stdin || !proc.stdin.writable || proc.stdin.destroyed) {
       throw new Error("dsh ACP process is not running.");
     }
-    this.proc.stdin.write(`${JSON.stringify(obj)}\n`);
+    const payload = `${JSON.stringify(obj)}\n`;
+    try {
+      proc.stdin.write(payload, (err) => {
+        if (!err) return;
+        if (onWriteError) onWriteError(err);
+        this.handleProcessFailure(
+          proc,
+          new Error(`dsh ACP stdin write failed: ${err.message || err}`),
+          { source: "stdin" }
+        );
+      });
+    } catch (err) {
+      if (onWriteError) onWriteError(err);
+      this.handleProcessFailure(
+        proc,
+        new Error(`dsh ACP stdin write failed: ${err.message || err}`),
+        { source: "stdin" }
+      );
+      throw err;
+    }
   }
 
   request(method, params, timeoutMs = this.defaultSyncTimeoutMs, signal = null) {
@@ -412,8 +481,15 @@ export class DshAcpClient {
         method,
       });
 
+      const onWriteError = (err) => {
+        const pendingEntry = this.pending.get(id);
+        if (!pendingEntry) return;
+        this.pending.delete(id);
+        pendingEntry.reject(err);
+      };
+
       try {
-        this.sendRaw({ jsonrpc: "2.0", id, method, params });
+        this.sendRaw({ jsonrpc: "2.0", id, method, params }, onWriteError);
       } catch (err) {
         this.pending.delete(id);
         cleanupListeners();
@@ -818,14 +894,21 @@ export class DshAcpClient {
     if (rl) {
       try {
         rl.removeAllListeners();
+        // See handleProcessFailure: readline can synchronously re-emit a
+        // stream error after the interface is detached.
+        rl.on("error", () => {});
         rl.close();
       } catch {}
     }
     if (proc) {
       try {
-        proc.removeAllListeners();
-        proc.stderr?.removeAllListeners();
-        proc.stdout?.removeAllListeners();
+        // Process-level listeners can be detached, but leave the stdin/stdout/
+        // stderr "error" listeners attached. Late EPIPE events on closing pipes
+        // must remain handled; they are no-ops because this.proc is now null.
+        proc.removeAllListeners("exit");
+        proc.removeAllListeners("error");
+        proc.stderr?.removeAllListeners("data");
+        proc.stdout?.removeAllListeners("data");
       } catch {}
       if (!proc.killed) {
         try {
@@ -836,7 +919,7 @@ export class DshAcpClient {
   }
 }
 
-export class DshAcpPool {
+export class DshAcpPool extends WorkerPool {
   constructor({
     dshBin,
     dshArgs = ["--profile", "acp"],
@@ -849,277 +932,33 @@ export class DshAcpPool {
     truncate,
     log = () => {},
   }) {
+    super({
+      workerPrefix: "dsh",
+      label: "DSH ACP",
+      sessionOwnerLabel: "DSH",
+      maxConcurrency,
+      idleTimeoutMs,
+      boundSessionIdleTimeoutMs,
+      log,
+      createClient: ({ workerId, onExit }) =>
+        new DshAcpClient({
+          dshBin,
+          dshArgs,
+          defaultSyncTimeoutMs,
+          resolveCwd,
+          resolveTimeoutMs,
+          truncate,
+          log,
+          workerId,
+          onExit,
+        }),
+    });
+
     this.dshBin = dshBin;
     this.dshArgs = dshArgs;
-    this.maxConcurrency = Math.min(Math.max(Number(maxConcurrency) || 3, 1), 6);
-    this.idleTimeoutMs = Math.max(Number(idleTimeoutMs) || 600_000, 10_000);
-    const parsedBoundIdle = Number(boundSessionIdleTimeoutMs);
-    this.boundSessionIdleTimeoutMs =
-      Number.isFinite(parsedBoundIdle) && parsedBoundIdle > 0
-        ? Math.max(parsedBoundIdle, this.idleTimeoutMs)
-        : Math.max(this.idleTimeoutMs * 3, 1_800_000);
     this.defaultSyncTimeoutMs = defaultSyncTimeoutMs;
     this.resolveCwd = resolveCwd;
     this.resolveTimeoutMs = resolveTimeoutMs;
     this.truncate = truncate;
-    this.log = log;
-
-    this.nextWorkerNum = 1;
-    this.slots = new Map(); // workerId -> { id, client, busy, lastUsedAt, boundSessions: Set<string> }
-    this.sessionToWorker = new Map(); // sessionId -> workerId
-    this.waiters = [];
-
-    this.reaper = setInterval(() => this.reapIdleWorkers(), 60_000);
-    if (typeof this.reaper.unref === "function") this.reaper.unref();
-  }
-
-  createSlot() {
-    const id = `dsh-${this.nextWorkerNum++}`;
-    const client = new DshAcpClient({
-      dshBin: this.dshBin,
-      dshArgs: this.dshArgs,
-      defaultSyncTimeoutMs: this.defaultSyncTimeoutMs,
-      resolveCwd: this.resolveCwd,
-      resolveTimeoutMs: this.resolveTimeoutMs,
-      truncate: this.truncate,
-      log: this.log,
-      workerId: id,
-      onExit: (exitedId) => this.handleWorkerExit(exitedId),
-    });
-    const slot = {
-      id,
-      client,
-      busy: false,
-      lastUsedAt: Date.now(),
-      boundSessions: new Set(),
-    };
-    this.slots.set(id, slot);
-    return slot;
-  }
-
-  handleWorkerExit(workerId) {
-    const slot = this.slots.get(workerId);
-    if (!slot) return;
-    for (const sid of slot.boundSessions) {
-      if (this.sessionToWorker.get(sid) === workerId) {
-        this.sessionToWorker.delete(sid);
-      }
-    }
-    slot.boundSessions.clear();
-  }
-
-  pickIdleSlot() {
-    let best = null;
-    for (const slot of this.slots.values()) {
-      if (slot.busy) continue;
-      if (!best) {
-        best = slot;
-      } else if (slot.client.isRunning() && !best.client.isRunning()) {
-        best = slot;
-      } else if (slot.boundSessions.size < best.boundSessions.size) {
-        best = slot;
-      }
-    }
-    return best;
-  }
-
-  async acquireSlot(sessionId, signal, onProgress) {
-    if (signal?.aborted) {
-      throw createAbortError("Job cancelled");
-    }
-
-    // Session affinity: route follow-up turns to the worker that owns the sessionId
-    if (sessionId && this.sessionToWorker.has(sessionId)) {
-      const targetId = this.sessionToWorker.get(sessionId);
-      const target = this.slots.get(targetId);
-      if (target) {
-        if (!target.busy) {
-          target.busy = true;
-          return target;
-        }
-        if (onProgress) {
-          onProgress({
-            stage: "queued",
-            workerId: target.id,
-            lastActivity: `Waiting for bound DSH worker ${target.id}`,
-          });
-        }
-        return this.waitForSlot((slot) => slot.id === target.id, signal);
-      }
-      this.sessionToWorker.delete(sessionId);
-    }
-
-    const idle = this.pickIdleSlot();
-    if (idle) {
-      idle.busy = true;
-      return idle;
-    }
-
-    if (this.slots.size < this.maxConcurrency) {
-      const fresh = this.createSlot();
-      fresh.busy = true;
-      return fresh;
-    }
-
-    if (onProgress) {
-      onProgress({
-        stage: "queued",
-        lastActivity: `Waiting for free DSH pool slot (${this.slots.size}/${this.maxConcurrency} busy)`,
-      });
-    }
-    return this.waitForSlot(() => true, signal);
-  }
-
-  waitForSlot(predicate, signal) {
-    return new Promise((resolve, reject) => {
-      if (signal?.aborted) {
-        reject(createAbortError("Job cancelled"));
-        return;
-      }
-      const waiter = {
-        predicate,
-        resolve: (slot) => {
-          if (signal) signal.removeEventListener("abort", onAbort);
-          resolve(slot);
-        },
-      };
-      const onAbort = () => {
-        const idx = this.waiters.indexOf(waiter);
-        if (idx !== -1) this.waiters.splice(idx, 1);
-        reject(createAbortError("Job cancelled"));
-      };
-      if (signal) signal.addEventListener("abort", onAbort, { once: true });
-      this.waiters.push(waiter);
-    });
-  }
-
-  releaseSlot(slot) {
-    slot.lastUsedAt = Date.now();
-    const idx = this.waiters.findIndex((w) => w.predicate(slot));
-    if (idx !== -1) {
-      const [waiter] = this.waiters.splice(idx, 1);
-      // Hand off slot directly while keeping busy=true
-      waiter.resolve(slot);
-      return;
-    }
-    slot.busy = false;
-  }
-
-  reapIdleWorkers(now = Date.now()) {
-    for (const [id, slot] of this.slots.entries()) {
-      if (slot.busy) continue;
-      const idleMs = now - slot.lastUsedAt;
-      if (slot.boundSessions.size === 0) {
-        if (this.slots.size <= 1) continue;
-        if (idleMs >= this.idleTimeoutMs) {
-          this.log(`[${id}] Reaping idle DSH ACP worker`);
-          slot.client.dispose();
-          this.slots.delete(id);
-        }
-      } else if (idleMs >= this.boundSessionIdleTimeoutMs) {
-        this.log(
-          `[${id}] Reaping stale bound DSH ACP worker (${slot.boundSessions.size} idle session(s))`
-        );
-        this.handleWorkerExit(id);
-        slot.client.dispose();
-        if (this.slots.size > 1) {
-          this.slots.delete(id);
-        }
-      }
-    }
-  }
-
-  async runPrompt(args, hooks = {}) {
-    const requestedSessionId = args?.sessionId ? String(args.sessionId) : null;
-    const slot = await this.acquireSlot(requestedSessionId, hooks.signal, hooks.onProgress);
-    const sessionConfirmed = Boolean(
-      requestedSessionId &&
-        slot.boundSessions.has(requestedSessionId) &&
-        this.sessionToWorker.get(requestedSessionId) === slot.id
-    );
-    const bindSession = (sid) => {
-      if (!sid) return;
-      slot.boundSessions.add(sid);
-      this.sessionToWorker.set(sid, slot.id);
-    };
-    const invalidateSession = (sid) => {
-      if (!sid) return;
-      slot.boundSessions.delete(sid);
-      if (this.sessionToWorker.get(sid) === slot.id) {
-        this.sessionToWorker.delete(sid);
-      }
-    };
-    try {
-      const res = await slot.client.runPrompt(args, {
-        ...hooks,
-        sessionConfirmed,
-        onSessionBound: bindSession,
-        onSessionInvalidated: invalidateSession,
-      });
-      if (res?.sessionId) {
-        bindSession(res.sessionId);
-      }
-      return res;
-    } finally {
-      this.releaseSlot(slot);
-    }
-  }
-
-  async closeSession(sessionId) {
-    if (!sessionId || typeof sessionId !== "string") {
-      throw new Error("`sessionId` (string) is required.");
-    }
-    const workerId = this.sessionToWorker.get(sessionId);
-    let slot = workerId ? this.slots.get(workerId) : null;
-    if (!slot) {
-      return { closed: false, sessionId, reason: "No active DSH worker holds this sessionId." };
-    }
-    if (!slot.busy) {
-      slot.busy = true;
-    } else {
-      slot = await this.waitForSlot((s) => s.id === workerId, null);
-    }
-    try {
-      const res = await slot.client.closeSession(sessionId);
-      slot.boundSessions.delete(sessionId);
-      if (this.sessionToWorker.get(sessionId) === slot.id) {
-        this.sessionToWorker.delete(sessionId);
-      }
-      return res;
-    } finally {
-      this.releaseSlot(slot);
-    }
-  }
-
-  getPoolStats() {
-    let busyWorkers = 0;
-    let runningWorkers = 0;
-    for (const slot of this.slots.values()) {
-      if (slot.busy) busyWorkers += 1;
-      if (slot.client.isRunning()) runningWorkers += 1;
-    }
-    return {
-      maxConcurrency: this.maxConcurrency,
-      activeWorkers: this.slots.size,
-      runningWorkers,
-      busyWorkers,
-      queuedWaiters: this.waiters.length,
-      boundSessions: this.sessionToWorker.size,
-    };
-  }
-
-  async ensurePrimaryHandshake() {
-    let slot = this.slots.values().next().value;
-    if (!slot) slot = this.createSlot();
-    return slot.client.ensureStarted();
-  }
-
-  dispose() {
-    clearInterval(this.reaper);
-    for (const slot of this.slots.values()) {
-      slot.client.dispose();
-    }
-    this.slots.clear();
-    this.sessionToWorker.clear();
   }
 }
