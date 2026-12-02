@@ -4,11 +4,11 @@ This file is written for **AI coding agents** (Antigravity, Claude Code, Codex, 
 
 > **Repository role**: Trihelm is a portable multi-model orchestration plugin + MCP server (`codex-dsh-orchestrator`) for **Antigravity**. It installs into `~/.gemini/config/plugins/codex-dsh-orchestrator` and registers its MCP server cleanly in `~/.gemini/config/mcp_config.json`.
 
-## What's New in v1.6.0
+## What's New in v1.7.0
 
-- **Shared hardened `WorkerPool` base**: DSH and ZCode now run on one unified concurrency pool (`server/lib/worker-pool.mjs`) with EPIPE-safe stdio handling, serialized concurrent session resumes, atomic waiter handoffs, and clean terminal disposal.
-- **Parallel health checks (`orchestrator_status`)**: Codex CLI, the DSH ACP handshake, and the ZCode app-server handshake are checked concurrently via `Promise.all`, so startup diagnostics return faster.
-- **Clear L1A single-task tie-breaker**: large-context / repo-wide tasks prefer **`zcode_run`** (1M-context GLM routing group such as `group/glm`); focused multi-file edits, bugfixes, and unit tests pick an **idle and healthy** L1A pool (`dsh_run` when both are equally idle on focused edits); 2–4 independent tracks fan out across **both** pools.
+- **Adaptive routing telemetry (`orchestrator_status.routing`)**: Trihelm now records per-`taskType` outcomes (`feature`, `bugfix`, `test`, `refactor`, `large_context`, `review`) and recommends a pool with Thompson Sampling explore/exploit plus a 14-day decay, reporting a `cold_start` / `warming` / `confident` stage and falling back to a healthy idle pool when the recommendation is unavailable. Pass `taskType` on `dsh_run` / `zcode_run` / `codex_run` calls so stats accumulate cleanly.
+- **Evidence-checked verdicts (`verdictMode: true`)**: Every finding now carries `confidence` (`high` / `medium` / `low`) and `trigger_path` (call path, condition, or minimal reproduction). Verdict parsing grounds cited files and 1-based line ranges against the repository `cwd` and reports `evidenceWarnings` (surfaced as `verdictEvidenceWarnings` on job payloads) for missing files, directories, paths escaping `cwd`, out-of-range or inverted line ranges, and blocking findings that are low-confidence or missing a trigger path—without deleting the original findings.
+- **Verify-before-rework**: Inspect `verdictEvidenceWarnings` and each blocking finding's `trigger_path` before dispatching rework; confirm disputed concurrency/logic findings in source or with a minimal repro, ignore proven reviewer false positives, and never let pure style/naming suggestions (always `low`) block `ACCEPTED`.
 
 ---
 
@@ -70,7 +70,7 @@ This automatically:
    - **Codex CLI**: ready if `FOUND`; otherwise tell the user they can install Codex CLI and sign in to enable `gpt-6.2-sol`, `gpt-6.2-astra`, `codex_review`, and ChatGPT built-in `image_gen`.
    - **DeepSeek Harness (`dsh`)**: ready if `FOUND`; otherwise tell the user they can install DeepSeek Harness to enable the 3-worker DSH ACP coding pool.
    - **ZCode (`zcode`)**: ready if `FOUND`; otherwise tell the user they can install ZCode to enable the 3-worker `app-server` coding pool (`zcode_run`, 1M-context GLM models, preferring a GLM routing group like `group/glm` when configured). On macOS, the `ZCode.app` bundle path is detected automatically.
-4. Once Antigravity reloads, verify live health by calling the MCP tool `orchestrator_status` and confirming `version: "1.6.0"`.
+4. Once Antigravity reloads, verify live health by calling the MCP tool `orchestrator_status` and confirming `version: "1.7.0"` (the response also exposes the `routing` recommendations).
 
 ---
 
@@ -94,4 +94,4 @@ When editing files inside this repository, always run the full test suite before
 ```bash
 cd server && npm install && npm test
 ```
-All tests (`v1.2.test.mjs`, `v1.3.test.mjs`, `portable.test.mjs`) must pass with zero personal paths or secrets committed.
+All tests (`v1.2.test.mjs`, `v1.3.test.mjs`, `v1.7-verdict.test.mjs`, `portable.test.mjs`, plus the v1.4–v1.6 and zcode suites) must pass with zero personal paths or secrets committed.
