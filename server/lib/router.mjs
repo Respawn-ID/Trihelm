@@ -15,14 +15,94 @@ export const WORKER_PROFILES = {
     tool: "dsh_run",
     capabilities: { largeContext: false, parallelPool: true },
     prior: { alpha: 2, beta: 1 },
+    costWeight: 1.0,
   },
   zcode: {
     id: "zcode",
     tool: "zcode_run",
     capabilities: { largeContext: true, parallelPool: true },
     prior: { alpha: 2, beta: 1 },
+    costWeight: 1.0,
   },
 };
+
+/**
+ * Runtime routing preferences. Weights are applied to the quality posterior,
+ * effective speed, and relative cost respectively. The quality term always
+ * gates the speed/cost bonuses (see `buildCandidates`), so an unreliable pool
+ * can never buy its way to the top just by being fast or cheap.
+ */
+export const VALID_PREFERENCES = ["balanced", "quality", "fast", "economy"];
+
+export const PREFERENCE_PROFILES = {
+  balanced: { quality: 0.72, speed: 0.18, cost: 0.10 },
+  quality: { quality: 0.88, speed: 0.08, cost: 0.04 },
+  fast: { quality: 0.55, speed: 0.35, cost: 0.10 },
+  economy: { quality: 0.60, speed: 0.10, cost: 0.30 },
+};
+
+const PREFERENCE_SET = new Set(VALID_PREFERENCES);
+
+/**
+ * Normalizes a runtime preference. Invalid values degrade to `balanced` by
+ * default; `strict` surfaces a typed error at the MCP boundary instead.
+ */
+export function normalizePreference(raw, { strict = false } = {}) {
+  if (raw === undefined || raw === null) return "balanced";
+  if (typeof raw === "string") {
+    const normalized = raw.trim().toLowerCase();
+    if (PREFERENCE_SET.has(normalized)) return normalized;
+    if (strict) throw new Error(`Invalid preference: ${raw}`);
+    return "balanced";
+  }
+  if (strict) {
+    const label =
+      typeof raw === "number" || typeof raw === "boolean" ? String(raw) : typeof raw;
+    throw new Error(`Invalid preference: ${label}`);
+  }
+  return "balanced";
+}
+
+function positiveFiniteOrNull(value) {
+  if (typeof value !== "number" && typeof value !== "string") return null;
+  if (typeof value === "string" && value.trim() === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
+ * Resolves optional positive-finite environment overrides on top of the base
+ * worker profiles. Invalid/zero/negative values are ignored completely so a
+ * typo can never disable a pool or corrupt scoring.
+ */
+export function resolveWorkerProfiles(baseProfiles = WORKER_PROFILES, env = process.env) {
+  const source = baseProfiles && typeof baseProfiles === "object" ? baseProfiles : {};
+  const environment = env && typeof env === "object" ? env : {};
+  const resolved = {};
+  for (const [poolId, profile] of Object.entries(source)) {
+    if (!profile || typeof profile !== "object" || Array.isArray(profile)) continue;
+    const id =
+      typeof profile.id === "string" && profile.id ? profile.id : String(poolId);
+    const next = {
+      ...profile,
+      capabilities: { ...(profile.capabilities || {}) },
+      prior: { ...(profile.prior || {}) },
+      costWeight: positiveFiniteOrNull(profile.costWeight) ?? 1.0,
+    };
+    const envPrefix = id.toUpperCase().replace(/[^A-Z0-9]+/g, "_");
+    const costOverride = positiveFiniteOrNull(environment[`${envPrefix}_COST_WEIGHT`]);
+    if (costOverride != null) next.costWeight = costOverride;
+    const softBudgetOverride = positiveFiniteOrNull(
+      environment[`${envPrefix}_DAILY_SOFT_CALLS`]
+    );
+    if (softBudgetOverride != null) {
+      next.softBudget = softBudgetOverride;
+      next.dailySoftCalls = softBudgetOverride;
+    }
+    resolved[poolId] = next;
+  }
+  return resolved;
+}
 
 export const ROUTING_HALF_LIFE_DAYS = 14;
 export const LARGE_CONTEXT_BOOST = 0.12;
@@ -182,8 +262,26 @@ function nonNegative(value) {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
+/**
+ * Reads a finite numeric observation without ever invoking user-controlled
+ * `toString`/`valueOf` hooks on persisted objects.
+ */
+function finiteNumberOrNull(value) {
+  if (typeof value !== "number" && typeof value !== "string") return null;
+  if (typeof value === "string" && value.trim() === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function readEffectiveStats(routingStats, taskType, poolId) {
   const exact = routingStats?.[taskType]?.[poolId];
+  const general = taskType !== "general" ? routingStats?.general?.[poolId] : null;
+  const observationEntry =
+    exact && typeof exact === "object"
+      ? exact
+      : general && typeof general === "object"
+        ? general
+        : null;
   const exactSamples = nonNegative(exact?.samples);
   if (exactSamples > 0) {
     const alpha = nonNegative(exact?.alpha);
@@ -194,10 +292,11 @@ function readEffectiveStats(routingStats, taskType, poolId) {
       rawSamples: exactSamples,
       effectiveSamples: alpha + beta,
       source: "exact",
+      entry: exact,
+      observationEntry,
     };
   }
   if (taskType !== "general") {
-    const general = routingStats?.general?.[poolId];
     const generalSamples = nonNegative(general?.samples);
     if (generalSamples > 0) {
       const alpha = nonNegative(general?.alpha) * 0.3;
@@ -208,10 +307,82 @@ function readEffectiveStats(routingStats, taskType, poolId) {
         rawSamples: generalSamples,
         effectiveSamples: alpha + beta,
         source: "general_fallback",
+        entry: general,
+        observationEntry,
       };
     }
   }
-  return { alpha: 0, beta: 0, rawSamples: 0, effectiveSamples: 0, source: "prior" };
+  return {
+    alpha: 0,
+    beta: 0,
+    rawSamples: 0,
+    effectiveSamples: 0,
+    source: "prior",
+    entry: null,
+    observationEntry,
+  };
+}
+
+const COLD_START_SPEED_SCORE = 0.5;
+const COLD_START_MIN_DURATION_SAMPLES = 3;
+const MAX_BUDGET_PRESSURE = 5.0;
+
+/**
+ * Uses the end-to-end effective duration when it has observations, otherwise
+ * falls back to the v1.7 single-turn duration. A zero/negative duration is
+ * treated as unusable (neutral speed) rather than infinitely fast.
+ */
+function resolveDurationEvidence(entry) {
+  if (!entry || typeof entry !== "object") {
+    return { durationMs: null, samples: 0, source: null };
+  }
+  const effectiveSamples = nonNegative(entry.effectiveDurationSamples);
+  if (effectiveSamples > 0) {
+    return {
+      durationMs: finiteNumberOrNull(entry.avgEffectiveDurationMs),
+      samples: effectiveSamples,
+      source: "effective",
+    };
+  }
+  const samples = nonNegative(entry.durationSamples);
+  if (samples > 0) {
+    return {
+      durationMs: finiteNumberOrNull(entry.avgDurationMs),
+      samples,
+      source: "raw",
+    };
+  }
+  return { durationMs: null, samples: 0, source: null };
+}
+
+function resolveTokenEvidence(entry) {
+  if (!entry || typeof entry !== "object") return { avgTokens: null, samples: 0 };
+  const samples = nonNegative(entry.tokenSamples);
+  const average = finiteNumberOrNull(entry.avgTokens);
+  if (samples > 0 && average != null && average > 0) {
+    return { avgTokens: average, samples };
+  }
+  return { avgTokens: null, samples: 0 };
+}
+
+function geometricMean(values) {
+  const positive = values.filter((value) => Number.isFinite(value) && value > 0);
+  if (positive.length === 0) return null;
+  let logSum = 0;
+  for (const value of positive) logSum += Math.log(value);
+  const result = Math.exp(logSum / positive.length);
+  return Number.isFinite(result) && result > 0 ? result : null;
+}
+
+function resolveBudgetPressure(todayCalls, softBudget) {
+  const budget = positiveFiniteOrNull(softBudget);
+  if (budget == null) return 1.0;
+  const calls = nonNegative(todayCalls);
+  const threshold = 0.8 * budget;
+  if (calls <= threshold) return 1.0;
+  const pressure =
+    1 + 2 * Math.max(0, (calls - threshold) / (0.2 * budget));
+  return Math.min(MAX_BUDGET_PRESSURE, pressure);
 }
 
 function defaultDispatchKey(profile, poolId) {
@@ -248,7 +419,11 @@ function buildCandidates({
   profiles,
   rng,
   now,
+  preference = "balanced",
+  todayCallsByPool = {},
+  softBudgets = {},
 }) {
+  const weights = PREFERENCE_PROFILES[preference] || PREFERENCE_PROFILES.balanced;
   const candidates = [];
   for (const [poolId, profile] of Object.entries(profiles || {})) {
     if (!profile || typeof profile !== "object") continue;
@@ -271,16 +446,40 @@ function buildCandidates({
     const priorBeta = clampShape(prior.beta);
     const posteriorAlpha = priorAlpha + stats.alpha;
     const posteriorBeta = priorBeta + stats.beta;
-    const expectedSuccessRate = posteriorAlpha / (posteriorAlpha + posteriorBeta);
+    const expectedSuccessRate = Math.min(
+      1,
+      Math.max(0, posteriorAlpha / (posteriorAlpha + posteriorBeta))
+    );
+    // Dimension 1 · quality: existing Beta Thompson sample.
     const thompsonScore = sampleBeta(posteriorAlpha, posteriorBeta, rng);
 
     let capabilityBoost = 0;
     if (taskType === "large_context" && profile.capabilities?.largeContext) {
       capabilityBoost = LARGE_CONTEXT_BOOST;
     }
-    // Saturation is a dispatch constraint, not a quality signal. Keep the
-    // unconstrained score clean so displacement can be reported accurately.
-    const score = Math.min(1, thompsonScore + capabilityBoost);
+
+    const observation = stats.observationEntry;
+    const durationEvidence = resolveDurationEvidence(observation);
+    const tokenEvidence = resolveTokenEvidence(observation);
+    const costWeight = positiveFiniteOrNull(profile.costWeight) ?? 1.0;
+    const softBudget =
+      positiveFiniteOrNull(softBudgets?.[id]) ??
+      positiveFiniteOrNull(profile.softBudget) ??
+      positiveFiniteOrNull(profile.dailySoftCalls);
+    const todayCalls = nonNegative(todayCallsByPool?.[id]);
+    const budgetPressure = resolveBudgetPressure(todayCalls, softBudget);
+    const confirmedReworks = nonNegative(observation?.confirmedReworks);
+    const directReworks = nonNegative(observation?.directReworks);
+    const reworkRate =
+      stats.rawSamples > 0
+        ? Math.min(1, (confirmedReworks + directReworks) / stats.rawSamples)
+        : 0;
+    const rawDurationSamples = nonNegative(observation?.durationSamples);
+    const rawDurationAverage = finiteNumberOrNull(observation?.avgDurationMs);
+    const effectiveDurationSamples = nonNegative(observation?.effectiveDurationSamples);
+    const effectiveDurationAverage = finiteNumberOrNull(
+      observation?.avgEffectiveDurationMs
+    );
 
     const eligible = available && !cooldownBlocked;
     const effectiveSamples = stats.effectiveSamples;
@@ -305,12 +504,142 @@ function buildCandidates({
       priorBeta,
       effectiveAlpha: stats.alpha,
       effectiveBeta: stats.beta,
-      expectedSuccessRate: Math.min(1, Math.max(0, expectedSuccessRate)),
+      expectedSuccessRate,
       thompsonScore,
       capabilityBoost,
-      score,
+      preference,
+      score: 0,
+      breakdown: {
+        quality: thompsonScore,
+        speed: COLD_START_SPEED_SCORE,
+        cost: 0.5,
+        capabilityBoost,
+      },
+      metrics: {
+        expectedSuccessRate,
+        avgDurationMs:
+          rawDurationSamples > 0 && Number.isFinite(rawDurationAverage)
+            ? rawDurationAverage
+            : null,
+        avgEffectiveDurationMs:
+          effectiveDurationSamples > 0 && Number.isFinite(effectiveDurationAverage)
+            ? effectiveDurationAverage
+            : null,
+        reworkRate,
+        costWeight,
+        budgetPressure,
+        usedTokenCost: false,
+      },
       recommended: false,
+      // Private scoring scratch fields, removed after the composite is built.
+      _durationMs: durationEvidence.durationMs,
+      _speedSamples: durationEvidence.samples,
+      _tokenAverage: tokenEvidence.avgTokens,
+      _tokenSamples: tokenEvidence.samples,
+      _costWeight: costWeight,
+      _budgetPressure: budgetPressure,
+      _speed: COLD_START_SPEED_SCORE,
+      _cost: 0.5,
     });
+  }
+
+  // -------------------------------------------------------------------
+  // Dimension 2 · effective speed. A pool needs at least three duration
+  // observations before it can be rewarded or punished for speed; a single
+  // measured pool would make the geometric-mean reference meaningless.
+  // -------------------------------------------------------------------
+  const measured = candidates.filter(
+    (candidate) =>
+      candidate._speedSamples >= COLD_START_MIN_DURATION_SAMPLES &&
+      candidate.effectiveSamples >= COLD_START_MIN_DURATION_SAMPLES &&
+      Number.isFinite(candidate._durationMs) &&
+      candidate._durationMs > 0
+  );
+  const eligibleMeasured = measured.filter((candidate) => candidate.eligible);
+  const speedReferenceSet = eligibleMeasured.length >= 2 ? eligibleMeasured : measured;
+  const speedReference =
+    speedReferenceSet.length >= 2
+      ? geometricMean(speedReferenceSet.map((candidate) => candidate._durationMs))
+      : null;
+  if (speedReference != null) {
+    for (const candidate of speedReferenceSet) {
+      candidate._speed = 1 / (1 + Math.pow(candidate._durationMs / speedReference, 1.5));
+    }
+  }
+
+  // -------------------------------------------------------------------
+  // Dimension 3 · relative cost. Soft daily budgets act as a primal-dual
+  // pressure signal; token ratios are only used when EVERY reference pool
+  // reports tokens, so non-reporting backends are never treated as free.
+  // -------------------------------------------------------------------
+  const eligibleCandidates = candidates.filter((candidate) => candidate.eligible);
+  const costReferenceSet =
+    eligibleCandidates.length > 0 ? eligibleCandidates : candidates;
+  const allTokensReported =
+    costReferenceSet.length > 0 &&
+    costReferenceSet.every(
+      (candidate) =>
+        candidate._tokenSamples >= COLD_START_MIN_DURATION_SAMPLES &&
+        candidate._tokenAverage != null &&
+        candidate._tokenAverage > 0
+    );
+  const tokenReference = allTokensReported
+    ? geometricMean(costReferenceSet.map((candidate) => candidate._tokenAverage))
+    : null;
+  const useTokenCost = allTokensReported && tokenReference != null;
+  for (const candidate of candidates) {
+    let tokenFactor = 1.0;
+    if (
+      useTokenCost &&
+      candidate._tokenAverage != null &&
+      candidate._tokenAverage > 0 &&
+      tokenReference != null
+    ) {
+      tokenFactor = Math.min(2, Math.max(0.5, candidate._tokenAverage / tokenReference));
+    }
+    candidate._tokenFactor = tokenFactor;
+    candidate._effectiveCost =
+      candidate._costWeight * candidate._budgetPressure * tokenFactor;
+  }
+  const costReference =
+    geometricMean(costReferenceSet.map((candidate) => candidate._effectiveCost)) ?? 1;
+  for (const candidate of candidates) {
+    const ratio =
+      costReference > 0 ? candidate._effectiveCost / costReference : 1;
+    candidate._cost = Number.isFinite(ratio) ? 1 / (1 + ratio) : 0.5;
+  }
+
+  // -------------------------------------------------------------------
+  // Quality-modulated composite: speed and cost bonuses are multiplied by
+  // quality, so a fast/cheap but unreliable pool can never beat a reliable
+  // one. Capability boost stays additive and is clipped to [0, 1].
+  // -------------------------------------------------------------------
+  for (const candidate of candidates) {
+    const quality = candidate.thompsonScore;
+    const speed = candidate._speed;
+    const cost = candidate._cost;
+    const raw =
+      weights.quality * quality +
+      quality * (weights.speed * speed + weights.cost * cost) +
+      candidate.capabilityBoost;
+    candidate.score = Math.min(1, Math.max(0, raw));
+    candidate.breakdown = {
+      quality,
+      speed,
+      cost,
+      capabilityBoost: candidate.capabilityBoost,
+    };
+    candidate.metrics.usedTokenCost = useTokenCost;
+    delete candidate._durationMs;
+    delete candidate._speedSamples;
+    delete candidate._tokenAverage;
+    delete candidate._tokenSamples;
+    delete candidate._costWeight;
+    delete candidate._budgetPressure;
+    delete candidate._tokenFactor;
+    delete candidate._effectiveCost;
+    delete candidate._speed;
+    delete candidate._cost;
   }
 
   candidates.sort((a, b) => {
@@ -360,7 +689,7 @@ function buildReason({ selected, candidates, taskType, allSaturated, displaced }
   return `confident performance: ${id} has ${selected.effectiveSamples} effective samples (${pct}% expected success) with idle slots for ${taskType}`;
 }
 
-function reviewRoutingAdvisory() {
+function reviewRoutingAdvisory(preference = "balanced") {
   return {
     taskType: "review",
     adaptive: false,
@@ -368,6 +697,7 @@ function reviewRoutingAdvisory() {
     recommendedTool: null,
     mode: "not_applicable",
     allSaturated: false,
+    preference,
     reason: REVIEW_ROUTING_REASON,
     candidates: [],
   };
@@ -386,12 +716,18 @@ export function recommendWorkerPool({
   profiles = WORKER_PROFILES,
   rng = Math.random,
   now = Date.now(),
+  preference = "balanced",
+  todayCallsByPool = {},
+  softBudgets = {},
 } = {}) {
   const normalizedTaskType =
     typeof taskType === "string" && taskType.trim()
       ? taskType.trim().toLowerCase()
       : "general";
-  if (normalizedTaskType === "review") return reviewRoutingAdvisory();
+  const normalizedPreference = normalizePreference(preference);
+  if (normalizedTaskType === "review") {
+    return reviewRoutingAdvisory(normalizedPreference);
+  }
 
   const candidates = buildCandidates({
     taskType: normalizedTaskType,
@@ -401,6 +737,9 @@ export function recommendWorkerPool({
     profiles,
     rng,
     now,
+    preference: normalizedPreference,
+    todayCallsByPool,
+    softBudgets,
   });
 
   if (candidates.length === 0) {
@@ -411,6 +750,7 @@ export function recommendWorkerPool({
       recommendedTool: null,
       mode: "unavailable",
       allSaturated: false,
+      preference: normalizedPreference,
       reason: `no worker profiles registered for ${normalizedTaskType}`,
       candidates: [],
     };
@@ -425,12 +765,13 @@ export function recommendWorkerPool({
       recommendedTool: null,
       mode: "unavailable",
       allSaturated: false,
+      preference: normalizedPreference,
       reason: `unavailable: no dispatch-capable worker pool for ${normalizedTaskType} (cooldowns/unavailable)`,
       candidates,
     };
   }
 
-  // 1. Pick the best candidate solely by quality.
+  // 1. Pick the best candidate by the multi-objective composite score.
   const preferred = [...candidates].sort(byUnconstrainedScore)[0];
   // 2. Apply availability/cooldown/saturation constraints.
   let selected = null;
@@ -458,6 +799,7 @@ export function recommendWorkerPool({
     preferredPool: preferred.poolId,
     mode,
     allSaturated,
+    preference: normalizedPreference,
     reason: buildReason({
       selected,
       candidates,
@@ -483,7 +825,11 @@ export function buildRoutingOverview({
   profiles = WORKER_PROFILES,
   rng = Math.random,
   now = Date.now(),
+  preference = "balanced",
+  todayCallsByPool = {},
+  softBudgets = {},
 } = {}) {
+  const normalizedPreference = normalizePreference(preference);
   const byTaskType = {};
   for (const key of ADAPTIVE_TASK_TYPES) {
     byTaskType[key] = recommendWorkerPool({
@@ -494,13 +840,18 @@ export function buildRoutingOverview({
       profiles,
       rng,
       now,
+      preference: normalizedPreference,
+      todayCallsByPool,
+      softBudgets,
     });
   }
 
   return {
     algorithm: "thompson_sampling_beta_decay",
+    scoringModel: "quality_modulated_multi_objective",
     halfLifeDays: ROUTING_HALF_LIFE_DAYS,
     adaptiveTaskTypes: ADAPTIVE_TASK_TYPES,
+    preference: normalizedPreference,
     ...(taskType
       ? {
           activeRecommendation: recommendWorkerPool({
@@ -511,6 +862,9 @@ export function buildRoutingOverview({
             profiles,
             rng,
             now,
+            preference: normalizedPreference,
+            todayCallsByPool,
+            softBudgets,
           }),
         }
       : {}),
