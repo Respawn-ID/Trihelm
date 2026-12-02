@@ -83,14 +83,63 @@ const RESUME_PATCH_FIELDS = [
   "timeoutMs",
   "symlinkDirs",
   "copyEnv",
+  "readOnly",
 ];
 
 const MAX_CAPTURE_CHARS = 1_000_000;
 const OUTPUT_TAIL_LINE_CHARS = 2000;
+const DEFAULT_CLEANUP_GRACE_MS = 2000;
+const NODE_PLACEHOLDER_RE = /\{\{\s*nodes\./i;
+
+// One process can host several MCP transports/job runners; this module-level
+// set is the final authority that prevents two executions from mutating the
+// same checkpoint concurrently.
+const activeDags = new Set();
 
 // ---------------------------------------------------------------------------
 // Small shared utilities
 // ---------------------------------------------------------------------------
+
+function containsNodePlaceholder(value) {
+  return typeof value === "string" && NODE_PLACEHOLDER_RE.test(value);
+}
+
+function canonicalPath(value) {
+  const absolute = path.resolve(String(value || "."));
+  try {
+    return fs.realpathSync(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
+function workspaceContains(parent, child) {
+  const relative = path.relative(parent, child);
+  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+function workspacesOverlap(a, b) {
+  const left = canonicalPath(a);
+  const right = canonicalPath(b);
+  return workspaceContains(left, right) || workspaceContains(right, left);
+}
+
+/**
+ * Single source of truth for worktree isolation decisions. Validation and
+ * runtime preparation must call this exact helper so an explicit
+ * `worktree: false` is never upgraded by `autoWorktree`.
+ */
+export function willNodeUseWorktree(node, spec, concurrentWriteIds) {
+  if (!node || node.kind !== "worker") return false;
+  if (node.worktree === false) return false;
+  if (node.worktree === true) return true;
+  if (spec?.autoWorktree !== true) return false;
+  const ids =
+    concurrentWriteIds instanceof Set
+      ? concurrentWriteIds
+      : new Set(Array.isArray(concurrentWriteIds) ? concurrentWriteIds : []);
+  return ids.has(node.id);
+}
 
 function validationError(message) {
   const err = new Error(`Invalid DAG spec: ${message}`);
@@ -224,6 +273,20 @@ function tailLines(text, maxLines = DAG_LIMITS.maxShellTailLines) {
   return selected.join("\n");
 }
 
+async function waitForProcessGroupExit(pid, timeoutMs = 1000) {
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (Date.now() <= deadline) {
+    try {
+      process.kill(-pid, 0);
+    } catch (err) {
+      if (err?.code === "ESRCH") return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return false;
+}
+
 function createBoundedBuffer(limit = MAX_CAPTURE_CHARS) {
   const cap = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : MAX_CAPTURE_CHARS;
   let text = "";
@@ -239,6 +302,12 @@ function createBoundedBuffer(limit = MAX_CAPTURE_CHARS) {
         droppedChars += excess;
         text = text.slice(-cap);
       }
+    },
+    text() {
+      return text;
+    },
+    total() {
+      return totalChars;
     },
     flush() {
       return { text, droppedChars, totalChars };
@@ -410,13 +479,29 @@ function normalizeNode(rawNode, index, baseCwd) {
     );
   }
 
+  if (rawNode.readOnly !== undefined && typeof rawNode.readOnly !== "boolean") {
+    throw validationError(`Node "${id}" has invalid \`readOnly\`; expected a boolean.`);
+  }
+  if (rawNode.timeoutMs !== undefined) {
+    if (!Number.isInteger(rawNode.timeoutMs) || rawNode.timeoutMs <= 0) {
+      throw validationError(
+        `Node "${id}" has invalid \`timeoutMs\`; expected a positive integer.`
+      );
+    }
+  }
+
   const retries = validateRetries(rawNode, id);
+  const resolvedCwd = path.resolve(
+    baseCwd,
+    typeof rawNode.cwd === "string" ? rawNode.cwd : "."
+  );
   const normalized = {
     ...rawNode,
     id,
     kind,
     dependsOn,
-    resolvedCwd: path.resolve(baseCwd, typeof rawNode.cwd === "string" ? rawNode.cwd : "."),
+    resolvedCwd,
+    canonicalCwd: canonicalPath(resolvedCwd),
   };
   // Preserve whether the caller supplied cwd so shell/review can inherit an
   // upstream worktree; `resolvedCwd` is only the fallback effective cwd.
@@ -452,15 +537,28 @@ function normalizeNode(rawNode, index, baseCwd) {
       }
     }
     const hasArgv = Array.isArray(rawNode.argv) && rawNode.argv.length > 0;
+    if (rawNode.command !== undefined && rawNode.argv !== undefined) {
+      throw validationError(
+        `Shell node "${id}" cannot set both \`command\` and \`argv\`; use exactly one execution mode.`
+      );
+    }
     if (!hasCommand && !hasArgv) {
       throw validationError(`Shell node "${id}" requires either a non-empty \`command\` or \`argv\`.`);
     }
-    if (Array.isArray(rawNode.argv)) normalized.argv = [...rawNode.argv];
-    if (rawNode.timeoutMs !== undefined) {
-      if (!Number.isInteger(rawNode.timeoutMs) || rawNode.timeoutMs <= 0) {
-        throw validationError(`Shell node "${id}" has invalid \`timeoutMs\`; expected a positive integer.`);
-      }
+    if (hasCommand && containsNodePlaceholder(rawNode.command)) {
+      throw validationError(
+        `Shell node "${id}" cannot interpolate {{nodes.*}} inside \`command\`; interpolation is only allowed in \`argv\` data arguments (argv[1..]) and worker/review prompts.`
+      );
     }
+    if (Array.isArray(rawNode.argv)) {
+      if (containsNodePlaceholder(rawNode.argv[0])) {
+        throw validationError(
+          `Shell node "${id}" cannot interpolate {{nodes.*}} inside \`argv[0]\` (the executable name); interpolation is only allowed in \`argv\` data arguments (argv[1..]).`
+        );
+      }
+      normalized.argv = [...rawNode.argv];
+    }
+    normalized.readOnly = rawNode.readOnly === true;
     normalized.retries = retries;
   } else if (kind === "review") {
     assertNonEmptyPrompt(rawNode, `Review node "${id}"`);
@@ -536,6 +634,11 @@ export function validateDagSpec(spec, { defaultCwd } = {}) {
   if (spec.maxConcurrency !== undefined) {
     if (!Number.isInteger(spec.maxConcurrency) || spec.maxConcurrency < 1) {
       throw validationError("`maxConcurrency` must be a positive integer.");
+    }
+    if (spec.maxConcurrency > DAG_LIMITS.maxConcurrency) {
+      throw validationError(
+        `\`maxConcurrency\` is ${spec.maxConcurrency} but the maximum is ${DAG_LIMITS.maxConcurrency}.`
+      );
     }
   }
   if (spec.defaultCwd !== undefined) {
@@ -636,7 +739,10 @@ export function validateDagSpec(spec, { defaultCwd } = {}) {
   };
 
   const writers = nodes.filter(
-    (node) => node.kind === "worker" && node.permissionPolicy !== "read_only"
+    (node) =>
+      node.kind === "shell"
+        ? node.readOnly !== true
+        : node.kind === "worker" && node.permissionPolicy !== "read_only"
   );
   const concurrentWriteNodeIds = new Set();
   for (let i = 0; i < writers.length; i += 1) {
@@ -646,15 +752,72 @@ export function validateDagSpec(spec, { defaultCwd } = {}) {
       if (isAncestor(a.id, b.id) || isAncestor(b.id, a.id)) continue;
       concurrentWriteNodeIds.add(a.id);
       concurrentWriteNodeIds.add(b.id);
-      if (spec.autoWorktree === true) continue;
-      if (a.resolvedCwd !== b.resolvedCwd) continue;
-      if (a.worktree === true || b.worktree === true) continue;
+      // Runtime and validation must agree about isolation. In particular an
+      // explicit `worktree: false` is never upgraded by autoWorktree.
+      if (
+        willNodeUseWorktree(a, spec, concurrentWriteNodeIds) ||
+        willNodeUseWorktree(b, spec, concurrentWriteNodeIds)
+      ) {
+        continue;
+      }
+      const aWorkspace = a.canonicalCwd || canonicalPath(a.resolvedCwd);
+      const bWorkspace = b.canonicalCwd || canonicalPath(b.resolvedCwd);
+      if (!workspacesOverlap(aWorkspace, bWorkspace)) continue;
       throw validationError(
-        `Concurrent write nodes "${a.id}" and "${b.id}" share cwd "${a.resolvedCwd}" without an ordering edge. ` +
-          `Add a dependsOn edge to serialize them, set worktree: true on one or both nodes, or enable ` +
-          `spec.autoWorktree: true so each concurrent writer runs in its own worktree.`
+        `Concurrent write nodes "${a.id}" and "${b.id}" share an overlapping workspace ` +
+          `("${a.resolvedCwd}" vs "${b.resolvedCwd}") without an ordering edge. ` +
+          `Add a dependsOn edge to serialize them, set worktree: true on one or both nodes, ` +
+          `mark local verification shell nodes readOnly: true, or enable spec.autoWorktree: true.`
       );
     }
+  }
+
+  // Statically infer which workspace each node will use. A shell/review fan-in
+  // that stitches together distinct worktrees (or a worktree and the base
+  // checkout) without an explicit integration cwd would silently verify an
+  // unmerged tree, so reject it during validation.
+  const workspaceMemo = new Map();
+  const workspaceOrigins = (id, stack = new Set()) => {
+    if (workspaceMemo.has(id)) return workspaceMemo.get(id);
+    const node = nodeMap[id];
+    if (!node || stack.has(id)) return new Set();
+    stack.add(id);
+    let origins;
+    if (node.kind === "worker") {
+      origins = new Set([
+        willNodeUseWorktree(node, spec, concurrentWriteNodeIds)
+          ? `worktree:${node.id}`
+          : `cwd:${node.canonicalCwd || canonicalPath(node.resolvedCwd)}`,
+      ]);
+    } else if (node.cwd !== undefined || node.dependsOn.length === 0) {
+      origins = new Set([`cwd:${node.canonicalCwd || canonicalPath(node.resolvedCwd)}`]);
+    } else if (node.dependsOn.length === 1) {
+      origins = new Set(workspaceOrigins(node.dependsOn[0], stack));
+    } else {
+      origins = new Set();
+      for (const dep of node.dependsOn) {
+        for (const origin of workspaceOrigins(dep, stack)) origins.add(origin);
+      }
+    }
+    stack.delete(id);
+    workspaceMemo.set(id, origins);
+    return origins;
+  };
+
+  for (const node of nodes) {
+    if (node.kind !== "shell" && node.kind !== "review") continue;
+    if (node.cwd !== undefined || node.dependsOn.length <= 1) continue;
+    const origins = new Set();
+    for (const dep of node.dependsOn) {
+      for (const origin of workspaceOrigins(dep)) origins.add(origin);
+    }
+    if (origins.size <= 1) continue;
+    throw validationError(
+      `Node "${node.id}" fans in dependencies from distinct workspaces ` +
+        `(${[...origins].map((origin) => origin.replace(/^(?:worktree|cwd):/, "")).join(", ")}) ` +
+        `but omits an explicit \`cwd\`. Run per-worktree verification nodes, or set an explicit ` +
+        `integration \`cwd\` for the merged/base checkout.`
+    );
   }
 
   return {
@@ -814,9 +977,6 @@ export function selectCrossFamilyReviewBackend({
       )
       .filter(Boolean)
   );
-  const usedCodex = used.has("codex");
-  const usedDsh = used.has("dsh");
-  const usedZcode = used.has("zcode");
   const preferred = normalizeBackendName(preferredFallback) || "codex";
   const codexChoice = () => ({
     backend: "codex",
@@ -828,35 +988,18 @@ export function selectCrossFamilyReviewBackend({
     sameFamilyFallback: true,
     metadata: { sameFamilyFallback: true, reason },
   });
-  const preferredNonCodex = () => {
-    if (preferred === "dsh" && available.dsh) return "dsh";
-    if (preferred === "zcode" && available.zcode) return "zcode";
-    if (available.dsh) return "dsh";
-    if (available.zcode) return "zcode";
-    return null;
-  };
 
-  if (usedCodex) {
-    const nonCodex = preferredNonCodex();
-    if (nonCodex) return { backend: nonCodex };
-    if (available.codex) {
-      return fallbackResult(
-        "codex",
-        "Only the Codex family is available for the review; report this same-family fallback."
-      );
-    }
-  } else if (usedDsh || usedZcode) {
-    if (available.codex) return codexChoice();
-    if (usedDsh && available.zcode) return { backend: "zcode" };
-    if (usedZcode && available.dsh) return { backend: "dsh" };
-  } else if (available[preferred]) {
-    return { backend: preferred };
-  } else if (preferred !== "codex" && available.codex) {
-    return { backend: "codex" };
-  } else if (preferred !== "dsh" && available.dsh) {
-    return { backend: "dsh" };
-  } else if (preferred !== "zcode" && available.zcode) {
-    return { backend: "zcode" };
+  // Filter out every family already used anywhere upstream BEFORE applying the
+  // preference order. This catches multi-worker graphs such as
+  // upstream ["codex", "dsh"] and selects the still-unused zcode.
+  const unusedAvailable = availableNames.filter((name) => !used.has(name));
+  if (unusedAvailable.length > 0) {
+    const order = [preferred, "codex", "dsh", "zcode"].filter(
+      (name, index, values) => values.indexOf(name) === index
+    );
+    const choice = order.find((name) => unusedAvailable.includes(name)) || unusedAvailable[0];
+    if (choice === "codex") return codexChoice();
+    return { backend: choice };
   }
 
   if (availableNames.length === 0) {
@@ -907,6 +1050,7 @@ export async function runShellNode({
   jobsDir,
   maxCaptureChars = MAX_CAPTURE_CHARS,
   spillThreshold = DEFAULT_INLINE_LIMIT,
+  spillPrefix = "dag-shell",
 } = {}) {
   const hasArgv = Array.isArray(argv) && argv.length > 0;
   const hasCommand = typeof command === "string" && command.trim().length > 0;
@@ -958,6 +1102,80 @@ export async function runShellNode({
   const stderrCaptured = createBoundedBuffer(maxCaptureChars);
   const stdoutDecoder = new StringDecoder("utf8");
   const stderrDecoder = new StringDecoder("utf8");
+  const effectiveSpillThreshold =
+    Number.isFinite(Number(spillThreshold)) && Number(spillThreshold) > 0
+      ? Math.floor(Number(spillThreshold))
+      : DEFAULT_INLINE_LIMIT;
+  const effectiveCaptureLimit =
+    Number.isFinite(Number(maxCaptureChars)) && Number(maxCaptureChars) > 0
+      ? Math.floor(Number(maxCaptureChars))
+      : MAX_CAPTURE_CHARS;
+  // Spill before the bounded in-memory capture starts dropping bytes, even if
+  // a caller configured an unusually high inline spill threshold.
+  const streamSpillTrigger = Math.min(effectiveSpillThreshold, effectiveCaptureLimit);
+  const canStreamSpill = typeof jobsDir === "string" && jobsDir.length > 0;
+  let spillFile = null;
+  let spillFd = null;
+  let spillActive = false;
+  let spillFailed = false;
+
+  const openSpillFile = () => {
+    if (!canStreamSpill || spillActive || spillFailed) return;
+    try {
+      const outputsDir = path.join(jobsDir, "outputs");
+      fs.mkdirSync(outputsDir, { recursive: true });
+      const safePrefix = String(spillPrefix || "dag-shell")
+        .replace(/[^a-z0-9_-]+/gi, "-")
+        .slice(0, 32);
+      const fileName = `${safePrefix}-${Date.now().toString(36)}-${crypto
+        .randomBytes(6)
+        .toString("hex")}.txt`;
+      spillFile = path.join(outputsDir, fileName);
+      spillFd = fs.openSync(spillFile, "w");
+      const prefix = captured.text();
+      if (prefix) fs.writeSync(spillFd, prefix);
+      spillActive = true;
+    } catch {
+      spillFailed = true;
+      spillActive = false;
+      spillFile = null;
+      try {
+        if (spillFd !== null) fs.closeSync(spillFd);
+      } catch {}
+      spillFd = null;
+    }
+  };
+
+  const appendCaptured = (text) => {
+    if (typeof text !== "string" || text.length === 0) return;
+    if (
+      !spillActive &&
+      !spillFailed &&
+      canStreamSpill &&
+      captured.total() + text.length > streamSpillTrigger
+    ) {
+      openSpillFile();
+    }
+    if (spillActive && spillFd !== null) {
+      try {
+        fs.writeSync(spillFd, text);
+      } catch {
+        spillFailed = true;
+        spillActive = false;
+        try {
+          if (spillFd !== null) fs.closeSync(spillFd);
+        } catch {}
+        spillFd = null;
+        if (spillFile) {
+          try {
+            fs.unlinkSync(spillFile);
+          } catch {}
+        }
+        spillFile = null;
+      }
+    }
+    captured.push(text);
+  };
 
   let child;
   try {
@@ -982,10 +1200,29 @@ export async function runShellNode({
     let spawnError = null;
     let killTimer = null;
     let timeoutTimer = null;
+    let terminationRequested = false;
+
+    const processGroupAlive = () => {
+      if (!useProcessGroup || !child?.pid) return false;
+      try {
+        process.kill(-child.pid, 0);
+        return true;
+      } catch (err) {
+        return err?.code !== "ESRCH";
+      }
+    };
 
     const cleanup = () => {
-      if (timeoutTimer) clearTimeout(timeoutTimer);
-      if (killTimer) clearTimeout(killTimer);
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      // Never disarm SIGKILL while the detached process group may still have
+      // descendants alive after the direct shell exited.
+      if (killTimer && (!terminationRequested || !processGroupAlive())) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
       if (signal) signal.removeEventListener("abort", onAbort);
     };
 
@@ -994,11 +1231,11 @@ export async function runShellNode({
       const stderrRest = stderrDecoder.end();
       if (stdoutRest) {
         stdoutCaptured.push(stdoutRest);
-        captured.push(stdoutRest);
+        appendCaptured(stdoutRest);
       }
       if (stderrRest) {
         stderrCaptured.push(stderrRest);
-        captured.push(stderrRest);
+        appendCaptured(stderrRest);
       }
     };
 
@@ -1020,13 +1257,13 @@ export async function runShellNode({
     };
 
     const terminate = () => {
+      terminationRequested = true;
       signalChild("SIGTERM");
       if (!killTimer) {
         killTimer = setTimeout(() => {
           killTimer = null;
-          signalChild("SIGKILL");
+          if (processGroupAlive() || !useProcessGroup) signalChild("SIGKILL");
         }, 250);
-        if (typeof killTimer.unref === "function") killTimer.unref();
       }
     };
 
@@ -1040,10 +1277,16 @@ export async function runShellNode({
       if (settled) return;
       settled = true;
       flushDecoders();
-      cleanup();
       const snapshot = captured.flush();
       const stdoutSnapshot = stdoutCaptured.flush();
       const stderrSnapshot = stderrCaptured.flush();
+      if (spillFd !== null) {
+        try {
+          fs.closeSync(spillFd);
+        } catch {}
+        spillFd = null;
+      }
+      cleanup();
       let exitCode = code;
       if (timedOut) exitCode = 124;
       else if (aborted) exitCode = 130;
@@ -1059,6 +1302,9 @@ export async function runShellNode({
         aborted,
         spawnError: error ? error.message || String(error) : null,
         durationMs: Math.max(0, Date.now() - startedAt),
+        spillFile: spillActive || spillFile ? spillFile : null,
+        groupPid: child?.pid || null,
+        terminationRequested,
       });
     };
 
@@ -1078,14 +1324,14 @@ export async function runShellNode({
       const text = stdoutDecoder.write(chunk);
       if (text) {
         stdoutCaptured.push(text);
-        captured.push(text);
+        appendCaptured(text);
       }
     });
     child.stderr.on("data", (chunk) => {
       const text = stderrDecoder.write(chunk);
       if (text) {
         stderrCaptured.push(text);
-        captured.push(text);
+        appendCaptured(text);
       }
     });
     child.on("error", (err) => {
@@ -1098,26 +1344,34 @@ export async function runShellNode({
     });
   });
 
+  if (useProcessGroup && raw.terminationRequested && raw.groupPid) {
+    // Wait for descendants to leave the process group, bounded so a truly
+    // unkillable process cannot wedge the DAG forever.
+    await waitForProcessGroupExit(raw.groupPid, 1000);
+  }
+
   const spillFn =
     resolveSpillFunction(spillOutput) ||
     (typeof jobsDir === "string" && jobsDir
       ? (text, options = {}) =>
           spillLargeOutput(text, {
             jobsDir,
-            prefix: options.prefix || "dag-shell",
-            inlineLimit: options.inlineLimit || spillThreshold,
+            prefix: options.prefix || spillPrefix,
+            inlineLimit: options.inlineLimit || effectiveSpillThreshold,
           })
       : null);
-  let outputFile;
+  let outputFile = raw.spillFile || undefined;
   let spillTruncated = false;
-  if (spillFn && (raw.text.length > spillThreshold || raw.droppedChars > 0)) {
+  // A streamed spill is complete by construction; the end-of-run callback is
+  // only needed when no streaming destination was available.
+  if (!outputFile && spillFn && (raw.totalChars > effectiveSpillThreshold || raw.droppedChars > 0)) {
     try {
       const spillResult = await spillFn(raw.text, {
         cwd: effectiveCwd,
         jobsDir,
-        prefix: "dag-shell",
+        prefix: spillPrefix,
         maxTailLines: effectiveTailLines,
-        inlineLimit: spillThreshold,
+        inlineLimit: effectiveSpillThreshold,
       });
       const extracted = extractSpillOutput(spillResult);
       if (extracted.outputFile) outputFile = extracted.outputFile;
@@ -1131,6 +1385,7 @@ export async function runShellNode({
     raw.text || (raw.spawnError ? raw.spawnError : ""),
     effectiveTailLines
   );
+  const captureIncomplete = raw.droppedChars > 0 && !raw.spillFile;
   const result = {
     ok: raw.exitCode === 0 && !raw.timedOut && !raw.aborted && !raw.spawnError,
     exitCode: raw.exitCode,
@@ -1139,6 +1394,10 @@ export async function runShellNode({
     stdoutTail: tailLines(raw.stdoutText, effectiveTailLines),
     stderrTail: tailLines(raw.stderrText || (raw.spawnError ? raw.spawnError : ""), effectiveTailLines),
     truncated: raw.droppedChars > 0 || Boolean(outputFile) || spillTruncated,
+    totalChars: raw.totalChars,
+    ...(captureIncomplete && raw.droppedChars > 0
+      ? { outputPartial: true, droppedChars: raw.droppedChars }
+      : {}),
     ...(outputFile ? { outputFile } : {}),
     ...(raw.timedOut ? { timedOut: true } : {}),
     ...(raw.aborted ? { aborted: true } : {}),
@@ -1295,6 +1554,11 @@ export class DagExecutor {
         ? options.isBackendAvailable
         : () => true;
     this.now = typeof options.now === "function" ? options.now : Date.now;
+    this.cleanupGraceMs =
+      Number.isFinite(Number(options.cleanupGraceMs)) && Number(options.cleanupGraceMs) >= 0
+        ? Math.floor(Number(options.cleanupGraceMs))
+        : DEFAULT_CLEANUP_GRACE_MS;
+    this.activeOwner = new Map();
   }
 
   // -- checkpoint helpers ---------------------------------------------------
@@ -1333,11 +1597,58 @@ export class DagExecutor {
   _persist(state) {
     fs.mkdirSync(this.dagsDir, { recursive: true });
     const file = this.checkpointPath(state.dagId);
-    const tmp = `${file}.tmp`;
+    // Unique per-process/per-write temp names avoid cross-process collisions
+    // on a fixed `<checkpoint>.tmp` path.
+    const tmp = `${file}.${process.pid}.${Date.now()}.${crypto
+      .randomBytes(6)
+      .toString("hex")}.tmp`;
     state.updatedAt = isoFrom(this.now);
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
-    fs.renameSync(tmp, file);
+    try {
+      fs.writeFileSync(
+        tmp,
+        JSON.stringify(state, (key, value) => (key.startsWith("__") ? undefined : value), 2),
+        "utf8"
+      );
+      fs.renameSync(tmp, file);
+    } catch (err) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {}
+      throw err;
+    }
     return file;
+  }
+
+  _leaseKey(dagId) {
+    return this.checkpointPath(dagId);
+  }
+
+  _acquireLease(dagId, leaseKey = this._leaseKey(dagId)) {
+    if (activeDags.has(leaseKey)) {
+      throw new Error(`DAG ${dagId} is already running`);
+    }
+    activeDags.add(leaseKey);
+    this.activeOwner.set(leaseKey, {
+      dagId,
+      pid: process.pid,
+      acquiredAt: this._isoNow(),
+    });
+    return leaseKey;
+  }
+
+  _releaseLease(leaseKey) {
+    activeDags.delete(leaseKey);
+    this.activeOwner.delete(leaseKey);
+  }
+
+  reserveDagLease(dagId) {
+    const leaseKey = this._leaseKey(dagId);
+    this._acquireLease(dagId, leaseKey);
+    return leaseKey;
+  }
+
+  releaseDagLease(leaseKey) {
+    this._releaseLease(leaseKey);
   }
 
   _isoNow() {
@@ -1416,57 +1727,136 @@ export class DagExecutor {
 
   // -- main entry points ----------------------------------------------------
 
-  async run(spec, { signal, onProgress, failFast } = {}) {
+  async run(spec, { signal, onProgress, failFast, isAsync = false } = {}) {
     const dagId = `dag-${Math.floor(this.now())}-${crypto.randomBytes(4).toString("hex")}`;
-    const providedDefaultCwd = spec?.defaultCwd;
-    const baseCwd =
-      typeof providedDefaultCwd === "string" && providedDefaultCwd.trim()
-        ? path.resolve(providedDefaultCwd)
-        : process.cwd();
-    const validation = validateDagSpec(spec, { defaultCwd: baseCwd });
-    // Persist the resolved base cwd so a later dag_resume in another process
-    // resolves relative node cwds exactly like the original run.
-    const storedSpec = { ...spec, defaultCwd: baseCwd, nodes: validation.nodes };
-    const state = this._createState(dagId, storedSpec, validation);
-    state.status = "running";
-    this._persist(state);
-    const startedAt = this.now();
-    return this._executeState(state, {
-      signal,
-      onProgress,
-      failFast: failFast === undefined ? spec?.failFast === true : Boolean(failFast),
-      startedAt,
-    });
+    const leaseKey = this._leaseKey(dagId);
+    this._acquireLease(dagId, leaseKey);
+    try {
+      const providedDefaultCwd = spec?.defaultCwd;
+      const baseCwd =
+        typeof providedDefaultCwd === "string" && providedDefaultCwd.trim()
+          ? path.resolve(providedDefaultCwd)
+          : process.cwd();
+      const validation = validateDagSpec(spec, { defaultCwd: baseCwd });
+      // Persist the resolved base cwd so a later dag_resume in another process
+      // resolves relative node cwds exactly like the original run.
+      const storedSpec = { ...spec, defaultCwd: baseCwd, nodes: validation.nodes };
+      const state = this._createState(dagId, storedSpec, validation);
+      state.status = "running";
+      this._persist(state);
+      const startedAt = this.now();
+      return await this._executeState(state, {
+        signal,
+        onProgress,
+        isAsync: isAsync === true,
+        failFast: failFast === undefined ? spec?.failFast === true : Boolean(failFast),
+        startedAt,
+      });
+    } finally {
+      this._releaseLease(leaseKey);
+    }
   }
 
-  async resume(dagId, resumeOptions = {}, { signal, onProgress } = {}) {
+  async resume(
+    dagId,
+    resumeOptions = {},
+    { signal, onProgress, isAsync = false, leaseKey: reservedLeaseKey } = {}
+  ) {
+    let leaseKey = reservedLeaseKey;
+    const ownsLease = !leaseKey;
+    if (ownsLease) {
+      leaseKey = this._leaseKey(dagId);
+      // Acquire before loading even a byte of checkpoint state. Concurrent
+      // runs/resumes then fail fast instead of racing each other's mutations.
+      this._acquireLease(dagId, leaseKey);
+    } else {
+      const owner = this.activeOwner.get(leaseKey);
+      if (!owner || owner.dagId !== dagId) {
+        throw new Error(`DAG ${dagId} does not own the supplied execution lease.`);
+      }
+    }
+    try {
+      const state = this.loadCheckpoint(dagId);
+      const plan = this._buildResumePlan(state, resumeOptions);
+      state.status = "running";
+      this._persist(state);
+      if (plan.warnings.length > 0) state.resumeWarnings = plan.warnings;
+      return await this._executeState(state, {
+        signal,
+        onProgress,
+        isAsync: isAsync === true,
+        failFast:
+          resumeOptions.failFast === undefined ? plan.spec.failFast === true : Boolean(resumeOptions.failFast),
+        startedAt: this.now(),
+      });
+    } finally {
+      if (ownsLease) this._releaseLease(leaseKey);
+    }
+  }
+
+  /**
+   * Dry-run resume mutations against a checkpoint without persisting anything.
+   * MCP uses this before queuing an async job so malformed mutations and cycles
+   * fail synchronously, before a job id is created.
+   */
+  validateResume(dagId, resumeOptions = {}) {
     const state = this.loadCheckpoint(dagId);
+    return this._buildResumePlan(state, resumeOptions);
+  }
+
+  _buildResumePlan(state, resumeOptions = {}) {
     if (!state.spec || !Array.isArray(state.spec.nodes)) {
-      throw new Error(`DAG checkpoint ${dagId} has no node spec to resume.`);
+      throw new Error(`DAG checkpoint ${state.dagId} has no node spec to resume.`);
     }
     if (!state.nodes || typeof state.nodes !== "object") state.nodes = {};
 
+    const mutationArray = (name) => {
+      const value = resumeOptions[name];
+      if (value === undefined) return [];
+      if (!Array.isArray(value)) throw new Error(`\`${name}\` must be an array.`);
+      return value;
+    };
+
     const spec = { ...state.spec, nodes: state.spec.nodes.map((node) => ({ ...node })) };
-    // An explicit resume preference applies to every auto-routed node that is
-    // still pending, without mutating completed-node history.
     if (typeof resumeOptions.preference === "string" && resumeOptions.preference.trim()) {
       spec.preference = resumeOptions.preference.trim().toLowerCase();
     }
-    if (Number.isInteger(resumeOptions.maxConcurrency) && resumeOptions.maxConcurrency > 0) {
+    if (resumeOptions.maxConcurrency !== undefined) {
+      if (!Number.isInteger(resumeOptions.maxConcurrency) || resumeOptions.maxConcurrency < 1) {
+        throw new Error("`maxConcurrency` must be a positive integer.");
+      }
+      if (resumeOptions.maxConcurrency > DAG_LIMITS.maxConcurrency) {
+        throw new Error(
+          `\`maxConcurrency\` is ${resumeOptions.maxConcurrency} but the maximum is ${DAG_LIMITS.maxConcurrency}.`
+        );
+      }
       spec.maxConcurrency = resumeOptions.maxConcurrency;
     }
     const nodeById = new Map(spec.nodes.map((node) => [node.id, node]));
     const warnings = [];
 
     // 1) Patch existing nodes. Completed nodes are immutable unless forceRerun.
-    const patchNodes = Array.isArray(resumeOptions.patchNodes) ? resumeOptions.patchNodes : [];
+    const patchNodes = mutationArray("patchNodes");
     for (const patch of patchNodes) {
-      if (!patch || typeof patch !== "object" || typeof patch.id !== "string") {
+      if (!patch || typeof patch !== "object" || Array.isArray(patch) || typeof patch.id !== "string") {
         throw new Error("`patchNodes` entries must be objects with a string `id`.");
       }
       const target = nodeById.get(patch.id);
       if (!target) throw new Error(`Cannot patch unknown node "${patch.id}".`);
       const nodeState = state.nodes[patch.id];
+      const hasBackendPatch =
+        Object.prototype.hasOwnProperty.call(patch, "backend") && patch.backend !== undefined;
+      const hasModelPatch =
+        Object.prototype.hasOwnProperty.call(patch, "model") && patch.model !== undefined;
+      const hasCommandPatch =
+        Object.prototype.hasOwnProperty.call(patch, "command") && patch.command !== undefined;
+      const hasArgvPatch =
+        Object.prototype.hasOwnProperty.call(patch, "argv") && patch.argv !== undefined;
+      if (hasCommandPatch && hasArgvPatch) {
+        throw new Error(
+          `Cannot patch both \`command\` and \`argv\` on node "${patch.id}"; use exactly one execution mode.`
+        );
+      }
       const forceRerun = patch.forceRerun === true || resumeOptions.forceRerun === true;
       if (nodeState?.status === "completed" && !forceRerun) {
         warnings.push(
@@ -1474,24 +1864,68 @@ export class DagExecutor {
         );
         continue;
       }
+
+      const oldResolvedCwd = target.resolvedCwd;
       for (const field of RESUME_PATCH_FIELDS) {
+        if (field === "command" || field === "argv") continue;
         if (Object.prototype.hasOwnProperty.call(patch, field)) {
           if (patch[field] === undefined) continue;
           target[field] = Array.isArray(patch[field]) ? [...patch[field]] : patch[field];
         }
       }
+      if (hasCommandPatch) {
+        target.command = patch.command;
+        delete target.argv;
+      }
+      if (hasArgvPatch) {
+        target.argv = Array.isArray(patch.argv) ? [...patch.argv] : patch.argv;
+        delete target.command;
+      }
       if (Object.prototype.hasOwnProperty.call(patch, "cwd") && patch.cwd == null) {
         delete target.cwd;
       }
       target.id = patch.id;
-      this._resetNodeForRun(state, target, { resetAttempts: true, keepWorktree: true });
+
+      const newResolvedCwd =
+        typeof target.cwd === "string"
+          ? path.resolve(spec.defaultCwd || process.cwd(), target.cwd)
+          : path.resolve(spec.defaultCwd || process.cwd(), ".");
+      const cwdChanged =
+        Object.prototype.hasOwnProperty.call(patch, "cwd") &&
+        patch.cwd !== undefined &&
+        canonicalPath(oldResolvedCwd || newResolvedCwd) !== canonicalPath(newResolvedCwd);
+      const worktreeDisabled = target.worktree === false;
+      if (cwdChanged || worktreeDisabled) {
+        const existing = state.nodes[patch.id];
+        if (existing) {
+          existing.worktreePath = undefined;
+          existing.worktreeRepoCwd = undefined;
+          existing.branch = undefined;
+          existing.effectiveWorkspace = undefined;
+        }
+      }
+
+      this._resetNodeForRun(state, target, {
+        resetAttempts: true,
+        keepWorktree: !(cwdChanged || worktreeDisabled),
+        preserveQuotaBackend: !hasBackendPatch,
+        preserveQuotaModel: !hasModelPatch && !hasBackendPatch,
+      });
     }
 
     // 2) Append new nodes. Full validation happens after re-planning mutations.
-    const addNodes = Array.isArray(resumeOptions.addNodes) ? resumeOptions.addNodes : [];
+    const addNodes = mutationArray("addNodes");
     for (const added of addNodes) {
-      if (!added || typeof added !== "object" || typeof added.id !== "string") {
+      if (!added || typeof added !== "object" || Array.isArray(added) || typeof added.id !== "string") {
         throw new Error("`addNodes` entries must be node objects with a string `id`.");
+      }
+      if (Object.prototype.hasOwnProperty.call(added, "command") &&
+          Object.prototype.hasOwnProperty.call(added, "argv") &&
+          added.command !== undefined &&
+          added.argv !== undefined) {
+        throw new Error(
+          `Node "${added.id}" cannot set both \`command\` and \`argv\`; use exactly one execution mode.`
+        );
       }
       if (nodeById.has(added.id)) {
         throw new Error(`Cannot add node "${added.id}"; the id already exists.`);
@@ -1503,27 +1937,38 @@ export class DagExecutor {
     }
 
     // 3) Rewire dependencies (supports inserting a fix node between nodes).
-    const rewires = Array.isArray(resumeOptions.rewireDependencies)
-      ? resumeOptions.rewireDependencies
-      : [];
+    const rewires = mutationArray("rewireDependencies");
     for (const rewire of rewires) {
-      if (!rewire || typeof rewire !== "object" || typeof rewire.nodeId !== "string") {
+      if (
+        !rewire ||
+        typeof rewire !== "object" ||
+        Array.isArray(rewire) ||
+        typeof rewire.nodeId !== "string"
+      ) {
         throw new Error("`rewireDependencies` entries must be objects with a string `nodeId`.");
       }
       const target = nodeById.get(rewire.nodeId);
       if (!target) throw new Error(`Cannot rewire unknown node "${rewire.nodeId}".`);
-      if (!Array.isArray(rewire.dependsOn)) {
-        throw new Error(`rewireDependencies for "${rewire.nodeId}" requires a \`dependsOn\` array.`);
+      if (
+        !Array.isArray(rewire.dependsOn) ||
+        rewire.dependsOn.some((id) => typeof id !== "string" || !id.trim())
+      ) {
+        throw new Error(
+          `rewireDependencies for "${rewire.nodeId}" requires a non-empty string \`dependsOn\` array.`
+        );
       }
       target.dependsOn = [...rewire.dependsOn];
     }
 
     // 4) Skip confirmed false-positive nodes before retryFailed resets statuses.
-    const skipIds = new Set(
-      (Array.isArray(resumeOptions.skipNodes) ? resumeOptions.skipNodes : []).filter(
-        (id) => typeof id === "string"
-      )
-    );
+    const skipNodes = mutationArray("skipNodes");
+    const skipIds = new Set();
+    for (const id of skipNodes) {
+      if (typeof id !== "string" || !id.trim()) {
+        throw new Error("`skipNodes` entries must be non-empty node id strings.");
+      }
+      skipIds.add(id);
+    }
     for (const id of skipIds) {
       const nodeSpec = nodeById.get(id);
       if (!nodeSpec) throw new Error(`Cannot skip unknown node "${id}".`);
@@ -1533,6 +1978,8 @@ export class DagExecutor {
       existing.errorInfo = undefined;
       existing.errorTail = undefined;
       existing.reportBeforeFallback = false;
+      existing.resolvedBackend = undefined;
+      existing.resolvedModel = undefined;
       existing.finishedAt = this._isoNow();
       state.nodes[id] = existing;
     }
@@ -1582,9 +2029,24 @@ export class DagExecutor {
       const nodeState = state.nodes[node.id];
       nodeState.dependsOn = [...(node.dependsOn || [])];
       if (nodeState.status === "pending") {
-        if (node.backend !== undefined) nodeState.backend = node.backend;
-        if (node.model !== undefined) nodeState.model = node.model;
+        // A quota pause is pinned to the backend/model that was actually
+        // attempted until a patch explicitly overrides it.
+        if (nodeState.resolvedBackend) nodeState.backend = nodeState.resolvedBackend;
+        else if (node.backend !== undefined) nodeState.backend = node.backend;
+        if (nodeState.resolvedModel) nodeState.model = nodeState.resolvedModel;
+        else if (node.model !== undefined) nodeState.model = node.model;
         nodeState.cwd = node.resolvedCwd;
+        if (!willNodeUseWorktree(node, spec, new Set(state.concurrentWriteNodeIds))) {
+          const currentRepo = canonicalPath(node.resolvedCwd);
+          if (
+            nodeState.worktreeRepoCwd &&
+            canonicalPath(nodeState.worktreeRepoCwd) !== currentRepo
+          ) {
+            nodeState.worktreePath = undefined;
+            nodeState.worktreeRepoCwd = undefined;
+            nodeState.branch = undefined;
+          }
+        }
       }
     }
     // Drop checkpoint entries that no longer exist in the plan (defensive).
@@ -1592,16 +2054,7 @@ export class DagExecutor {
       if (!nodeById.has(id)) delete state.nodes[id];
     }
 
-    state.status = "running";
-    this._persist(state);
-    if (warnings.length > 0) state.resumeWarnings = warnings;
-    return this._executeState(state, {
-      signal,
-      onProgress,
-      failFast:
-        resumeOptions.failFast === undefined ? spec.failFast === true : Boolean(resumeOptions.failFast),
-      startedAt: this.now(),
-    });
+    return { state, spec, validation, warnings };
   }
 
   _turnPending(nodeState) {
@@ -1615,9 +2068,25 @@ export class DagExecutor {
     nodeState.finishedAt = undefined;
   }
 
-  _resetNodeForRun(state, nodeSpec, { resetAttempts = false, keepWorktree = true } = {}) {
+  _resetNodeForRun(
+    state,
+    nodeSpec,
+    {
+      resetAttempts = false,
+      keepWorktree = true,
+      preserveQuotaBackend = true,
+      preserveQuotaModel = true,
+    } = {}
+  ) {
     let nodeState = state.nodes[nodeSpec.id];
     if (!nodeState) nodeState = this._initStateNode(nodeSpec);
+    const wasPaused = nodeState.status === "paused_quota";
+    const previousResolvedBackend =
+      nodeState.resolvedBackend ||
+      (nodeState.backend && nodeState.backend !== "auto" ? nodeState.backend : undefined);
+    const previousResolvedModel = nodeState.resolvedModel || nodeState.model;
+    const pinBackend = wasPaused && preserveQuotaBackend !== false;
+    const pinModel = wasPaused && preserveQuotaModel !== false;
     nodeState.status = "pending";
     nodeState.dependsOn = [...(nodeSpec.dependsOn || [])];
     nodeState.attempts = resetAttempts ? 0 : nodeState.attempts || 0;
@@ -1638,12 +2107,21 @@ export class DagExecutor {
     nodeState.truncated = undefined;
     nodeState.diffStat = undefined;
     nodeState.scopeViolations = undefined;
-    nodeState.backend = nodeSpec.backend;
-    nodeState.model = nodeSpec.model;
+    nodeState.outputPartial = undefined;
+    nodeState.droppedChars = undefined;
+    nodeState.sameFamilyFallback = undefined;
+    nodeState.verdictParseWarning = undefined;
+    nodeState.effectiveWorkspace = undefined;
+    nodeState.resolvedBackend = pinBackend ? previousResolvedBackend : undefined;
+    nodeState.resolvedModel = pinModel ? previousResolvedModel : undefined;
+    nodeState.backend =
+      pinBackend && previousResolvedBackend ? previousResolvedBackend : nodeSpec.backend;
+    nodeState.model = pinModel && previousResolvedModel ? previousResolvedModel : nodeSpec.model;
     nodeState.poolId = undefined;
     nodeState.cwd = nodeSpec.resolvedCwd;
     if (!keepWorktree) {
       nodeState.worktreePath = undefined;
+      nodeState.worktreeRepoCwd = undefined;
       nodeState.branch = undefined;
     }
     state.nodes[nodeSpec.id] = nodeState;
@@ -1652,8 +2130,13 @@ export class DagExecutor {
 
   // -- scheduling -----------------------------------------------------------
 
-  async _executeState(state, { signal, onProgress, failFast, startedAt } = {}) {
+  async _executeState(
+    state,
+    { signal, onProgress, failFast, startedAt, isAsync = false } = {}
+  ) {
     const start = Number.isFinite(startedAt) ? startedAt : this.now();
+    const activeInvocations = new Set();
+    let cleanupWaitDone = false;
     const emit = (event) =>
       this._emit(onProgress, {
         dagId: state.dagId,
@@ -1661,10 +2144,18 @@ export class DagExecutor {
       });
     const controllers = new Set();
     let cancelled = false;
+    let wakeScheduler = () => {};
+    const abortWake = new Promise((resolve) => {
+      wakeScheduler = resolve;
+    });
 
     const abortAll = (reason) => {
       if (cancelled) return;
       cancelled = true;
+      // Defer node-level cancelled checkpoint writes until child cleanup has
+      // been awaited by the main scheduler.
+      state.__cancelling = true;
+      wakeScheduler();
       for (const controller of controllers) {
         try {
           controller.abort(reason);
@@ -1693,8 +2184,22 @@ export class DagExecutor {
       while (true) {
         if (cancelled || signal?.aborted) {
           abortAll(makeAbortError("DAG execution cancelled"));
-          await Promise.allSettled(Array.from(running.values()).map((entry) => entry.promise));
+          state.__cancelling = true;
+          const cleanupDeadline = Date.now() + this.cleanupGraceMs;
+          await this._waitForPromises(
+            Array.from(running.values()).map((entry) => entry.promise),
+            Math.max(0, cleanupDeadline - Date.now())
+          );
           running.clear();
+          // Let child processes/backends observe the abort and finish their own
+          // cleanup before the terminal cancelled checkpoint is written. The
+          // whole phase shares one bounded grace window.
+          await this._waitForInvocationCleanup(
+            activeInvocations,
+            Math.max(0, cleanupDeadline - Date.now())
+          );
+          cleanupWaitDone = true;
+          state.__cancelling = false;
           this._cancelUnfinished(state, "DAG execution cancelled");
           state.cancelled = true;
           this._persist(state);
@@ -1733,6 +2238,8 @@ export class DagExecutor {
                 this._executeNode(state, nodeSpec, {
                   signal: controller.signal,
                   onProgress: emit,
+                  isAsync,
+                  activeInvocations,
                 })
               )
               .catch((err) => this._unexpectedNodeError(state, nodeSpec, err))
@@ -1760,7 +2267,10 @@ export class DagExecutor {
           break;
         }
 
-        await Promise.race(Array.from(running.values()).map((entry) => entry.promise));
+        await Promise.race([
+          ...Array.from(running.values()).map((entry) => entry.promise),
+          abortWake,
+        ]);
 
         if (
           !stopScheduling &&
@@ -1783,6 +2293,12 @@ export class DagExecutor {
       if (signal) signal.removeEventListener("abort", onAbort);
     }
 
+    // External AbortSignal cancellation already awaited cleanup in the loop;
+    // this covers an abort that arrived between scheduler iterations. failFast
+    // is intentionally non-blocking for independent backend turns.
+    if (signal?.aborted && !cleanupWaitDone) {
+      await this._waitForInvocationCleanup(activeInvocations);
+    }
     // Any node still pending/running after the loop is unfinished.
     if (!cancelled) {
       this._applyBlockedState(state);
@@ -1790,6 +2306,7 @@ export class DagExecutor {
     const finalStatus = this._deriveStatus(state);
     state.status = finalStatus;
     state.cancelled = finalStatus === "cancelled";
+    state.__finalized = true;
     const checkpointFile = this._persist(state);
     const totalDurationMs = Math.max(0, this.now() - start);
     const result = this._buildResult(state, { totalDurationMs, checkpointFile });
@@ -1802,14 +2319,41 @@ export class DagExecutor {
     return result;
   }
 
+  _dependencySatisfied(state, depId, seen = new Set()) {
+    if (seen.has(depId)) return true;
+    const dep = state.nodes[depId];
+    if (!dep) return false;
+    if (dep.status === "completed") return true;
+    if (dep.status !== "skipped") return false;
+    // Skipping bridge must not bypass bridge's own non-skipped ancestors:
+    // A -> bridge(skipped) -> B still waits for A.
+    seen.add(depId);
+    return (dep.dependsOn || []).every((ancestorId) =>
+      this._dependencySatisfied(state, ancestorId, seen)
+    );
+  }
+
+  _findBlockingDependency(state, depId, seen = new Set()) {
+    if (seen.has(depId)) return null;
+    const dep = state.nodes[depId];
+    if (!dep) return null;
+    if (TERMINAL_FAILURE_STATUSES.has(dep.status)) return depId;
+    if (dep.status !== "skipped") return null;
+    seen.add(depId);
+    for (const ancestorId of dep.dependsOn || []) {
+      const blocking = this._findBlockingDependency(state, ancestorId, seen);
+      if (blocking) return blocking;
+    }
+    return null;
+  }
+
   _readyNodeIds(state) {
     return (state.topoOrder || []).filter((id) => {
       const node = state.nodes[id];
       if (!node || node.status !== "pending") return false;
-      return (node.dependsOn || []).every((depId) => {
-        const dep = state.nodes[depId];
-        return dep && (dep.status === "completed" || dep.status === "skipped");
-      });
+      return (node.dependsOn || []).every((depId) =>
+        this._dependencySatisfied(state, depId)
+      );
     });
   }
 
@@ -1818,9 +2362,11 @@ export class DagExecutor {
     for (const id of state.topoOrder || Object.keys(state.nodes)) {
       const node = state.nodes[id];
       if (!node || node.status !== "pending") continue;
-      const failingDep = (node.dependsOn || []).find((depId) =>
-        TERMINAL_FAILURE_STATUSES.has(state.nodes[depId]?.status)
-      );
+      let failingDep = null;
+      for (const depId of node.dependsOn || []) {
+        failingDep = this._findBlockingDependency(state, depId);
+        if (failingDep) break;
+      }
       if (!failingDep) continue;
       node.status = "blocked";
       node.reportBeforeFallback = false;
@@ -1973,20 +2519,41 @@ export class DagExecutor {
     let branch = nodeState.branch;
     let cwd;
 
-    const needsWorktree =
-      nodeSpec.kind === "worker" &&
-      (nodeSpec.worktree === true ||
-        (state.spec.autoWorktree === true &&
-          state.concurrentWriteNodeIds.includes(nodeSpec.id)));
+    const concurrentWriteIds = new Set(state.concurrentWriteNodeIds || []);
+    const needsWorktree = willNodeUseWorktree(nodeSpec, state.spec, concurrentWriteIds);
+    const targetRepoCwd = canonicalPath(nodeSpec.resolvedCwd);
 
     if (needsWorktree) {
-      const existing = (state.createdWorktrees || []).find(
-        (entry) => entry.nodeId === nodeSpec.id && typeof entry.worktreePath === "string"
+      const existingCandidates = [
+        {
+          worktreePath: nodeState.worktreePath,
+          worktreeRepoCwd: nodeState.worktreeRepoCwd,
+          branch: nodeState.branch,
+        },
+        ...(state.createdWorktrees || [])
+          .filter((entry) => entry.nodeId === nodeSpec.id)
+          .reverse(),
+      ];
+      const reusable = existingCandidates.find(
+        (entry) =>
+          typeof entry?.worktreePath === "string" &&
+          entry.worktreePath &&
+          fs.existsSync(entry.worktreePath) &&
+          entry.worktreeRepoCwd &&
+          canonicalPath(entry.worktreeRepoCwd) === targetRepoCwd
       );
-      if (existing) {
-        worktreePath = existing.worktreePath;
-        branch = existing.branch;
+      if (reusable) {
+        worktreePath = reusable.worktreePath;
+        branch = reusable.branch;
+        nodeState.worktreeRepoCwd = targetRepoCwd;
       } else {
+        // A stale worktree from a previous cwd/config must never leak into a
+        // fresh repository. Historical state.createdWorktrees entries remain.
+        worktreePath = undefined;
+        branch = undefined;
+        nodeState.worktreePath = undefined;
+        nodeState.worktreeRepoCwd = undefined;
+        nodeState.branch = undefined;
         if (!this.createWorktree) {
           const err = new Error(
             `Node "${nodeSpec.id}" requires a worktree but no createWorktree helper was supplied.`
@@ -2001,11 +2568,16 @@ export class DagExecutor {
           throw err;
         }
         const created = await this.createWorktree({
-          repoCwd: nodeSpec.resolvedCwd,
+          repoCwd: targetRepoCwd,
           name: nodeSpec.worktreeName || nodeSpec.id,
           symlinkDirs: nodeSpec.symlinkDirs ?? state.spec.symlinkDirs,
           copyEnv: nodeSpec.copyEnv !== false,
         });
+        if (state.__finalized || signal?.aborted) {
+          // Never let a late worktree creation overwrite the terminal
+          // cancelled checkpoint after the bounded cleanup grace expired.
+          throw makeAbortError("DAG execution cancelled");
+        }
         if (!created || typeof created.worktreePath !== "string" || !created.worktreePath) {
           const err = new Error(
             `createWorktree for node "${nodeSpec.id}" did not return a worktreePath.`
@@ -2025,7 +2597,8 @@ export class DagExecutor {
           ...(state.createdWorktrees || []),
           {
             nodeId: nodeSpec.id,
-            repoCwd: nodeSpec.resolvedCwd,
+            repoCwd: targetRepoCwd,
+            worktreeRepoCwd: targetRepoCwd,
             worktreePath,
             branch,
             createdAt: this._isoNow(),
@@ -2033,19 +2606,49 @@ export class DagExecutor {
         ];
         this._persist(state);
       }
+      nodeState.worktreePath = worktreePath;
+      nodeState.worktreeRepoCwd = targetRepoCwd;
+      nodeState.branch = branch;
       cwd = worktreePath;
-    } else if (
-      (nodeSpec.kind === "shell" || nodeSpec.kind === "review") &&
-      nodeSpec.cwd === undefined &&
-      (nodeSpec.dependsOn || []).length === 1
-    ) {
-      const upstream = state.nodes[nodeSpec.dependsOn[0]];
-      cwd = upstream?.worktreePath || nodeSpec.resolvedCwd;
     } else {
-      cwd = nodeSpec.resolvedCwd;
+      if (nodeSpec.kind === "worker") {
+        worktreePath = undefined;
+        branch = undefined;
+        nodeState.worktreePath = undefined;
+        nodeState.worktreeRepoCwd = undefined;
+        nodeState.branch = undefined;
+      }
+      if (
+        (nodeSpec.kind === "shell" || nodeSpec.kind === "review") &&
+        nodeSpec.cwd === undefined &&
+        (nodeSpec.dependsOn || []).length > 0
+      ) {
+        const workspaces = new Map();
+        for (const depId of nodeSpec.dependsOn) {
+          const upstream = state.nodes[depId];
+          if (!upstream) continue;
+          const workspace =
+            upstream.effectiveWorkspace ||
+            upstream.worktreePath ||
+            (upstream.status === "skipped" ? undefined : upstream.cwd);
+          if (workspace) workspaces.set(canonicalPath(workspace), workspace);
+        }
+        if (workspaces.size > 1) {
+          throw new Error(
+            `Node "${nodeSpec.id}" fans in dependencies from distinct workspaces (` +
+              `${[...workspaces.values()].join(", ")}) but omits an explicit \`cwd\`. ` +
+              `Run per-worktree verification nodes, or set an explicit integration \`cwd\`.`
+          );
+        }
+        cwd = workspaces.values().next().value || nodeSpec.resolvedCwd;
+      } else {
+        cwd = nodeSpec.resolvedCwd;
+      }
     }
 
     nodeState.cwd = cwd;
+    nodeState.effectiveWorkspace =
+      typeof worktreePath === "string" && worktreePath ? worktreePath : cwd;
     if (worktreePath !== undefined) nodeState.worktreePath = worktreePath;
     if (branch !== undefined) nodeState.branch = branch;
 
@@ -2194,18 +2797,29 @@ export class DagExecutor {
     if (typeof effective.prompt === "string") {
       effective.prompt = interpolateNodeTemplate(effective.prompt, results);
     }
-    if (typeof effective.command === "string") {
-      effective.command = interpolateNodeTemplate(effective.command, results);
+    // Runtime defense-in-depth: validation rejects these shapes, but a caller
+    // can still hand a hand-built spec straight to _effectiveNodeSpec.
+    if (containsNodePlaceholder(effective.command)) {
+      throw new Error(
+        `Shell node "${nodeSpec.id}" cannot interpolate {{nodes.*}} inside \`command\`.`
+      );
     }
     if (Array.isArray(effective.argv)) {
-      effective.argv = effective.argv.map((arg) =>
-        typeof arg === "string" ? interpolateNodeTemplate(arg, results) : arg
+      if (containsNodePlaceholder(effective.argv[0])) {
+        throw new Error(
+          `Shell node "${nodeSpec.id}" cannot interpolate {{nodes.*}} inside \`argv[0]\`.`
+        );
+      }
+      effective.argv = effective.argv.map((arg, index) =>
+        index > 0 && typeof arg === "string"
+          ? interpolateNodeTemplate(arg, results)
+          : arg
       );
     }
     return effective;
   }
 
-  _invokeNode(state, nodeSpec, prep, { signal, onProgress } = {}) {
+  _invokeNode(state, nodeSpec, prep, { signal, onProgress, isAsync = false } = {}) {
     const completedResults = this._completedResults(state);
     const effectiveNode = this._effectiveNodeSpec(nodeSpec, prep, completedResults);
     const dependencies = (nodeSpec.dependsOn || [])
@@ -2219,6 +2833,7 @@ export class DagExecutor {
       originalNode: nodeSpec,
       state,
       cwd: prep.cwd,
+      effectiveWorkspace: prep.worktreePath || prep.cwd,
       worktreePath: prep.worktreePath,
       branch: prep.branch,
       backend: prep.backend,
@@ -2228,6 +2843,7 @@ export class DagExecutor {
       recommendation: prep.recommendation,
       permissionPolicy: nodeSpec.permissionPolicy,
       attempt: state.nodes[nodeSpec.id]?.attempts || 1,
+      isAsync: isAsync === true,
       signal,
       now: this.now,
       results: completedResults,
@@ -2342,9 +2958,19 @@ export class DagExecutor {
         : typeof raw.consistencyWarning === "string"
           ? truncateText(raw.consistencyWarning, 1000)
           : undefined;
+    const verdictParseWarning =
+      typeof raw.verdictParseWarning === "string"
+        ? truncateText(raw.verdictParseWarning, 1000)
+        : typeof raw.parseWarning === "string"
+          ? truncateText(raw.parseWarning, 1000)
+          : undefined;
 
     const diffStat = raw.diffStat ?? raw.scopeAudit?.diffStat;
-    const scopeViolationsRaw = raw.scopeViolations ?? raw.scopeAudit?.violations;
+    const auditViolations = raw.scopeAudit?.violations;
+    const scopeViolationsRaw =
+      Array.isArray(auditViolations) && auditViolations.length > 0
+        ? auditViolations
+        : raw.scopeViolations ?? auditViolations;
     const scopeViolations = Array.isArray(scopeViolationsRaw)
       ? scopeViolationsRaw.slice(0, 40)
       : scopeViolationsRaw;
@@ -2352,9 +2978,16 @@ export class DagExecutor {
     const resultBackend =
       rawBackend && rawBackend !== "auto" ? rawBackend : prep.backend;
 
+    const effectiveWorkspace =
+      prep.worktreePath ||
+      prep.cwd ||
+      (typeof raw.effectiveWorkspace === "string" && raw.effectiveWorkspace) ||
+      (typeof raw.worktreePath === "string" && raw.worktreePath);
+
     return {
       summary: truncateText(summarySource, SUMMARY_LIMIT),
       ...(outputFile ? { outputFile } : {}),
+      ...(effectiveWorkspace ? { effectiveWorkspace } : {}),
       ...(Number.isInteger(raw.exitCode) ? { exitCode: raw.exitCode } : {}),
       ...(resultBackend ? { backend: resultBackend } : {}),
       ...(raw.model || prep.model ? { model: raw.model || prep.model } : {}),
@@ -2367,6 +3000,11 @@ export class DagExecutor {
       ...(findings ? { findings } : {}),
       ...(evidenceWarnings ? { verdictEvidenceWarnings: evidenceWarnings } : {}),
       ...(consistencyWarning ? { verdictConsistencyWarning: consistencyWarning } : {}),
+      ...(verdictParseWarning ? { verdictParseWarning } : {}),
+      ...(raw.outputPartial === true ? { outputPartial: true } : {}),
+      ...(Number.isInteger(raw.droppedChars) && raw.droppedChars > 0
+        ? { droppedChars: raw.droppedChars }
+        : {}),
       ...(typeof raw.outputTail === "string"
         ? { outputTail: truncateText(raw.outputTail, 30 * OUTPUT_TAIL_LINE_CHARS) }
         : {}),
@@ -2390,6 +3028,7 @@ export class DagExecutor {
   }
 
   _completeNode(state, nodeSpec, nodeState, normalized) {
+    if (state.__finalized) return;
     this._applyNormalized(nodeState, normalized);
     nodeState.status = "completed";
     nodeState.reportBeforeFallback = false;
@@ -2408,6 +3047,7 @@ export class DagExecutor {
   }
 
   _failNode(state, nodeSpec, nodeState, { info, errorTail, normalized, errorKind } = {}) {
+    if (state.__finalized) return;
     this._applyNormalized(nodeState, normalized);
     nodeState.status = "failed";
     nodeState.reportBeforeFallback = false;
@@ -2448,8 +3088,16 @@ export class DagExecutor {
   }
 
   _pauseNode(state, nodeSpec, nodeState, { info, errorTail, normalized } = {}) {
+    if (state.__finalized) return;
     this._applyNormalized(nodeState, normalized);
     nodeState.status = "paused_quota";
+    nodeState.resolvedBackend =
+      nodeState.backend && nodeState.backend !== "auto"
+        ? nodeState.backend
+        : info?.backend && info.backend !== "auto"
+          ? info.backend
+          : undefined;
+    nodeState.resolvedModel = nodeState.model;
     const merged = {
       ...(info && typeof info === "object" ? info : {}),
       errorKind: info?.errorKind || "quota_exhausted",
@@ -2492,7 +3140,9 @@ export class DagExecutor {
       message: reason || "DAG execution cancelled.",
     });
     this._finishTiming(nodeState);
-    this._persist(state);
+    // During an executor-level cancellation the terminal checkpoint is written
+    // only after bounded child cleanup settles.
+    if (!state.__cancelling && !state.__finalized) this._persist(state);
     this._emit(state.__onProgress, {
       dagId: state.dagId,
       type: "node_cancelled",
@@ -2502,8 +3152,37 @@ export class DagExecutor {
     });
   }
 
-  async _invokeWithAbort(invoke, signal) {
+  async _waitForPromises(promises, timeoutMs = this.cleanupGraceMs) {
+    const pending = Array.from(promises || []).filter(
+      (promise) => promise && typeof promise.then === "function"
+    );
+    if (pending.length === 0) return true;
+    if (timeoutMs <= 0) return false;
+    let timer = null;
+    const allSettled = Promise.allSettled(pending).then(() => true);
+    const bounded = new Promise((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+    });
+    try {
+      return await Promise.race([allSettled, bounded]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async _waitForInvocationCleanup(activeInvocations, timeoutMs = this.cleanupGraceMs) {
+    if (!activeInvocations || activeInvocations.size === 0) return true;
+    const settled = await this._waitForPromises(activeInvocations, timeoutMs);
+    return settled && activeInvocations.size === 0;
+  }
+
+  async _invokeWithAbort(invoke, signal, activeInvocations = null) {
     const promise = Promise.resolve().then(invoke);
+    if (activeInvocations) {
+      activeInvocations.add(promise);
+      const remove = () => activeInvocations.delete(promise);
+      promise.then(remove, remove);
+    }
     if (!signal) return promise;
     if (signal.aborted) {
       promise.catch(() => {});
@@ -2535,9 +3214,13 @@ export class DagExecutor {
     });
   }
 
-  async _executeNode(state, nodeSpec, { signal, onProgress } = {}) {
+  async _executeNode(
+    state,
+    nodeSpec,
+    { signal, onProgress, isAsync = false, activeInvocations = null } = {}
+  ) {
     const nodeState = state.nodes[nodeSpec.id];
-    if (!nodeState) return;
+    if (!nodeState || state.__finalized) return;
     // Keep a state-local progress reference for the completion/pause helpers.
     state.__onProgress = onProgress;
 
@@ -2618,8 +3301,10 @@ export class DagExecutor {
             this._invokeNode(state, nodeSpec, prep, {
               signal,
               onProgress,
+              isAsync,
             }),
-          signal
+          signal,
+          activeInvocations
         );
       } catch (err) {
         if (signal?.aborted || isAbortError(err, signal)) {
@@ -2667,25 +3352,45 @@ export class DagExecutor {
         });
         return;
       }
-      if (nodeSpec.kind === "review" && normalized.verdict === "REJECTED") {
-        this._failNode(state, nodeSpec, nodeState, {
-          info: {
-            errorKind: "review_rejected",
-            backend: normalized.backend || prep.backend,
-            retryable: false,
-            reportBeforeFallback: false,
-            message:
-              normalized.summary ||
-              `Review node "${nodeSpec.id}" rejected the upstream work.`,
-          },
-          errorTail: normalized.summary,
-          normalized: {
-            ...normalized,
-            findings: normalized.findings || [],
-          },
-          errorKind: "review_rejected",
-        });
-        return;
+      if (nodeSpec.kind === "review") {
+        const parsedVerdict =
+          rawResult?.parsedVerdict && typeof rawResult.parsedVerdict === "object"
+            ? rawResult.parsedVerdict
+            : rawResult?.verdict && typeof rawResult.verdict === "object"
+              ? rawResult.verdict
+              : undefined;
+        const parseWarning =
+          typeof rawResult?.verdictParseWarning === "string"
+            ? rawResult.verdictParseWarning
+            : typeof rawResult?.parseWarning === "string"
+              ? rawResult.parseWarning
+              : undefined;
+        if (parsedVerdict?.verdict !== "ACCEPTED" || parseWarning !== undefined) {
+          const rejected = parsedVerdict?.verdict === "REJECTED";
+          const message =
+            parseWarning ||
+            normalized.summary ||
+            (rejected
+              ? `Review node "${nodeSpec.id}" rejected the upstream work.`
+              : `Review node "${nodeSpec.id}" did not return a parsed ACCEPTED verdict.`);
+          this._failNode(state, nodeSpec, nodeState, {
+            info: {
+              errorKind: rejected ? "review_rejected" : "review_verdict_invalid",
+              backend: normalized.backend || prep.backend,
+              retryable: false,
+              reportBeforeFallback: false,
+              message,
+            },
+            errorTail: parseWarning || normalized.outputTail || normalized.summary || message,
+            normalized: {
+              ...normalized,
+              ...(parseWarning ? { verdictParseWarning: truncateText(parseWarning, 1000) } : {}),
+              findings: normalized.findings || [],
+            },
+            errorKind: rejected ? "review_rejected" : "review_verdict_invalid",
+          });
+          return;
+        }
       }
       if (failure?.error) {
         const info =
@@ -2717,12 +3422,40 @@ export class DagExecutor {
         return;
       }
 
+      const scopeViolations = normalized.scopeViolations;
+      const scopeViolationCount = Array.isArray(scopeViolations)
+        ? scopeViolations.length
+        : typeof scopeViolations === "string"
+          ? (scopeViolations.trim() ? 1 : 0)
+          : scopeViolations && typeof scopeViolations === "object"
+            ? Object.keys(scopeViolations).length
+            : 0;
+      if (nodeSpec.kind === "worker" && scopeViolationCount > 0) {
+        const message =
+          `Worker node "${nodeSpec.id}" changed files outside its allowed scope ` +
+          `(${scopeViolationCount} violation(s)).`;
+        this._failNode(state, nodeSpec, nodeState, {
+          info: {
+            errorKind: "scope_violation",
+            backend: normalized.backend || prep.backend,
+            retryable: false,
+            reportBeforeFallback: false,
+            message,
+          },
+          errorTail: message,
+          normalized,
+          errorKind: "scope_violation",
+        });
+        return;
+      }
+
       this._completeNode(state, nodeSpec, nodeState, normalized);
       return;
     }
   }
 
   _unexpectedNodeError(state, nodeSpec, err) {
+    if (state.__finalized) return;
     const nodeState = state.nodes[nodeSpec.id];
     if (!nodeState) return;
     if (isAbortError(err, undefined)) {
@@ -2750,6 +3483,10 @@ export class DagExecutor {
     };
     if (nodeState.backend !== undefined) view.backend = nodeState.backend;
     if (nodeState.model !== undefined) view.model = nodeState.model;
+    if (nodeState.effectiveWorkspace !== undefined) {
+      view.effectiveWorkspace = nodeState.effectiveWorkspace;
+    }
+    if (nodeState.sameFamilyFallback === true) view.sameFamilyFallback = true;
     if (nodeState.poolId !== undefined) view.poolId = nodeState.poolId;
     if (nodeState.worktreePath !== undefined) view.worktreePath = nodeState.worktreePath;
     if (nodeState.branch !== undefined) view.branch = nodeState.branch;
@@ -2766,6 +3503,9 @@ export class DagExecutor {
     if (nodeState.verdictConsistencyWarning !== undefined) {
       view.verdictConsistencyWarning = nodeState.verdictConsistencyWarning;
     }
+    if (nodeState.verdictParseWarning !== undefined) {
+      view.verdictParseWarning = nodeState.verdictParseWarning;
+    }
     if (nodeState.findings !== undefined) view.findings = nodeState.findings;
     if (nodeState.exitCode !== undefined) view.exitCode = nodeState.exitCode;
     if (nodeState.summary !== undefined) view.summary = nodeState.summary;
@@ -2773,6 +3513,8 @@ export class DagExecutor {
     if (nodeState.errorTail !== undefined) view.errorTail = nodeState.errorTail;
     if (nodeState.outputFile !== undefined) view.outputFile = nodeState.outputFile;
     if (nodeState.truncated !== undefined) view.truncated = nodeState.truncated;
+    if (nodeState.outputPartial === true) view.outputPartial = true;
+    if (nodeState.droppedChars !== undefined) view.droppedChars = nodeState.droppedChars;
     if (nodeState.errorInfo !== undefined) view.errorInfo = nodeState.errorInfo;
     if (nodeState.reportBeforeFallback === true) view.reportBeforeFallback = true;
     return view;

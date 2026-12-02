@@ -89,16 +89,17 @@ const run = await dag_run({
   nodes: [
     { id: "api", kind: "worker", backend: "dsh", taskType: "feature",
       prompt: "实现 API 幂等修复", allowedPaths: ["src/api/**"] },
+    // 每条并行 worktree 都在自己的 workspace 内做确定性校验。
+    { id: "api-test", kind: "shell", dependsOn: ["api"], argv: ["npm", "test"] },
     { id: "ui", kind: "worker", backend: "zcode", taskType: "feature",
       prompt: "实现设置页交互", allowedPaths: ["src/ui/**"] },
-    { id: "verify", kind: "shell", dependsOn: ["api", "ui"],
-      argv: ["npm", "test"] },
-    { id: "review", kind: "review", dependsOn: ["verify"],
-      prompt: "独立复查这轮改动：{{nodes.verify.summary}}" }
+    { id: "ui-test", kind: "shell", dependsOn: ["ui"], argv: ["npm", "test"] }
   ]
 });
 // 长任务默认 async: true，用返回的 waitCommand / job_status 等完成。
 ```
+
+> 不要把两个独立 worktree 直接扇入同一个未合并的 base checkout `shell` / `review`。各 worktree 的验证节点要留在各自链路里；如果确实要先合并再集成验证，必须给扇入节点显式 `cwd`，否则 `validateDagSpec` 会直接拒绝。`worker -> shell -> review` 的单 workspace 链路会自动继承同一个 `effectiveWorkspace`。
 
 **失败后就地重规划，不要从头再跑**：
 
