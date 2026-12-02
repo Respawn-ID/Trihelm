@@ -364,7 +364,15 @@ function sanitizeTaskRecord(raw, fallbackTaskId, now) {
     authorPoolId: null,
     authorTaskType: null,
     pendingRejection: false,
+    // `lastOutcomeWasEnvError` is kept as a backwards-compatible mirror. The
+    // implementation-only flag is authoritative because review turns must never
+    // erase an earlier implementation outage marker.
     lastOutcomeWasEnvError: false,
+    lastImplOutcomeWasEnvError: false,
+    // End-to-end duration evidence is valid only when every contributing
+    // implementation turn reported a finite, non-negative duration.
+    implDurationValid: true,
+    implDurationHasInvalid: false,
     createdAt: new Date(now).toISOString(),
     updatedAt: new Date(now).toISOString(),
   };
@@ -387,9 +395,6 @@ function sanitizeTaskRecord(raw, fallbackTaskId, now) {
   task.authorPoolId = typeof raw.authorPoolId === "string" ? raw.authorPoolId : null;
   task.authorTaskType = typeof raw.authorTaskType === "string" ? raw.authorTaskType : null;
   task.pendingRejection = normalizePendingRejection(raw.pendingRejection, task);
-  // Set by the previous turn so a retry after an environment/quota/auth/cancel
-  // failure can never be mistaken for a controller-driven rework.
-  task.lastOutcomeWasEnvError = raw.lastOutcomeWasEnvError === true;
   // Legacy records did not separate implementation turns from review turns.
   // Conservative migration: a review-only record (or one whose attempts are
   // fully explained by verdict rejections) starts at zero implementation
@@ -403,6 +408,37 @@ function sanitizeTaskRecord(raw, fallbackTaskId, now) {
       (task.verdictRejections > 0 && task.attempts <= task.verdictRejections);
     task.implAttempts = legacyReviewOnly ? 0 : task.attempts;
   }
+  // A single invalid contributing duration permanently poisons the end-to-end
+  // accumulator for evidence purposes. Legacy records without the flag are
+  // treated as valid unless they explicitly recorded an invalid contribution.
+  task.implDurationHasInvalid = raw.implDurationHasInvalid === true;
+  task.implDurationValid = hasOwn(raw, "implDurationValid")
+    ? raw.implDurationValid !== false
+    : !task.implDurationHasInvalid;
+  // Set by the previous implementation turn so a retry after an
+  // environment/quota/auth/cancel failure can never be mistaken for a
+  // controller-driven rework. Review turns never update this marker.
+  const recordedImplOutcome =
+    typeof raw.lastImplOutcomeWasEnvError === "boolean"
+      ? raw.lastImplOutcomeWasEnvError
+      : typeof raw.lastOutcomeWasEnvError === "boolean"
+        ? raw.lastOutcomeWasEnvError
+        : null;
+  if (recordedImplOutcome != null) {
+    task.lastImplOutcomeWasEnvError = recordedImplOutcome;
+  } else {
+    const legacyStatus = typeof raw.lastStatus === "string" ? raw.lastStatus : null;
+    const legacyStatusWasEnvError =
+      legacyStatus != null && NON_LOOP_ERROR_KINDS.has(legacyStatus);
+    // v2/v3 records predate the split between review and implementation
+    // outcomes. When a task already had implementation attempts but never
+    // stored the outcome, it is ambiguous at best, so suppress the first
+    // post-upgrade retry's direct-rework attribution instead of guessing.
+    task.lastImplOutcomeWasEnvError =
+      legacyStatusWasEnvError || task.implAttempts > 0;
+  }
+  // Keep the legacy field readable and in sync for older consumers.
+  task.lastOutcomeWasEnvError = task.lastImplOutcomeWasEnvError;
   task.createdAt =
     typeof raw.createdAt === "string" && raw.createdAt
       ? raw.createdAt
@@ -768,10 +804,24 @@ export class TelemetryStore {
     if (Number.isFinite(outTok) && outTok > 0) bucket.outputTokens += outTok;
     // Only genuinely reported positive tokens count. A missing `usage` object
     // (for example DSH ACP) leaves the routing token EMA untouched instead of
-    // recording a bogus 0-token observation.
-    const totalReportedTokens =
+    // recording a bogus 0-token observation. Some backends only expose a
+    // total, so fall back to a validated positive `total_tokens`/`totalTokens`
+    // when no input/output breakdown is available.
+    let totalReportedTokens =
       (Number.isFinite(inTok) && inTok > 0 ? inTok : 0) +
       (Number.isFinite(outTok) && outTok > 0 ? outTok : 0);
+    if (totalReportedTokens === 0) {
+      for (const rawTotal of [usage?.total_tokens, usage?.totalTokens]) {
+        const parsedTotal =
+          typeof rawTotal === "number" || typeof rawTotal === "string"
+            ? Number(rawTotal)
+            : NaN;
+        if (Number.isFinite(parsedTotal) && parsedTotal > 0) {
+          totalReportedTokens = parsedTotal;
+          break;
+        }
+      }
+    }
 
     // A backend may report a stop even when the transport call itself
     // resolved. Never let that masquerade as a clean routing success or as
@@ -908,8 +958,15 @@ export class TelemetryStore {
       // End-to-end implementation duration: every non-review turn that was
       // not an environment/quota/auth/cancel failure contributes, including
       // scope-violating rework turns (they really did spend wall-clock time).
-      if (!isReviewTurn && hasValidDuration && !environmentFailure) {
-        task.implDurationMs += dur;
+      // Invalid durations are never accumulated and permanently mark the
+      // accumulator as unusable for effective-duration evidence.
+      if (!isReviewTurn && !environmentFailure) {
+        if (hasValidDuration) {
+          task.implDurationMs += dur;
+        } else {
+          task.implDurationHasInvalid = true;
+          task.implDurationValid = false;
+        }
       }
 
       const pending = pendingRejectionOf(task);
@@ -939,6 +996,7 @@ export class TelemetryStore {
         task.implAttempts > 1 &&
         typeof task.authorPoolId === "string" &&
         task.authorPoolId &&
+        task.lastImplOutcomeWasEnvError !== true &&
         task.lastOutcomeWasEnvError !== true
       ) {
         // Controller-driven rework: the controller asked the same task to run
@@ -971,19 +1029,18 @@ export class TelemetryStore {
         task.authorTaskType = taskType;
 
         // Attribute the observed end-to-end task duration to the pool that
-        // actually completed the work. Token cost is only recorded when a
-        // backend genuinely reported positive usage; DSH ACP and other
-        // non-reporting backends must never be treated as free (0 tokens).
+        // actually completed the work. A sample is recorded only when the
+        // current turn's duration is valid AND every contributing duration on
+        // the task was valid, so `-1`/`NaN` never inflate the evidence count.
         mutateRoutingEntry(state, taskType, poolId, now, halfLifeMs, (entry) => {
-          updateNullableEma(
-            entry,
-            task.implDurationMs,
-            "avgEffectiveDurationMs",
-            "effectiveDurationSamples",
-            emaAlpha
-          );
-          if (totalReportedTokens > 0) {
-            updateNullableEma(entry, totalReportedTokens, "avgTokens", "tokenSamples", emaAlpha);
+          if (hasValidDuration && task.implDurationValid !== false) {
+            updateNullableEma(
+              entry,
+              task.implDurationMs,
+              "avgEffectiveDurationMs",
+              "effectiveDurationSamples",
+              emaAlpha
+            );
           }
         });
       }
@@ -1031,10 +1088,14 @@ export class TelemetryStore {
         : verdictValue
           ? `verdict_${verdictValue.toLowerCase()}`
           : "completed";
-      // Remember whether THIS turn failed for an environment-shaped reason.
-      // The next turn can then distinguish "the controller asked for rework"
-      // from "we are merely retrying an outage".
-      task.lastOutcomeWasEnvError = Boolean(environmentFailure);
+      // Remember whether the last IMPLEMENTATION turn failed for an
+      // environment-shaped reason. Review turns must never overwrite this:
+      // a clean ACCEPTED review after an auth error does not make the follow-up
+      // implementation retry a controller-driven rework.
+      if (!isReviewTurn) {
+        task.lastImplOutcomeWasEnvError = Boolean(environmentFailure);
+        task.lastOutcomeWasEnvError = task.lastImplOutcomeWasEnvError;
+      }
       task.updatedAt = new Date(now).toISOString();
       state.tasks[rawTaskId] = task;
 
@@ -1046,6 +1107,22 @@ export class TelemetryStore {
         verdictRejections: task.verdictRejections,
         lastStatus: task.lastStatus,
       };
+    }
+
+    // Token cost evidence belongs to the worker pool itself, independent of
+    // task grouping. Standalone dsh_run/zcode_run calls without a taskId must
+    // still feed avgTokens/tokenSamples. Missing/zero usage never records a
+    // bogus zero-token sample.
+    if (
+      !isReviewTurn &&
+      isWorkerPool &&
+      effectiveOk &&
+      !scopeViolated &&
+      totalReportedTokens > 0
+    ) {
+      mutateRoutingEntry(state, taskType, poolId, now, halfLifeMs, (entry) => {
+        updateNullableEma(entry, totalReportedTokens, "avgTokens", "tokenSamples", emaAlpha);
+      });
     }
 
     // Programmatic loop detection (tracks execution error streaks and verdict rejection streaks
