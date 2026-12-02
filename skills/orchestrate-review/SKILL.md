@@ -7,16 +7,19 @@ description: >-
   Sol): pre-flight complexity triage (L0/L1A/L1B/L2), dual-pool parallel fan-out,
   2-failure escalation, brief contracts with path ownership guardrails, Git
   worktree parallelization, 30-min async job tracking, deterministic checks,
-  and fresh-context structured Verdict cross-verification.
+  adaptive routing telemetry (`taskType`), evidence-checked fresh-context
+  structured Verdict cross-verification, and verify-before-rework triage.
 ---
 
-# 主控自主路由、多模型协作与验收规范（Trihelm v1.6.0）
+# 主控自主路由、多模型协作与验收规范（Trihelm v1.7.0）
 
 Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派单、Worktree 隔离与串行合并、失败升级、确定性检查与独立复查）**，统筹本机 **DeepSeek Harness（`dsh` 3 槽并发池）**、**ZCode（`zcode_run`，`zcode app-server --stdio` 3 槽并发池，优先使用 GLM 路由组如 `group/glm` / 1M 上下文 GLM 模型）**、**Codex CLI（`GPT-6.2 Astra` / `GPT-6.2 Sol`）** 以及 **Antigravity 本体模型（Gemini 4 Neon / 内建 Claude Opus 5.5）**。
 
 > **自主触发原则**：无需等用户点名具体后端，收到任务后直接按下方路由决策树自主分派，并在外派前用**一句话简报路由理由**；若用户明确指定模型或要求“你自己直接写”，立即服从用户覆盖。
 
 > **v1.6.0 内部统一**：DSH 与 ZCode 现在共用 `server/lib/worker-pool.mjs` 这一套并发池底座——stdio 管道断开时不会把进程带崩、同一会话的续接会排队执行、等待中的任务交接不会丢失、结束时能干净退出并释放资源。`orchestrator_status` 会同时检查 Codex CLI、DSH ACP 和 ZCode app-server 的连通状态，启动排查更快。
+
+> **v1.7.0 新增**：`orchestrator_status` 会按任务类型给出路由建议（Thompson Sampling 探索/利用 + 14 天衰减），派单时带上 `taskType` 统计才准；复查结果新增 `confidence` 和 `trigger_path`，服务端还会拿仓库里的真实文件和行号核对，对不上就在 `verdictEvidenceWarnings` 里提醒——返工前先核实，别为复查方看错的问题白改一轮。
 
 ---
 
@@ -39,6 +42,17 @@ Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派
 1. **大上下文 / 整仓任务**（涉及文件多、跨模块阅读量大，或需要 1M 上下文做汇总、统一重构）→ 优先 **`zcode_run`**，走 1M 上下文 GLM 路由组（如 `group/glm`）或本机已配置的 ZCode 默认模型。
 2. **常规多文件改动 / 修 Bug / 补单测** → 挑当前**空闲且健康**的那个 L1A 池；正在冷却、或 `busyWorkers >= maxConcurrency`（该池 worker 全在忙，两个池均支持 1–6 路并发）的池直接跳过。两边都空闲时，常规聚焦改动**默认 `dsh_run`**；用户偏好 GLM 或上下文偏大时改走 **`zcode_run`**。
 3. **2～4 条独立轨道** → 每条轨道单独 `worktree_create`，然后**同时**分给 `dsh_run` 和 `zcode_run` 并行跑，不要把所有活堆在同一个池子里。
+
+### 自适应路由统计与 `taskType`（v1.7.0）
+
+`orchestrator_status` 新增 `routing` 概览：按任务类型分别记录各池子最近的表现，用 Thompson Sampling 在**探索（explore，换个池子试试）**和**利用（exploit，继续用表现更好的那个）**之间做权衡，并按 14 天衰减让旧结果逐渐变轻。每个任务类型会标出当前处在哪个阶段：
+
+- `cold_start`：样本太少，先按上面的任务形态规则自己选；
+- `warming`：已经有倾向，可以参考建议，但仍要结合池子是否空闲、是否健康来判断；
+- `confident`：样本足够，直接按建议走；
+- 建议的池子不可用时**回退（fallback）**到其他健康且空闲的池子，不要硬等。
+
+派单时请带上 `taskType`：`feature`（新功能）、`bugfix`（修 Bug）、`test`（补测试）、`refactor`（重构）、`large_context`（整仓/大上下文）、`review`（只读复查）。同一任务线复用同一个 `taskId`，不同 `taskId` 分开记账——这样某个任务碰到额度不足/限流，只会进冷却和配额统计，不会被算成这个池子“能力不行”；复查方提出的问题也要等主控核实后才计数，没被证实的误报不会拉低任何池子的评分。
 
 ---
 
@@ -74,6 +88,7 @@ Report: 列出改动文件、实际执行命令的最后 10-20 行输出；凡�
 const job = await zcode_run({
   cwd: worktreePath,
   taskId: "api-idempotency-fix",
+  taskType: "bugfix",            // feature / bugfix / test / refactor / large_context / review
   acceptance: "重复请求返回同一结果，原有单测全绿",
   prompt: "按上面四段契约修复幂等键冲突，并补 3 条单测。",
   allowedPaths: ["src/api/**", "test/api/**"],
@@ -140,7 +155,7 @@ await zcode_close({ sessionId });
      - 用后台 `run_command` 启动该命令（`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 600`）然后直接结束本轮挂起等待；
      - 任务落盘进入终态后 `wait-job.mjs` 在 **100ms 内退出**，Antigravity 自动收到完成唤醒通知，再调用 `job_status(jobId, waitSeconds: 0)` 取完整结果（自带 MCP 进程存活保护，不会死等）。
   2. **大输出自动瘦身与报错优先摘录**：超长响应（默认 >16,000 字符）会自动落盘到 `outputFile` 并附上总行数 `outputTotalLines`，同时从省略段落中优先摘出关键报错行；`codex_run` 冗长的成功命令轨迹也会自动合并统计（失败命令原样保留）。主控按需用自带 `read_file(outputFile, StartLine, EndLine)` 分段查看细节。
-  3. **运维与观测**：方向跑偏或用户喊停时调用 `job_cancel(jobId)` 精准中止；`job_list()` 查看任务；`orchestrator_status()` 查看连通性、并发池、**跨窗口共享的 `telemetry.activeCooldowns`（分时长冷却）、返工统计、活跃循环警告及当日各模型调用频次/token 统计**。
+  3. **运维与观测**：方向跑偏或用户喊停时调用 `job_cancel(jobId)` 精准中止；`job_list()` 查看任务；`orchestrator_status()` 查看连通性、并发池、**自适应路由建议 `routing`（含各 `taskType` 的探索/利用阶段）**、**跨窗口共享的 `telemetry.activeCooldowns`（分时长冷却）、返工统计、活跃循环警告及当日各模型调用频次/token 统计**。
 
 ---
 
@@ -164,7 +179,16 @@ await zcode_close({ sessionId });
      | **Codex Sol** | **DSH** 或 **ZCode** (`verdictMode: true`) | 仅极端安全/并发核心才动用 **Astra** (`read-only`) |
 
      常规及重要改动优先 **Codex Sol**（`codex_run(model: "gpt-6.2-sol", verdictMode: true)`，日常 `medium` / 高风险 `high`，或 `codex_review`）；极高风险核心改动再按上表换更强的另一个模型复查。
-4. **交付或返工（汇报一律说人话）**：向用户汇报进度、报错和最终结果时直接说人话，不堆“门控/门禁/断言/爆炸半径/异构裁决”这类黑话，讲清楚改了什么、跑没跑通、有没有问题即可；`REJECTED` 则复用原实现方 `sessionId`/`threadId` 附带问题清单返工。
+4. **返工前先核实证据（verify-before-rework）**：复查结果里每条问题都带 `confidence`（`high`/`medium`/`low`）和 `trigger_path`（具体调用路径、触发条件或最小复现）。服务端会拿文件路径和行号去仓库里核对，对不上就在 `evidenceWarnings`（任务结果里的 `verdictEvidenceWarnings`）中列出原因，同时完整保留原始结论：
+   - 文件不存在、指向目录、路径越出工作目录、行号超过文件长度、行范围倒着写；
+   - 高危问题却标了 `confidence: "low"`，或者根本没有 `trigger_path`。
+
+   收到 `REJECTED` 后按这个顺序处理：
+   - 先看 `verdictEvidenceWarnings` 和每条阻断问题的 `trigger_path`，能对上真实代码再安排返工；
+   - 并发、状态机、逻辑类的争议，主控先在源码里核实，或跑一个最小复现确认；确认是复查方误报就直接忽略，不要为了让不存在的 bug 消失而让 worker 改本来正确的代码；
+   - 纯风格、命名、个人偏好类建议只会是 `low`，不阻断 `ACCEPTED`，不用为它返工；
+   - `evidenceWarnings` 既不是“代码一定有问题”的结论，也不是可以随手丢掉的噪音：核实后要么带着证据返工，要么记录成误报。
+5. **交付或返工（汇报一律说人话）**：向用户汇报进度、报错和最终结果时直接说人话，不堆“门控/门禁/断言/爆炸半径/异构裁决”这类黑话，讲清楚改了什么、跑没跑通、有没有问题即可；`REJECTED` 则复用原实现方 `sessionId`/`threadId` 附带核实过的问题清单返工。
 
 ### 2. 多模块真并行写模式（Git Worktree + DSH / ZCode 双并发池）
 当任务可清晰拆分为 2～4 个互不重叠的独立模块（如 `@api`、`@ui`、`@tests`、`@docs`）时：
