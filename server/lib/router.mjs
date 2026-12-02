@@ -48,17 +48,34 @@ const PREFERENCE_SET = new Set(VALID_PREFERENCES);
  * default; `strict` surfaces a typed error at the MCP boundary instead.
  */
 export function normalizePreference(raw, { strict = false } = {}) {
-  if (raw === undefined || raw === null) return "balanced";
+  // Omitted keeps the backwards-compatible default; an explicit `null` under
+  // strict mode is a caller bug and must fail fast instead of silently
+  // degrading to `balanced`.
+  if (raw === undefined) return "balanced";
+  if (raw === null) {
+    if (strict) {
+      throw new Error(
+        `Invalid preference: null. Expected one of: ${VALID_PREFERENCES.join(", ")}`
+      );
+    }
+    return "balanced";
+  }
   if (typeof raw === "string") {
     const normalized = raw.trim().toLowerCase();
     if (PREFERENCE_SET.has(normalized)) return normalized;
-    if (strict) throw new Error(`Invalid preference: ${raw}`);
+    if (strict) {
+      throw new Error(
+        `Invalid preference: ${raw}. Expected one of: ${VALID_PREFERENCES.join(", ")}`
+      );
+    }
     return "balanced";
   }
   if (strict) {
     const label =
       typeof raw === "number" || typeof raw === "boolean" ? String(raw) : typeof raw;
-    throw new Error(`Invalid preference: ${label}`);
+    throw new Error(
+      `Invalid preference: ${label}. Expected one of: ${VALID_PREFERENCES.join(", ")}`
+    );
   }
   return "balanced";
 }
@@ -534,6 +551,7 @@ function buildCandidates({
       // Private scoring scratch fields, removed after the composite is built.
       _durationMs: durationEvidence.durationMs,
       _speedSamples: durationEvidence.samples,
+      _rawEffectiveSamples: effectiveSamples,
       _tokenAverage: tokenEvidence.avgTokens,
       _tokenSamples: tokenEvidence.samples,
       _costWeight: costWeight,
@@ -545,24 +563,28 @@ function buildCandidates({
 
   // -------------------------------------------------------------------
   // Dimension 2 · effective speed. A pool needs at least three duration
-  // observations before it can be rewarded or punished for speed; a single
-  // measured pool would make the geometric-mean reference meaningless.
+  // observations and at least three UNROUNDED effective quality samples before
+  // it can be rewarded or punished for speed. The display-rounded
+  // `effectiveSamples` must never gate scoring: 2.9999 rounds to 3 but is not
+  // three observations. The reference is computed only across eligible
+  // measured candidates; if fewer than two are eligible, every candidate stays
+  // neutral instead of borrowing an unavailable peer's duration.
   // -------------------------------------------------------------------
   const measured = candidates.filter(
     (candidate) =>
       candidate._speedSamples >= COLD_START_MIN_DURATION_SAMPLES &&
-      candidate.effectiveSamples >= COLD_START_MIN_DURATION_SAMPLES &&
+      Number.isFinite(candidate._rawEffectiveSamples) &&
+      candidate._rawEffectiveSamples >= COLD_START_MIN_DURATION_SAMPLES &&
       Number.isFinite(candidate._durationMs) &&
       candidate._durationMs > 0
   );
   const eligibleMeasured = measured.filter((candidate) => candidate.eligible);
-  const speedReferenceSet = eligibleMeasured.length >= 2 ? eligibleMeasured : measured;
   const speedReference =
-    speedReferenceSet.length >= 2
-      ? geometricMean(speedReferenceSet.map((candidate) => candidate._durationMs))
+    eligibleMeasured.length >= 2
+      ? geometricMean(eligibleMeasured.map((candidate) => candidate._durationMs))
       : null;
   if (speedReference != null) {
-    for (const candidate of speedReferenceSet) {
+    for (const candidate of eligibleMeasured) {
       candidate._speed = 1 / (1 + Math.pow(candidate._durationMs / speedReference, 1.5));
     }
   }
@@ -587,8 +609,12 @@ function buildCandidates({
     ? geometricMean(costReferenceSet.map((candidate) => candidate._tokenAverage))
     : null;
   const useTokenCost = allTokensReported && tokenReference != null;
+  // Work entirely in log space. Multiplying huge-but-finite weights (for
+  // example 1.7e308) by budget pressure overflows to Infinity and would
+  // collapse every cost score to neutral 0.5; adding logs stays finite.
   for (const candidate of candidates) {
     let tokenFactor = 1.0;
+    let tokenFactorApplied = false;
     if (
       useTokenCost &&
       candidate._tokenAverage != null &&
@@ -596,17 +622,33 @@ function buildCandidates({
       tokenReference != null
     ) {
       tokenFactor = Math.min(2, Math.max(0.5, candidate._tokenAverage / tokenReference));
+      tokenFactorApplied = true;
     }
-    candidate._tokenFactor = tokenFactor;
-    candidate._effectiveCost =
-      candidate._costWeight * candidate._budgetPressure * tokenFactor;
+    const costWeight = positiveFiniteOrNull(candidate._costWeight) ?? 1.0;
+    const budgetPressure = positiveFiniteOrNull(candidate._budgetPressure) ?? 1.0;
+    const safeTokenFactor = positiveFiniteOrNull(tokenFactor) ?? 1.0;
+    const logCost =
+      Math.log(costWeight) + Math.log(budgetPressure) + Math.log(safeTokenFactor);
+    candidate._tokenFactor = safeTokenFactor;
+    candidate._tokenFactorApplied = tokenFactorApplied;
+    candidate._logCost = Number.isFinite(logCost) ? logCost : 0;
   }
-  const costReference =
-    geometricMean(costReferenceSet.map((candidate) => candidate._effectiveCost)) ?? 1;
+  const meanLogCost =
+    costReferenceSet.length > 0
+      ? costReferenceSet.reduce((sum, candidate) => sum + candidate._logCost, 0) /
+        costReferenceSet.length
+      : 0;
   for (const candidate of candidates) {
-    const ratio =
-      costReference > 0 ? candidate._effectiveCost / costReference : 1;
-    candidate._cost = Number.isFinite(ratio) ? 1 / (1 + ratio) : 0.5;
+    const rawDelta = candidate._logCost - meanLogCost;
+    const delta = Number.isFinite(rawDelta)
+      ? Math.min(700, Math.max(-700, rawDelta))
+      : 0;
+    const exponential = Math.exp(delta);
+    candidate._cost = Number.isFinite(exponential)
+      ? 1 / (1 + exponential)
+      : delta > 0
+        ? 0
+        : 1;
   }
 
   // -------------------------------------------------------------------
@@ -629,15 +671,19 @@ function buildCandidates({
       cost,
       capabilityBoost: candidate.capabilityBoost,
     };
-    candidate.metrics.usedTokenCost = useTokenCost;
+    // Per-candidate truth: only mark token cost when THIS candidate actually
+    // contributed token data to the applied factor.
+    candidate.metrics.usedTokenCost = candidate._tokenFactorApplied === true;
     delete candidate._durationMs;
     delete candidate._speedSamples;
+    delete candidate._rawEffectiveSamples;
     delete candidate._tokenAverage;
     delete candidate._tokenSamples;
     delete candidate._costWeight;
     delete candidate._budgetPressure;
     delete candidate._tokenFactor;
-    delete candidate._effectiveCost;
+    delete candidate._tokenFactorApplied;
+    delete candidate._logCost;
     delete candidate._speed;
     delete candidate._cost;
   }

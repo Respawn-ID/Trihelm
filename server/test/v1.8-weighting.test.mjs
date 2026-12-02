@@ -961,3 +961,482 @@ test("buildRoutingOverview keeps the v1.7 algorithm key and adds the scoring mod
     })
   );
 });
+
+// ---------------------------------------------------------------------------
+// 9. Codex Sol review regressions (findings #12–#16)
+// ---------------------------------------------------------------------------
+
+test("an ACCEPTED review never erases a prior implementation environment error before a retry", () => {
+  const tmp = makeTempDir("trihelm-v18-review-env-marker-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const store = new TelemetryStore(metricsFile, { routingEmaAlpha: 0.3 });
+    const now = Date.now();
+    const taskId = "review-after-auth-error";
+
+    // Clean DSH author.
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId },
+      ok: true,
+      durationMs: 100,
+      now,
+    });
+    // Auth error retry: an environment failure, not controller rework.
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId },
+      ok: false,
+      durationMs: 25,
+      errorInfo: { errorKind: "auth_error", reportBeforeFallback: true },
+      now: now + 1_000,
+    });
+    let task = store.readState().tasks[taskId];
+    assert.equal(task.lastImplOutcomeWasEnvError, true);
+    assert.equal(task.lastOutcomeWasEnvError, true);
+
+    // A clean cross-family ACCEPTED review must not overwrite the
+    // implementation-only outage marker.
+    store.recordCall({
+      tool: "codex_review",
+      args: { taskType: "review", taskId, verdictMode: true },
+      ok: true,
+      durationMs: 40,
+      result: { parsedVerdict: { verdict: "ACCEPTED" } },
+      now: now + 2_000,
+    });
+    task = store.readState().tasks[taskId];
+    assert.equal(
+      task.lastImplOutcomeWasEnvError,
+      true,
+      "review turns must never clear the implementation environment-error marker"
+    );
+    assert.equal(task.lastOutcomeWasEnvError, true, "legacy mirror stays in sync");
+
+    // The post-review retry is still a retry of the outage, so DSH must not be
+    // charged a direct rework.
+    store.recordCall({
+      tool: "zcode_run",
+      args: { taskType: "feature", taskId },
+      ok: true,
+      durationMs: 200,
+      now: now + 3_000,
+    });
+    const snapshot = store.getRoutingStatsSnapshot(now + 3_001);
+    assert.equal(snapshot.feature.dsh.directReworks, 0);
+    approx(snapshot.feature.dsh.beta, 0, 1e-9, "dsh direct-rework beta");
+    assert.ok(snapshot.feature.dsh.alpha > 1.4, "clean author + accepted review credit");
+    assert.equal(snapshot.feature.zcode.directReworks, 0);
+    approx(snapshot.feature.zcode.alpha, 1, 1e-5, "retrying pool earns clean credit");
+    task = store.readState().tasks[taskId];
+    assert.equal(task.lastImplOutcomeWasEnvError, false, "retry updates the implementation marker");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("legacy tasks without implementation outcome evidence suppress the first false direct rework", () => {
+  const tmp = makeTempDir("trihelm-v18-legacy-env-marker-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const now = Date.now();
+    const anchor = new Date(now).toISOString();
+    fs.writeFileSync(
+      metricsFile,
+      JSON.stringify({
+        version: 3,
+        tasks: {
+          "legacy-rate-limited": {
+            taskId: "legacy-rate-limited",
+            attempts: 1,
+            implAttempts: 1,
+            reworkAttempts: 0,
+            authorPoolId: "dsh",
+            authorTaskType: "feature",
+            lastTool: "dsh_run",
+            lastStatus: "rate_limited",
+            updatedAt: anchor,
+          },
+          "legacy-ambiguous": {
+            taskId: "legacy-ambiguous",
+            attempts: 2,
+            implAttempts: 2,
+            reworkAttempts: 1,
+            authorPoolId: "dsh",
+            authorTaskType: "bugfix",
+            lastTool: "dsh_run",
+            lastStatus: "completed",
+            updatedAt: anchor,
+          },
+          "legacy-review-only": {
+            taskId: "legacy-review-only",
+            attempts: 1,
+            implAttempts: 0,
+            authorPoolId: null,
+            lastTool: "codex_review",
+            lastStatus: "verdict_accepted",
+            updatedAt: anchor,
+          },
+        },
+        routingStats: {
+          feature: {
+            dsh: { alpha: 1, beta: 0, samples: 1, cleanRuns: 1, lastUpdatedAt: anchor },
+          },
+          bugfix: {
+            dsh: { alpha: 1, beta: 0, samples: 1, cleanRuns: 1, lastUpdatedAt: anchor },
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    const store = new TelemetryStore(metricsFile);
+    let state = store.readState();
+    assert.equal(state.tasks["legacy-rate-limited"].lastImplOutcomeWasEnvError, true);
+    assert.equal(state.tasks["legacy-rate-limited"].lastOutcomeWasEnvError, true);
+    assert.equal(
+      state.tasks["legacy-ambiguous"].lastImplOutcomeWasEnvError,
+      true,
+      "unknown prior implementation outcome is treated as environment-shaped"
+    );
+    assert.equal(
+      state.tasks["legacy-review-only"].lastImplOutcomeWasEnvError,
+      false,
+      "review-only legacy records have no implementation outcome to suppress"
+    );
+
+    store.recordCall({
+      tool: "zcode_run",
+      args: { taskType: "feature", taskId: "legacy-rate-limited" },
+      ok: true,
+      durationMs: 50,
+      now,
+    });
+    store.recordCall({
+      tool: "zcode_run",
+      args: { taskType: "bugfix", taskId: "legacy-ambiguous" },
+      ok: true,
+      durationMs: 50,
+      now: now + 1_000,
+    });
+    const snapshot = store.getRoutingStatsSnapshot(now + 1_001);
+    assert.equal(snapshot.feature.dsh.directReworks, 0);
+    assert.equal(snapshot.bugfix.dsh.directReworks, 0);
+    assert.equal(snapshot.feature.dsh.beta, 0);
+    assert.equal(snapshot.bugfix.dsh.beta, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("invalid durations never increment effectiveDurationSamples even after later valid turns", () => {
+  const tmp = makeTempDir("trihelm-v18-invalid-duration-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const store = new TelemetryStore(metricsFile, { routingEmaAlpha: 0.3 });
+    const now = Date.now();
+    const taskId = "invalid-duration-task";
+
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId },
+      ok: true,
+      durationMs: 100,
+      now,
+    });
+    let raw = store.readState().routingStats.feature.dsh;
+    assert.equal(raw.effectiveDurationSamples, 1);
+    assert.equal(raw.avgEffectiveDurationMs, 100);
+
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId },
+      ok: true,
+      durationMs: -1,
+      now: now + 1_000,
+    });
+    let task = store.readState().tasks[taskId];
+    raw = store.readState().routingStats.feature.dsh;
+    assert.equal(raw.effectiveDurationSamples, 1, "-1 must not add an effective sample");
+    assert.equal(raw.avgEffectiveDurationMs, 100);
+    assert.equal(task.implDurationValid, false);
+    assert.equal(task.implDurationHasInvalid, true);
+    assert.equal(task.implDurationMs, 100, "invalid durations are never accumulated");
+
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId },
+      ok: true,
+      durationMs: Number.NaN,
+      now: now + 2_000,
+    });
+    raw = store.readState().routingStats.feature.dsh;
+    assert.equal(raw.effectiveDurationSamples, 1, "NaN must not add an effective sample");
+
+    // A later valid turn cannot retroactively make the poisoned accumulator a
+    // valid end-to-end observation.
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId },
+      ok: true,
+      durationMs: 50,
+      now: now + 3_000,
+    });
+    raw = store.readState().routingStats.feature.dsh;
+    task = store.readState().tasks[taskId];
+    assert.equal(raw.effectiveDurationSamples, 1);
+    assert.equal(raw.avgEffectiveDurationMs, 100);
+    assert.equal(task.implDurationValid, false);
+    assert.equal(task.implDurationMs, 150);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("standalone worker calls without a taskId still record token evidence", () => {
+  const tmp = makeTempDir("trihelm-v18-standalone-tokens-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const store = new TelemetryStore(metricsFile, { routingEmaAlpha: 0.3 });
+    const now = Date.now();
+
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature" },
+      ok: true,
+      durationMs: 10,
+      usage: { input_tokens: 10, output_tokens: 30 },
+      now,
+    });
+    let raw = store.readState().routingStats.feature.dsh;
+    assert.equal(raw.avgTokens, 40);
+    assert.equal(raw.tokenSamples, 1);
+    assert.deepEqual(store.readState().tasks, Object.create(null));
+
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature" },
+      ok: true,
+      durationMs: 10,
+      usage: { input_tokens: 20, output_tokens: 40 },
+      now: now + 1_000,
+    });
+    raw = store.readState().routingStats.feature.dsh;
+    approx(raw.avgTokens, 0.7 * 40 + 0.3 * 60, 1e-9, "standalone token EMA");
+    assert.equal(raw.tokenSamples, 2);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("total-only usage falls back to validated positive total_tokens/totalTokens", () => {
+  const tmp = makeTempDir("trihelm-v18-total-tokens-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const store = new TelemetryStore(metricsFile, { routingEmaAlpha: 0.3 });
+    const now = Date.now();
+
+    store.recordCall({
+      tool: "zcode_run",
+      args: { taskType: "feature" },
+      ok: true,
+      durationMs: 10,
+      usage: { input_tokens: 0, output_tokens: 0, total_tokens: 120 },
+      now,
+    });
+    let raw = store.readState().routingStats.feature.zcode;
+    assert.equal(raw.avgTokens, 120);
+    assert.equal(raw.tokenSamples, 1);
+
+    store.recordCall({
+      tool: "zcode_run",
+      args: { taskType: "feature" },
+      ok: true,
+      durationMs: 10,
+      usage: { totalTokens: 80 },
+      now: now + 1_000,
+    });
+    raw = store.readState().routingStats.feature.zcode;
+    approx(raw.avgTokens, 0.7 * 120 + 0.3 * 80, 1e-9, "camelCase total fallback");
+    assert.equal(raw.tokenSamples, 2);
+
+    store.recordCall({
+      tool: "zcode_run",
+      args: { taskType: "feature" },
+      ok: true,
+      durationMs: 10,
+      usage: { total_tokens: -5 },
+      now: now + 2_000,
+    });
+    raw = store.readState().routingStats.feature.zcode;
+    assert.equal(raw.avgTokens, 108);
+    assert.equal(raw.tokenSamples, 2, "invalid total must not seed a sample");
+
+    // Explicit input/output breakdown wins over a contradictory total.
+    store.recordCall({
+      tool: "zcode_run",
+      args: { taskType: "feature" },
+      ok: true,
+      durationMs: 10,
+      usage: { input_tokens: 10, output_tokens: 5, total_tokens: 9999 },
+      now: now + 3_000,
+    });
+    raw = store.readState().routingStats.feature.zcode;
+    approx(raw.avgTokens, 0.7 * 108 + 0.3 * 15, 1e-9, "breakdown wins over total");
+    assert.equal(raw.tokenSamples, 3);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("speed gating uses unrounded effective evidence, not the display-rounded value", () => {
+  const recommendation = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: {
+      feature: {
+        dsh: {
+          alpha: 2.9999,
+          beta: 0,
+          samples: 3,
+          avgEffectiveDurationMs: 100,
+          effectiveDurationSamples: 5,
+        },
+        zcode: {
+          alpha: 10,
+          beta: 0,
+          samples: 10,
+          avgEffectiveDurationMs: 1000,
+          effectiveDurationSamples: 5,
+        },
+      },
+    },
+    poolStates: healthyPools(),
+    rng: constRng,
+  });
+  const dsh = recommendation.candidates.find((candidate) => candidate.poolId === "dsh");
+  const zcode = recommendation.candidates.find((candidate) => candidate.poolId === "zcode");
+  assert.equal(dsh.effectiveSamples, 3, "display rounding still shows 3");
+  assert.equal(dsh.breakdown.speed, 0.5, "2.9999 raw samples must stay neutral");
+  assert.equal(
+    zcode.breakdown.speed,
+    0.5,
+    "the sole remaining measured candidate cannot form a speed reference"
+  );
+});
+
+test("a sole eligible measured pool with an unavailable peer stays speed-neutral", () => {
+  const recommendation = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: {
+      feature: {
+        dsh: {
+          alpha: 10,
+          beta: 2,
+          samples: 12,
+          avgEffectiveDurationMs: 100,
+          effectiveDurationSamples: 5,
+        },
+        zcode: {
+          alpha: 10,
+          beta: 2,
+          samples: 12,
+          avgEffectiveDurationMs: 1000,
+          effectiveDurationSamples: 5,
+        },
+      },
+    },
+    poolStates: {
+      dsh: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+      zcode: { available: false, busyWorkers: 0, maxConcurrency: 3 },
+    },
+    rng: constRng,
+  });
+  for (const candidate of recommendation.candidates) {
+    assert.equal(
+      candidate.breakdown.speed,
+      0.5,
+      `${candidate.poolId}: ineligible peers must never form the speed reference`
+    );
+  }
+});
+
+test("extreme finite cost weights never overflow cost scoring to neutral", () => {
+  const profiles = {
+    dsh: { ...WORKER_PROFILES.dsh, costWeight: 1.7e308 },
+    zcode: { ...WORKER_PROFILES.zcode, costWeight: 1 },
+  };
+  const recommendation = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: {
+      feature: {
+        dsh: { alpha: 10, beta: 2, samples: 12 },
+        zcode: { alpha: 10, beta: 2, samples: 12 },
+      },
+    },
+    poolStates: healthyPools(),
+    profiles,
+    rng: constRng,
+    preference: "balanced",
+    todayCallsByPool: { dsh: 90, zcode: 0 },
+    softBudgets: { dsh: 100, zcode: 100 },
+  });
+  const dsh = recommendation.candidates.find((candidate) => candidate.poolId === "dsh");
+  const zcode = recommendation.candidates.find((candidate) => candidate.poolId === "zcode");
+  assert.equal(dsh.metrics.budgetPressure, 2);
+  assert.equal(Number.isFinite(dsh.breakdown.cost), true);
+  assert.ok(dsh.breakdown.cost > 0, "extreme cost must not underflow to an invalid score");
+  assert.notEqual(dsh.breakdown.cost, 0.5, "overflow must not collapse to neutral");
+  assert.ok(zcode.breakdown.cost > dsh.breakdown.cost);
+  assert.equal(Number.isFinite(dsh.score), true);
+  assert.equal(recommendation.recommendedPool, "zcode");
+});
+
+test("usedTokenCost is reported per candidate, not copied from a global flag", () => {
+  const profiles = {
+    dsh: { ...WORKER_PROFILES.dsh },
+    zcode: { ...WORKER_PROFILES.zcode },
+    edge: {
+      id: "edge",
+      tool: "edge_run",
+      capabilities: { largeContext: false, parallelPool: true },
+      prior: { alpha: 2, beta: 1 },
+      costWeight: 1,
+    },
+  };
+  const recommendation = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: {
+      feature: {
+        dsh: { alpha: 10, beta: 2, samples: 12, avgTokens: 100, tokenSamples: 5 },
+        zcode: { alpha: 10, beta: 2, samples: 12, avgTokens: 100, tokenSamples: 5 },
+      },
+    },
+    poolStates: {
+      dsh: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+      zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+      edge: { available: false, busyWorkers: 0, maxConcurrency: 3 },
+    },
+    profiles,
+    rng: constRng,
+  });
+  const byPool = Object.fromEntries(
+    recommendation.candidates.map((candidate) => [candidate.poolId, candidate])
+  );
+  assert.equal(byPool.dsh.metrics.usedTokenCost, true);
+  assert.equal(byPool.zcode.metrics.usedTokenCost, true);
+  assert.equal(
+    byPool.edge.metrics.usedTokenCost,
+    false,
+    "an ineligible candidate without token observations must not inherit the global flag"
+  );
+});
+
+test("normalizePreference distinguishes omitted preference from an explicit null", () => {
+  assert.equal(normalizePreference(undefined), "balanced");
+  assert.equal(normalizePreference(undefined, { strict: true }), "balanced");
+  assert.equal(normalizePreference(null), "balanced");
+  assert.throws(
+    () => normalizePreference(null, { strict: true }),
+    /Invalid preference: null\. Expected one of: balanced, quality, fast, economy/
+  );
+});
