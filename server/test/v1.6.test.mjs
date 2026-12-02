@@ -240,6 +240,131 @@ rl.on("line", (line) => {
   return file;
 }
 
+function writePermissionGraceDsh(tmpDir, resultFile, { name = "permission-grace-dsh" } = {}) {
+  const file = path.join(tmpDir, `${name}.mjs`);
+  fs.writeFileSync(
+    file,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+
+const RESULT_FILE = ${JSON.stringify(resultFile)};
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const sessionId = "permission-grace-session";
+const permissionId = 9001;
+let promptId = null;
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "permission-grace-dsh" } } });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId, configOptions: [] } });
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    // Never answer: force the client to time out and enter its cancel grace.
+    promptId = msg.id;
+    return;
+  }
+
+  if (msg.method === "session/cancel") {
+    // The permission request races the cancel handshake exactly like a real
+    // ACP server that notices a pending edit after cancellation.
+    send({
+      jsonrpc: "2.0",
+      id: permissionId,
+      method: "session/request_permission",
+      params: {
+        sessionId,
+        toolCall: {
+          kind: "edit",
+          title: "edit notes.txt",
+          rawInput: { file_path: "notes.txt" },
+        },
+        options: [
+          { optionId: "allow-1", kind: "allow_once" },
+          { optionId: "deny-1", kind: "reject_once" },
+        ],
+      },
+    });
+    setTimeout(() => {
+      if (promptId !== null) {
+        send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled" } });
+      }
+    }, 25);
+    return;
+  }
+
+  if (msg.id === permissionId) {
+    fs.writeFileSync(RESULT_FILE, JSON.stringify(msg.result || null));
+    return;
+  }
+
+  if (msg.id !== undefined) {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
+function writeSigtermTrappingDsh(tmpDir, { name = "sigterm-trap-dsh" } = {}) {
+  const file = path.join(tmpDir, `${name}.mjs`);
+  fs.writeFileSync(
+    file,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+
+// Deliberately ignore SIGTERM; only the client's SIGKILL escalation can end
+// this process. The interval keeps the event loop alive even after the parent
+// tears down stdin, so a clean EOF can never mask a missing SIGKILL.
+process.on("SIGTERM", () => {});
+setInterval(() => {}, 1000);
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "sigterm-trap-dsh" } } });
+    return;
+  }
+
+  if (msg.id !== undefined) {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
 function runNodeScript(script, timeoutMs = 8_000) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
@@ -1085,4 +1210,285 @@ test("orchestrate-review skill uses configured concurrency for the busy-pool thr
   const skill = fs.readFileSync(skillPath, "utf8");
   assert.match(skill, /busyWorkers >= maxConcurrency/);
   assert.doesNotMatch(skill, /3 个 worker 全在忙/);
+});
+
+// ---------------------------------------------------------------------------
+// v1.6.0 Codex Sol Pass-2 regressions
+// ---------------------------------------------------------------------------
+
+test("WorkerPool keeps an independent active lease through bindSession, invalidateSession, and worker exit", async () => {
+  let alive = true;
+  let finishTurn;
+  const turnGate = new Promise((resolve) => {
+    finishTurn = resolve;
+  });
+  let markBound;
+  const bound = new Promise((resolve) => {
+    markBound = resolve;
+  });
+  let invalidateHook = null;
+
+  const pool = new WorkerPool({
+    workerPrefix: "lease",
+    maxConcurrency: 2,
+    idleTimeoutMs: 10_000,
+    boundSessionIdleTimeoutMs: 20_000,
+    log: () => {},
+    createClient: () => ({
+      isRunning: () => alive,
+      dispose: () => {},
+      closeSession: async () => ({ closed: true }),
+      runPrompt: async (_args, hooks) => {
+        invalidateHook = hooks.onSessionInvalidated;
+        // The turn started WITHOUT a requested sessionId; the backend reports
+        // the real session id mid-turn.
+        hooks.onSessionBound("leased-midturn");
+        markBound();
+        await turnGate;
+        return { sessionId: "leased-midturn" };
+      },
+    }),
+  });
+
+  try {
+    const firstTurn = pool.runPrompt({ prompt: "FIRST" });
+    await bound;
+
+    const slot = pool.slots.get("lease-1");
+    assert.ok(slot, "the first turn must own a slot");
+    assert.equal(slot.busy, true);
+    assert.equal(slot.activeSessionId, "leased-midturn");
+    assert.equal(pool.activeLeases.get("leased-midturn"), "lease-1");
+    assert.equal(slot.activeSessionIds.has("leased-midturn"), true);
+
+    // Backend invalidation during the active turn clears the binding only.
+    invalidateHook("leased-midturn");
+    assert.equal(slot.boundSessions.has("leased-midturn"), false);
+    assert.equal(pool.sessionToWorker.has("leased-midturn"), false);
+    assert.equal(
+      pool.activeLeases.get("leased-midturn"),
+      "lease-1",
+      "the independent lease must survive backend invalidation"
+    );
+
+    // A worker exit during the active turn must also preserve the lease.
+    alive = false;
+    pool.handleWorkerExit("lease-1");
+    assert.equal(pool.sessionToWorker.has("leased-midturn"), false);
+    assert.equal(
+      pool.activeLeases.get("leased-midturn"),
+      "lease-1",
+      "the independent lease must survive a worker exit until releaseSlot"
+    );
+
+    const secondPromise = pool.acquireSlot("leased-midturn");
+    await delay(0);
+    assert.equal(pool.getPoolStats().queuedWaiters, 1);
+    assert.equal(
+      pool.slots.size,
+      1,
+      "a concurrent acquire must never lease a second slot for a held session"
+    );
+
+    finishTurn();
+    await firstTurn;
+    const second = await secondPromise;
+    assert.equal(second.id, "lease-1");
+    assert.equal(pool.activeLeases.get("leased-midturn"), "lease-1");
+
+    pool.releaseSlot(second);
+    assert.equal(pool.activeLeases.has("leased-midturn"), false);
+  } finally {
+    finishTurn?.();
+    pool.dispose();
+  }
+});
+
+test("WorkerPool hands a dead worker's queued same-session turn an unconfirmed session", async () => {
+  let alive = true;
+  let finishFirst;
+  const firstGate = new Promise((resolve) => {
+    finishFirst = resolve;
+  });
+  let markStarted;
+  const started = new Promise((resolve) => {
+    markStarted = resolve;
+  });
+  const confirmations = [];
+
+  const pool = new WorkerPool({
+    workerPrefix: "confirm",
+    maxConcurrency: 2,
+    idleTimeoutMs: 10_000,
+    boundSessionIdleTimeoutMs: 20_000,
+    log: () => {},
+    createClient: () => ({
+      isRunning: () => alive,
+      dispose: () => {},
+      closeSession: async () => ({ closed: true }),
+      runPrompt: async (args, hooks) => {
+        confirmations.push({
+          prompt: args.prompt,
+          sessionConfirmed: hooks.sessionConfirmed,
+        });
+        if (args.prompt === "FIRST") {
+          hooks.onSessionBound("dead-worker-session");
+          markStarted();
+          await firstGate;
+        }
+        return { sessionId: "dead-worker-session" };
+      },
+    }),
+  });
+
+  try {
+    const first = pool.runPrompt({ prompt: "FIRST" });
+    await started;
+
+    const slot = pool.slots.get("confirm-1");
+    assert.ok(slot);
+    assert.equal(slot.boundSessions.has("dead-worker-session"), true);
+    assert.equal(pool.activeLeases.get("dead-worker-session"), "confirm-1");
+
+    const second = pool.runPrompt({
+      prompt: "SECOND",
+      sessionId: "dead-worker-session",
+    });
+    await delay(0);
+    assert.equal(pool.getPoolStats().queuedWaiters, 1);
+
+    // worker-1 dies during turn 1, then the queued waiter takes worker-1 for
+    // turn 2. Stale bindings must be purged BEFORE the handoff.
+    alive = false;
+    pool.handleWorkerExit("confirm-1");
+    finishFirst();
+    await first;
+
+    await second;
+    assert.equal(confirmations.length, 2);
+    assert.equal(confirmations[1].prompt, "SECOND");
+    assert.equal(
+      confirmations[1].sessionConfirmed,
+      false,
+      "a turn handed a dead worker must never claim a confirmed session"
+    );
+  } finally {
+    finishFirst?.();
+    pool.dispose();
+  }
+});
+
+test("DshAcpClient denies session/request_permission during the cancel grace period", async () => {
+  const tmpDir = makeTempDir("trihelm-v16-dsh-permission-grace-");
+  const resultFile = path.join(tmpDir, "permission-result.json");
+  const mockDsh = writePermissionGraceDsh(tmpDir, resultFile);
+  const pool = createDshPool(mockDsh, tmpDir, {
+    maxConcurrency: 1,
+    cancelGraceMs: 500,
+    killGraceMs: 500,
+  });
+
+  try {
+    await assert.rejects(
+      () =>
+        pool.runPrompt({
+          prompt: "REQUEST_EDIT",
+          cwd: tmpDir,
+          timeoutMs: 60,
+          permissionPolicy: "allow_all",
+        }),
+      /timed out/i
+    );
+
+    let parsed = null;
+    const deadline = Date.now() + 2_000;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(resultFile)) {
+        parsed = JSON.parse(fs.readFileSync(resultFile, "utf8"));
+        break;
+      }
+      await delay(20);
+    }
+
+    assert.ok(parsed, "the client must answer the late permission request");
+    assert.equal(parsed.outcome.outcome, "selected");
+    assert.equal(
+      parsed.outcome.optionId,
+      "deny-1",
+      "allow_all must be revoked once the turn is aborted"
+    );
+    assert.notEqual(
+      parsed.outcome.optionId,
+      "allow-1",
+      "a cancelled/timed-out turn must never auto-approve an edit"
+    );
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("DshAcpClient SIGKILLs a child that ignores SIGTERM after killGraceMs", async () => {
+  const tmpDir = makeTempDir("trihelm-v16-dsh-sigkill-");
+  const mockDsh = writeSigtermTrappingDsh(tmpDir);
+  const client = new DshAcpClient({
+    dshBin: mockDsh,
+    dshArgs: [],
+    resolveCwd: (cwd) => cwd || tmpDir,
+    resolveTimeoutMs: () => 5_000,
+    truncate: (s) => s,
+    log: () => {},
+    killGraceMs: 120,
+  });
+
+  let proc = null;
+  let failsafe = null;
+  try {
+    await client.ensureStarted();
+    proc = client.proc;
+    assert.ok(proc, "the child process must be running before dispose");
+
+    const startedAt = Date.now();
+    client.dispose();
+    assert.equal(client.proc, null);
+
+    // Attach after dispose, which intentionally detaches its own process-level
+    // listeners. The child ignores SIGTERM, so no exit can be missed here.
+    const exited = new Promise((resolve) => {
+      proc.once("exit", (code, signal) => resolve({ code, signal }));
+    });
+    failsafe = setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+    }, 3_000);
+    if (typeof failsafe.unref === "function") failsafe.unref();
+
+    const outcome = await exited;
+    clearTimeout(failsafe);
+    failsafe = null;
+
+    assert.equal(
+      outcome.signal,
+      "SIGKILL",
+      `expected SIGKILL escalation, received code=${outcome.code} signal=${outcome.signal}`
+    );
+    assert.equal(outcome.code, null);
+    assert.ok(
+      Date.now() - startedAt >= 80,
+      "SIGKILL must wait for the configured grace window instead of firing immediately"
+    );
+    assert.equal(proc.stdin.destroyed, true);
+    assert.equal(proc.stdout.destroyed, true);
+    assert.equal(proc.stderr.destroyed, true);
+  } finally {
+    if (failsafe) clearTimeout(failsafe);
+    if (proc && proc.exitCode === null && proc.signalCode === null) {
+      try {
+        proc.kill("SIGKILL");
+      } catch {}
+    }
+    client.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

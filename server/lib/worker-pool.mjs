@@ -120,6 +120,10 @@ export class WorkerPool {
     this.slots = new Map(); // workerId -> { id, client, busy, lastUsedAt, boundSessions: Set<string> }
     this.sessionToWorker = new Map(); // sessionId -> workerId
     this.pendingSessions = new Map(); // sessionId -> workerId reserved for an unbound resume
+    // Independent busy-turn leases. Backend binding maps can be invalidated by
+    // a session error or a worker exit while the turn is still winding down;
+    // the lease must survive both until `releaseSlot` actually ends the turn.
+    this.activeLeases = new Map(); // sessionId -> workerId
     this.waiters = [];
     this.disposed = false;
 
@@ -147,6 +151,7 @@ export class WorkerPool {
       activeSessionId: null,
       lastUsedAt: Date.now(),
       boundSessions: new Set(),
+      activeSessionIds: new Set(),
     };
     this.slots.set(id, slot);
     return slot;
@@ -157,28 +162,26 @@ export class WorkerPool {
     if (!slot) return;
 
     // A busy slot may still have an in-flight turn whose process just died.
-    // That lease must survive the exit notification until `releaseSlot` runs,
+    // Backend bindings for that dead process are invalid immediately, but the
+    // independent `activeLeases` entry must survive until `releaseSlot` runs;
     // otherwise a concurrent acquire can bind the same session to a second
     // worker while the first turn is still winding down.
     const activeSessionId =
       slot.busy && slot.activeSessionId ? String(slot.activeSessionId) : null;
 
+    // Backend bindings refer to the exited process, so drop ALL of them.
+    slot.boundSessions.clear();
     for (const [sid, ownerId] of this.sessionToWorker.entries()) {
-      if (ownerId !== workerId) continue;
-      if (activeSessionId && sid === activeSessionId) continue;
-      this.sessionToWorker.delete(sid);
+      if (ownerId === workerId) this.sessionToWorker.delete(sid);
     }
     for (const [sid, ownerId] of this.pendingSessions.entries()) {
       if (ownerId !== workerId) continue;
+      // Keep the reservation that stands in for the busy turn's lease. Every
+      // other reservation for this dead worker is stale.
       if (activeSessionId && sid === activeSessionId) continue;
       this.pendingSessions.delete(sid);
     }
-
-    for (const sid of Array.from(slot.boundSessions)) {
-      if (activeSessionId && sid === activeSessionId) continue;
-      slot.boundSessions.delete(sid);
-    }
-    if (!activeSessionId) slot.boundSessions.clear();
+    // NOTE: intentionally never touches `this.activeLeases`.
   }
 
   pickIdleSlot() {
@@ -222,15 +225,23 @@ export class WorkerPool {
     };
 
     // Session affinity: a session may currently be represented in
-    // `sessionToWorker` (bound) and/or `pendingSessions` (first unbound turn).
-    // Consider BOTH maps so one can never silently create a second owner.
+    // `activeLeases` (busy turn), `sessionToWorker` (bound), and/or
+    // `pendingSessions` (first unbound turn). Consider ALL maps so one can
+    // never silently create a second owner. The independent active lease is
+    // the strongest signal and is therefore checked first.
     const owners = [];
     if (sid) {
+      const leasedId = this.activeLeases.get(sid);
+      if (leasedId) {
+        const leasedSlot = this.slots.get(leasedId);
+        if (leasedSlot) owners.push(leasedSlot);
+        else this.activeLeases.delete(sid);
+      }
       const boundId = this.sessionToWorker.get(sid);
       if (boundId) {
         const boundSlot = this.slots.get(boundId);
-        if (boundSlot) owners.push(boundSlot);
-        else this.sessionToWorker.delete(sid);
+        if (boundSlot && !owners.includes(boundSlot)) owners.push(boundSlot);
+        else if (!boundSlot) this.sessionToWorker.delete(sid);
       }
       const pendingId = this.pendingSessions.get(sid);
       if (pendingId) {
@@ -250,6 +261,8 @@ export class WorkerPool {
       if (!owner.busy && !queuedForSession) {
         owner.busy = true;
         owner.activeSessionId = sid;
+        this.activeLeases.set(sid, owner.id);
+        owner.activeSessionIds.add(sid);
         if (owner.boundSessions.has(sid)) {
           this.pendingSessions.delete(sid);
         } else {
@@ -281,6 +294,8 @@ export class WorkerPool {
       }
       if (sid) {
         slot.activeSessionId = sid;
+        this.activeLeases.set(sid, slot.id);
+        slot.activeSessionIds.add(sid);
         if (slot.boundSessions.has(sid)) {
           this.sessionToWorker.set(sid, slot.id);
           this.pendingSessions.delete(sid);
@@ -295,6 +310,8 @@ export class WorkerPool {
       slot.busy = true;
       if (sid) {
         slot.activeSessionId = sid;
+        this.activeLeases.set(sid, slot.id);
+        slot.activeSessionIds.add(sid);
         this.pendingSessions.set(sid, slot.id);
       }
       return slot;
@@ -323,6 +340,7 @@ export class WorkerPool {
       // a defensive check for stale/conflicting ownership state.
       const ownersNow = new Set(
         [
+          this.activeLeases.get(sid),
           this.sessionToWorker.get(sid),
           this.pendingSessions.get(sid),
         ].filter(Boolean)
@@ -337,6 +355,8 @@ export class WorkerPool {
         return this.acquireSlot(sid, signal, onProgress);
       }
       slot.activeSessionId = sid;
+      this.activeLeases.set(sid, slot.id);
+      slot.activeSessionIds.add(sid);
       if (slot.boundSessions.has(sid)) {
         this.sessionToWorker.set(sid, slot.id);
         this.pendingSessions.delete(sid);
@@ -390,9 +410,41 @@ export class WorkerPool {
       ? String(slot.activeSessionId)
       : null;
     slot.activeSessionId = null;
+
+    // End the busy leases held by this turn, but only where this slot is still
+    // the recorded owner. A lease may already have been transferred by an
+    // atomic waiter handoff.
+    const clearSlotLeases = () => {
+      if (!slot.activeSessionIds) return;
+      for (const sid of Array.from(slot.activeSessionIds)) {
+        if (this.activeLeases.get(sid) === slot.id) {
+          this.activeLeases.delete(sid);
+        }
+      }
+      slot.activeSessionIds.clear();
+    };
+
     if (this.disposed || !this.slots.has(slot.id)) {
       slot.busy = false;
+      clearSlotLeases();
       return;
+    }
+
+    // A process that died mid-turn must not hand its stale backend bindings to
+    // a queued same-session waiter. Purge them BEFORE scanning waiters so the
+    // handed-off turn observes sessionConfirmed === false, never `true` from a
+    // dead process.
+    let clientAlive = true;
+    try {
+      clientAlive = Boolean(slot.client?.isRunning?.());
+    } catch {
+      clientAlive = false;
+    }
+    if (!clientAlive) {
+      slot.boundSessions.clear();
+      for (const [sid, ownerId] of this.sessionToWorker.entries()) {
+        if (ownerId === slot.id) this.sessionToWorker.delete(sid);
+      }
     }
 
     // Only the earliest queued waiter for a given sessionId may take a slot.
@@ -413,9 +465,10 @@ export class WorkerPool {
         if (headWaiterBySession.get(waiter.sessionId) !== waiter) continue;
         // Eligibility + ownership reservation must be one atomic check: no
         // waiter may take this slot while another busy slot owns the session.
-        // Inspect BOTH ownership maps so a conflict in either one blocks it.
+        // Inspect ALL ownership maps so a conflict in any one blocks it.
         const ownerIds = new Set(
           [
+            this.activeLeases.get(waiter.sessionId),
             this.sessionToWorker.get(waiter.sessionId),
             this.pendingSessions.get(waiter.sessionId),
           ].filter(Boolean)
@@ -437,9 +490,14 @@ export class WorkerPool {
 
     if (chosenIndex !== -1) {
       const [waiter] = this.waiters.splice(chosenIndex, 1);
+      // Atomically retire this slot's old leases and install the waiter's
+      // lease before its continuation can run.
+      clearSlotLeases();
       slot.busy = true;
       if (waiter.sessionId) {
         slot.activeSessionId = waiter.sessionId;
+        this.activeLeases.set(waiter.sessionId, slot.id);
+        slot.activeSessionIds.add(waiter.sessionId);
         const boundHere =
           slot.boundSessions.has(waiter.sessionId) ||
           this.sessionToWorker.get(waiter.sessionId) === slot.id;
@@ -465,23 +523,10 @@ export class WorkerPool {
     }
 
     slot.busy = false;
+    clearSlotLeases();
     if (leasedSessionId) {
       if (this.pendingSessions.get(leasedSessionId) === slot.id) {
         this.pendingSessions.delete(leasedSessionId);
-      }
-      // A tainted/exited client must not retain a bound-session mapping that
-      // would route the next turn back to a dead process.
-      let clientAlive = true;
-      try {
-        clientAlive = Boolean(slot.client?.isRunning?.());
-      } catch {
-        clientAlive = false;
-      }
-      if (!clientAlive) {
-        if (this.sessionToWorker.get(leasedSessionId) === slot.id) {
-          this.sessionToWorker.delete(leasedSessionId);
-        }
-        slot.boundSessions.delete(leasedSessionId);
       }
     }
   }
@@ -533,12 +578,19 @@ export class WorkerPool {
       this.pendingSessions.delete(sid);
       slot.boundSessions.add(sid);
       this.sessionToWorker.set(sid, slot.id);
+      // A session discovered mid-turn (no requestedSessionId) is leased for
+      // the duration of the busy turn too.
+      slot.activeSessionId = sid;
+      this.activeLeases.set(sid, slot.id);
+      slot.activeSessionIds.add(sid);
     };
     const invalidateSession = (sid) => {
       if (!sid) return;
       if (this.disposed || !this.slots.has(slot.id)) return;
+      // Only backend bindings are invalidated. The independent active lease
+      // survives until `releaseSlot` ends the turn, so a concurrent acquire
+      // can never double-lease this session.
       slot.boundSessions.delete(sid);
-      this.pendingSessions.delete(sid);
       if (this.sessionToWorker.get(sid) === slot.id) {
         this.sessionToWorker.delete(sid);
       }
@@ -638,6 +690,7 @@ export class WorkerPool {
       } catch {}
     }
     this.pendingSessions.clear();
+    this.activeLeases.clear();
     const slots = Array.from(this.slots.values());
     this.slots.clear();
     this.sessionToWorker.clear();
@@ -645,6 +698,7 @@ export class WorkerPool {
       slot.busy = false;
       slot.activeSessionId = null;
       slot.boundSessions.clear();
+      if (slot.activeSessionIds) slot.activeSessionIds.clear();
       slot.client.dispose();
     }
   }

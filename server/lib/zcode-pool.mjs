@@ -38,7 +38,13 @@ export class ZcodeAppServerClient {
     workerId = "zcode-1",
     onExit = null,
     env = process.env,
+    killGraceMs = 1500,
   }) {
+    const parsedKillGrace = Number(killGraceMs);
+    this.killGraceMs =
+      Number.isFinite(parsedKillGrace) && parsedKillGrace >= 0
+        ? parsedKillGrace
+        : 1500;
     this.zcodeBin = zcodeBin;
     this.env = env || process.env;
     // Resolve explicit overrides and ambient env through the same bundle
@@ -1637,6 +1643,42 @@ export class ZcodeAppServerClient {
           proc.kill("SIGTERM");
         } catch {}
       }
+
+      // Defensively close every pipe. The stream-level "error" sinks attached
+      // in `ensureStarted` (plus the no-op below) stay in place, so the EPIPE
+      // storm caused by tearing down the pipes can never become uncaught.
+      const closePipe = (stream) => {
+        if (!stream) return;
+        try {
+          stream.on("error", () => {});
+        } catch {}
+        try {
+          stream.end();
+        } catch {}
+        try {
+          stream.destroy();
+        } catch {}
+      };
+      closePipe(proc.stdin);
+      closePipe(proc.stdout);
+      closePipe(proc.stderr);
+
+      // SIGTERM is a request, not a guarantee: a child that traps or ignores
+      // it must still die. Escalate to SIGKILL after the grace window, and
+      // disarm the timer the moment the child exits.
+      if (proc.exitCode === null && proc.signalCode === null) {
+        const killTimer = setTimeout(() => {
+          if (proc.exitCode === null && proc.signalCode === null) {
+            try {
+              proc.kill("SIGKILL");
+            } catch {}
+          }
+        }, this.killGraceMs);
+        if (typeof killTimer.unref === "function") killTimer.unref();
+        const disarm = () => clearTimeout(killTimer);
+        proc.once("exit", disarm);
+        proc.once("close", disarm);
+      }
     }
   }
 }
@@ -1654,6 +1696,7 @@ export class ZcodeAppServerPool extends WorkerPool {
     truncate,
     log = () => {},
     env = process.env,
+    killGraceMs = 1500,
   }) {
     super({
       workerPrefix: "zcode",
@@ -1675,6 +1718,7 @@ export class ZcodeAppServerPool extends WorkerPool {
           workerId,
           onExit,
           env,
+          killGraceMs,
         }),
     });
 
@@ -1685,5 +1729,6 @@ export class ZcodeAppServerPool extends WorkerPool {
     this.resolveTimeoutMs = resolveTimeoutMs;
     this.truncate = truncate;
     this.env = env;
+    this.killGraceMs = killGraceMs;
   }
 }

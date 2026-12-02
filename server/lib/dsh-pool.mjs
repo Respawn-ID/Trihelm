@@ -262,6 +262,7 @@ export class DshAcpClient {
     workerId = "dsh-1",
     onExit = null,
     cancelGraceMs = 800,
+    killGraceMs = 1500,
   }) {
     this.dshBin = dshBin;
     this.dshArgs = dshArgs;
@@ -277,6 +278,11 @@ export class DshAcpClient {
       Number.isFinite(parsedCancelGrace) && parsedCancelGrace >= 0
         ? parsedCancelGrace
         : 800;
+    const parsedKillGrace = Number(killGraceMs);
+    this.killGraceMs =
+      Number.isFinite(parsedKillGrace) && parsedKillGrace >= 0
+        ? parsedKillGrace
+        : 1500;
 
     this.proc = null;
     this.rl = null;
@@ -455,7 +461,11 @@ export class DshAcpClient {
   }
 
   request(method, params, timeoutMs = this.defaultSyncTimeoutMs, signal = null, options = {}) {
-    const { keepPendingOnDetach = false, onSettled = null } = options;
+    const {
+      keepPendingOnDetach = false,
+      onSettled = null,
+      onTimeout = null,
+    } = options;
     return new Promise((resolve, reject) => {
       if (signal?.aborted) {
         reject(createAbortError("Job cancelled"));
@@ -499,6 +509,13 @@ export class DshAcpClient {
       const timer = setTimeout(() => {
         cleanupListeners();
         if (!keepPendingOnDetach) this.pending.delete(id);
+        // Let the active turn be marked aborted synchronously in the timeout
+        // tick, before any cancel RPC or grace period can run.
+        if (onTimeout) {
+          try {
+            onTimeout();
+          } catch {}
+        }
         settleCaller(
           reject,
           new Error(`dsh ACP request '${method}' timed out after ${timeoutMs}ms`)
@@ -582,27 +599,39 @@ export class DshAcpClient {
       const params = msg.params || {};
       const toolCall = params.toolCall || {};
       const options = params.options || [];
-      const policy = this.activeTurn?.permissionPolicy || "read_only";
-      let allow = policy === "allow_all" ? true : isReadOnlyToolCall(toolCall);
-      let denyReason = "Blocked by read_only permission policy";
+      const turn = this.activeTurn;
+      let allow;
+      let denyReason;
 
-      // Even under allow_all, enforce path-level scope guard when target paths are detectable
-      if (allow && this.activeTurn?.scopeConfig && !isReadOnlyToolCall(toolCall)) {
-        const paths = extractPathsFromToolCall(toolCall, this.activeTurn.cwd);
-        for (const p of paths) {
-          const check = this.activeTurn.scopeConfig.checkPath(p, null);
-          if (!check.allowed) {
-            allow = false;
-            denyReason = `Blocked by scope policy (${check.reason}: ${p} vs ${check.matchedRule})`;
-            break;
+      if (!turn || turn.aborted) {
+        // A cancelled/timed-out turn has no authority left to approve tools.
+        // Permission arrives during the cancel grace window often enough that
+        // it must be revoked synchronously, even under allow_all.
+        allow = false;
+        denyReason = "Blocked: turn already cancelled or timed out";
+      } else {
+        const policy = turn.permissionPolicy || "read_only";
+        allow = policy === "allow_all" ? true : isReadOnlyToolCall(toolCall);
+        denyReason = "Blocked by read_only permission policy";
+
+        // Even under allow_all, enforce path-level scope guard when target paths are detectable
+        if (allow && turn.scopeConfig && !isReadOnlyToolCall(toolCall)) {
+          const paths = extractPathsFromToolCall(toolCall, turn.cwd);
+          for (const p of paths) {
+            const check = turn.scopeConfig.checkPath(p, null);
+            if (!check.allowed) {
+              allow = false;
+              denyReason = `Blocked by scope policy (${check.reason}: ${p} vs ${check.matchedRule})`;
+              break;
+            }
           }
         }
       }
 
       const chosen = choosePermissionOption(options, allow);
 
-      if (!allow && this.activeTurn) {
-        this.activeTurn.deniedActions.push({
+      if (!allow && turn) {
+        turn.deniedActions.push({
           title: toolCall.title || toolCall.name || "unknown",
           kind: toolCall.kind || "unknown",
           reason: denyReason,
@@ -856,6 +885,10 @@ export class DshAcpClient {
         return cancelSucceeded;
       };
       const onAbortCancel = () => {
+        // Mark the turn aborted synchronously in the abort dispatch itself,
+        // before the cancel RPC or any grace-period await can run. A permission
+        // request can otherwise slip in and be auto-approved under allow_all.
+        if (this.activeTurn) this.activeTurn.aborted = true;
         attemptCancel();
       };
       if (signal) signal.addEventListener("abort", onAbortCancel, { once: true });
@@ -880,7 +913,13 @@ export class DshAcpClient {
           },
           timeoutMs,
           signal,
-          { keepPendingOnDetach: true, onSettled: onPromptSettled }
+          {
+            keepPendingOnDetach: true,
+            onSettled: onPromptSettled,
+            onTimeout: () => {
+              if (this.activeTurn) this.activeTurn.aborted = true;
+            },
+          }
         );
 
         const responseText = this.activeTurn.textChunks.join("");
@@ -1023,6 +1062,42 @@ export class DshAcpClient {
           proc.kill("SIGTERM");
         } catch {}
       }
+
+      // Defensively close every pipe. The stream-level "error" sinks attached
+      // in `ensureStarted` (plus the no-op below) stay in place, so the EPIPE
+      // storm caused by tearing down the pipes can never become uncaught.
+      const closePipe = (stream) => {
+        if (!stream) return;
+        try {
+          stream.on("error", () => {});
+        } catch {}
+        try {
+          stream.end();
+        } catch {}
+        try {
+          stream.destroy();
+        } catch {}
+      };
+      closePipe(proc.stdin);
+      closePipe(proc.stdout);
+      closePipe(proc.stderr);
+
+      // SIGTERM is a request, not a guarantee: a child that traps or ignores
+      // it must still die. Escalate to SIGKILL after the grace window, and
+      // disarm the timer the moment the child exits.
+      if (proc.exitCode === null && proc.signalCode === null) {
+        const killTimer = setTimeout(() => {
+          if (proc.exitCode === null && proc.signalCode === null) {
+            try {
+              proc.kill("SIGKILL");
+            } catch {}
+          }
+        }, this.killGraceMs);
+        if (typeof killTimer.unref === "function") killTimer.unref();
+        const disarm = () => clearTimeout(killTimer);
+        proc.once("exit", disarm);
+        proc.once("close", disarm);
+      }
     }
   }
 }
@@ -1040,6 +1115,7 @@ export class DshAcpPool extends WorkerPool {
     truncate,
     log = () => {},
     cancelGraceMs = 800,
+    killGraceMs = 1500,
   }) {
     super({
       workerPrefix: "dsh",
@@ -1061,6 +1137,7 @@ export class DshAcpPool extends WorkerPool {
           workerId,
           onExit,
           cancelGraceMs,
+          killGraceMs,
         }),
     });
 
@@ -1071,5 +1148,6 @@ export class DshAcpPool extends WorkerPool {
     this.resolveTimeoutMs = resolveTimeoutMs;
     this.truncate = truncate;
     this.cancelGraceMs = cancelGraceMs;
+    this.killGraceMs = killGraceMs;
   }
 }
