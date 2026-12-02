@@ -461,6 +461,20 @@ async function runTurn(session, content, turn) {
     // state event, forcing the client to dispose the unconfirmed worker.
     return;
   }
+  if (text.includes("BACKEND_STOP_TURN")) {
+    // Simulate an external/server-side stop: the backend terminates the turn
+    // on its own without a local session/stop request.
+    await delay(10);
+    const turnId = currentTurnId(session, turn);
+    session.revision += 1;
+    notify("state.updated", {
+      sessionId: session.id,
+      ...(turnId ? { turnId } : {}),
+      revision: session.revision,
+      reason: "prompt_stopped",
+    });
+    return;
+  }
   if (text.includes("STALE_SLOW_TURN")) {
     session.stopDelayMs = 2500;
     await delay(1500);

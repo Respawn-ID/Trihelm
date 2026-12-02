@@ -91,11 +91,18 @@ function emptyRoutingEntry() {
     scopeViolations: 0,
     confirmedReworks: 0,
     avgDurationMs: 0,
+    durationSamples: 0,
     lastUpdatedAt: null,
   };
 }
 
-function finiteNonNegative(value, fallback = 0) {
+/**
+ * Converts a persisted number without ever invoking user-controlled
+ * `toString`/`valueOf` hooks on objects. A corrupt `{ toString: null }` field
+ * must degrade to the fallback instead of throwing inside `readState()`.
+ */
+export function safeNonNegNumber(value, fallback = 0) {
+  if (typeof value !== "number" && typeof value !== "string") return fallback;
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
@@ -103,13 +110,14 @@ function finiteNonNegative(value, fallback = 0) {
 function normalizeRoutingEntry(entry) {
   const out = emptyRoutingEntry();
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) return out;
-  out.alpha = finiteNonNegative(entry.alpha);
-  out.beta = finiteNonNegative(entry.beta);
-  out.samples = finiteNonNegative(entry.samples);
-  out.cleanRuns = finiteNonNegative(entry.cleanRuns);
-  out.scopeViolations = finiteNonNegative(entry.scopeViolations);
-  out.confirmedReworks = finiteNonNegative(entry.confirmedReworks);
-  out.avgDurationMs = finiteNonNegative(entry.avgDurationMs);
+  out.alpha = safeNonNegNumber(entry.alpha);
+  out.beta = safeNonNegNumber(entry.beta);
+  out.samples = safeNonNegNumber(entry.samples);
+  out.cleanRuns = safeNonNegNumber(entry.cleanRuns);
+  out.scopeViolations = safeNonNegNumber(entry.scopeViolations);
+  out.confirmedReworks = safeNonNegNumber(entry.confirmedReworks);
+  out.avgDurationMs = safeNonNegNumber(entry.avgDurationMs);
+  out.durationSamples = safeNonNegNumber(entry.durationSamples);
   out.lastUpdatedAt =
     typeof entry.lastUpdatedAt === "string" && entry.lastUpdatedAt
       ? entry.lastUpdatedAt
@@ -120,9 +128,15 @@ function normalizeRoutingEntry(entry) {
 export function decayRoutingEntry(entry, now = Date.now(), halfLifeMs = ROUTING_HALF_LIFE_MS) {
   const normalized = normalizeRoutingEntry(entry);
   const halfLife = normalizeHalfLifeMs(halfLifeMs);
+  const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
   const timestamp = normalized.lastUpdatedAt ? Date.parse(normalized.lastUpdatedAt) : NaN;
-  const elapsedMs = Number.isFinite(timestamp) ? Math.max(0, Number(now) - timestamp) : 0;
+  const elapsedMs = Number.isFinite(timestamp) ? Math.max(0, nowMs - timestamp) : 0;
   const factor = elapsedMs > 0 ? Math.pow(0.5, elapsedMs / halfLife) : 1;
+  // Anchor the result to the later of the previous timestamp and `now`. This
+  // keeps persisted time monotonic on clock rollback and makes a second decay
+  // at the same `now` a no-op instead of double-decaying the posterior.
+  const nextTs = Number.isFinite(timestamp) && timestamp > 0 ? Math.max(timestamp, nowMs) : nowMs;
+  const nextTsIso = new Date(nextTs).toISOString();
   return {
     alpha: normalized.alpha * factor,
     beta: normalized.beta * factor,
@@ -133,7 +147,9 @@ export function decayRoutingEntry(entry, now = Date.now(), halfLifeMs = ROUTING_
     scopeViolations: normalized.scopeViolations,
     confirmedReworks: normalized.confirmedReworks,
     avgDurationMs: normalized.avgDurationMs,
-    lastUpdatedAt: normalized.lastUpdatedAt,
+    durationSamples: normalized.durationSamples,
+    lastUpdatedAt: nextTsIso,
+    decayedThrough: nextTsIso,
   };
 }
 
@@ -176,19 +192,169 @@ function getOrCreateRoutingEntry(state, taskType, poolId) {
 function mutateRoutingEntry(state, taskType, poolId, now, halfLifeMs, mutate) {
   if (!taskType || !poolId) return null;
   const current = getOrCreateRoutingEntry(state, taskType, poolId);
-  const decayed = decayRoutingEntry(current, now, halfLifeMs);
+  const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const decayed = decayRoutingEntry(current, nowMs, halfLifeMs);
   mutate(decayed);
-  decayed.lastUpdatedAt = new Date(now).toISOString();
+  const previousMs = current?.lastUpdatedAt ? Date.parse(current.lastUpdatedAt) : 0;
+  const nextTs = previousMs > 0 ? Math.max(previousMs, nowMs) : nowMs;
+  decayed.lastUpdatedAt = new Date(nextTs).toISOString();
+  decayed.decayedThrough = decayed.lastUpdatedAt;
   ensureRoutingStats(state)[taskType][poolId] = decayed;
   return decayed;
 }
 
-function updateRoutingEma(previous, durationMs, emaAlpha = ROUTING_EMA_ALPHA) {
-  const dur = Math.max(0, Math.round(Number(durationMs) || 0));
-  const prev = Math.max(0, Number(previous) || 0);
+/**
+ * Updates the duration EMA in place. The first observation (including a real
+ * zero-duration sample) initializes the average instead of being mistaken for
+ * "no data", and internal values keep full float precision.
+ */
+function updateRoutingEma(entry, durationMs, emaAlpha = ROUTING_EMA_ALPHA) {
+  const dur = Number(durationMs);
+  if (!Number.isFinite(dur) || dur < 0 || !entry || typeof entry !== "object") return entry;
   const alpha = Math.min(1, Math.max(Number.EPSILON, Number(emaAlpha) || ROUTING_EMA_ALPHA));
-  if (prev <= 0) return dur;
-  return Math.round(prev * (1 - alpha) + dur * alpha);
+  const samples = safeNonNegNumber(entry.durationSamples);
+  if (samples <= 0 || entry.avgDurationMs == null) {
+    entry.avgDurationMs = dur;
+    entry.durationSamples = 1;
+    return entry;
+  }
+  entry.avgDurationMs = safeNonNegNumber(entry.avgDurationMs) * (1 - alpha) + dur * alpha;
+  entry.durationSamples = samples + 1;
+  return entry;
+}
+
+function emptyDailyBucket() {
+  return {
+    calls: 0,
+    succeeded: 0,
+    failed: 0,
+    reworkCalls: 0,
+    verdictRejections: 0,
+    quotaErrors: 0,
+    rateLimitErrors: 0,
+    authErrors: 0,
+    totalDurationMs: 0,
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    lastUsedAt: null,
+  };
+}
+
+/**
+ * Sanitizes one daily bucket independently. Callers can then trust every
+ * counter even if a single persisted field was corrupted.
+ */
+function sanitizeDailyBucket(raw) {
+  const bucket = emptyDailyBucket();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return bucket;
+  bucket.calls = safeNonNegNumber(raw.calls);
+  bucket.succeeded = safeNonNegNumber(raw.succeeded);
+  bucket.failed = safeNonNegNumber(raw.failed);
+  bucket.reworkCalls = safeNonNegNumber(raw.reworkCalls);
+  bucket.verdictRejections = safeNonNegNumber(raw.verdictRejections);
+  bucket.quotaErrors = safeNonNegNumber(raw.quotaErrors);
+  bucket.rateLimitErrors = safeNonNegNumber(raw.rateLimitErrors);
+  bucket.authErrors = safeNonNegNumber(raw.authErrors);
+  bucket.totalDurationMs = safeNonNegNumber(raw.totalDurationMs);
+  bucket.inputTokens = safeNonNegNumber(raw.inputTokens);
+  bucket.cachedInputTokens = safeNonNegNumber(raw.cachedInputTokens);
+  bucket.outputTokens = safeNonNegNumber(raw.outputTokens);
+  bucket.lastUsedAt = typeof raw.lastUsedAt === "string" ? raw.lastUsedAt : null;
+  return bucket;
+}
+
+function sanitizeTaskRecord(raw, fallbackTaskId, now) {
+  const task = {
+    taskId: fallbackTaskId,
+    attempts: 0,
+    implAttempts: 0,
+    reworkAttempts: 0,
+    verdictRejections: 0,
+    totalDurationMs: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    modelsUsed: [],
+    acceptance: null,
+    lastTool: null,
+    lastStatus: null,
+    authorPoolId: null,
+    authorTaskType: null,
+    pendingRejection: false,
+    createdAt: new Date(now).toISOString(),
+    updatedAt: new Date(now).toISOString(),
+  };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return task;
+  task.taskId =
+    typeof raw.taskId === "string" && raw.taskId ? raw.taskId : fallbackTaskId;
+  task.attempts = safeNonNegNumber(raw.attempts);
+  task.implAttempts = safeNonNegNumber(raw.implAttempts, task.attempts);
+  task.reworkAttempts = safeNonNegNumber(raw.reworkAttempts);
+  task.verdictRejections = safeNonNegNumber(raw.verdictRejections);
+  task.totalDurationMs = safeNonNegNumber(raw.totalDurationMs);
+  task.inputTokens = safeNonNegNumber(raw.inputTokens);
+  task.outputTokens = safeNonNegNumber(raw.outputTokens);
+  task.modelsUsed = Array.isArray(raw.modelsUsed)
+    ? raw.modelsUsed.filter((value) => typeof value === "string")
+    : [];
+  task.acceptance = typeof raw.acceptance === "string" ? raw.acceptance : null;
+  task.lastTool = typeof raw.lastTool === "string" ? raw.lastTool : null;
+  task.lastStatus = typeof raw.lastStatus === "string" ? raw.lastStatus : null;
+  task.authorPoolId = typeof raw.authorPoolId === "string" ? raw.authorPoolId : null;
+  task.authorTaskType = typeof raw.authorTaskType === "string" ? raw.authorTaskType : null;
+  task.pendingRejection = normalizePendingRejection(raw.pendingRejection, task);
+  task.createdAt =
+    typeof raw.createdAt === "string" && raw.createdAt
+      ? raw.createdAt
+      : new Date(now).toISOString();
+  task.updatedAt =
+    typeof raw.updatedAt === "string" && raw.updatedAt
+      ? raw.updatedAt
+      : new Date(now).toISOString();
+  return task;
+}
+
+function normalizePendingRejection(value, task = {}) {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    const authorPoolId =
+      typeof value.authorPoolId === "string" && value.authorPoolId
+        ? value.authorPoolId
+        : null;
+    if (!authorPoolId) return false;
+    return {
+      authorPoolId,
+      authorTaskType:
+        typeof value.authorTaskType === "string" ? value.authorTaskType : null,
+    };
+  }
+  // Legacy boolean payloads can be upgraded only when the author is known.
+  if (value === true && typeof task.authorPoolId === "string" && task.authorPoolId) {
+    return {
+      authorPoolId: task.authorPoolId,
+      authorTaskType:
+        typeof task.authorTaskType === "string" ? task.authorTaskType : null,
+    };
+  }
+  return false;
+}
+
+function pendingRejectionOf(task) {
+  if (task?.pendingRejection && typeof task.pendingRejection === "object") {
+    const authorPoolId =
+      typeof task.pendingRejection.authorPoolId === "string"
+        ? task.pendingRejection.authorPoolId
+        : null;
+    if (authorPoolId) {
+      return {
+        authorPoolId,
+        authorTaskType:
+          typeof task.pendingRejection.authorTaskType === "string"
+            ? task.pendingRejection.authorTaskType
+            : null,
+      };
+    }
+  }
+  return null;
 }
 
 export function resolveModelKey(tool, args = {}, result = null) {
@@ -241,16 +407,60 @@ export function normalizeErrorFingerprint(message) {
     .slice(0, 120);
 }
 
-function resolveCooldownExpiryMs(entry) {
+function parseTimestampMs(value) {
+  if (typeof value !== "string" && typeof value !== "number") return 0;
+  const parsed = typeof value === "number" ? value : Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function resolveCooldownExpiryMs(entry) {
   if (entry?.expiresAt) {
-    const parsed = Date.parse(entry.expiresAt);
-    if (Number.isFinite(parsed)) return parsed;
+    const parsed = parseTimestampMs(entry.expiresAt);
+    if (parsed) return parsed;
   }
-  const recordedMs = entry?.recordedAt ? Date.parse(entry.recordedAt) : 0;
+  const recordedMs = parseTimestampMs(entry?.recordedAt);
   if (!recordedMs) return 0;
   const fallbackTtl =
     COOLDOWN_POLICY[entry?.errorKind]?.ttlMs ?? COOLDOWN_POLICY.quota_exhausted.ttlMs;
   return recordedMs + fallbackTtl;
+}
+
+/**
+ * Shared cooldown evaluation used by both dispatch (`checkCooldown`) and the
+ * adaptive router, so expiry and blocksDispatch semantics cannot diverge.
+ */
+export function evaluateCooldownEntry(entry, now = Date.now()) {
+  const nowMs = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    return { active: false, blocksDispatch: false, remainingMs: 0, entry: null };
+  }
+  const expiresMs = resolveCooldownExpiryMs(entry);
+  const remainingMs = Math.max(0, expiresMs - nowMs);
+  if (remainingMs <= 0) {
+    return { active: false, blocksDispatch: false, remainingMs: 0, entry: null };
+  }
+  const policy = COOLDOWN_POLICY[entry.errorKind] || { blocksDispatch: true };
+  const blocksDispatch =
+    typeof entry.blocksDispatch === "boolean" ? entry.blocksDispatch : Boolean(policy.blocksDispatch);
+  return { active: true, blocksDispatch, remainingMs, entry };
+}
+
+export function isCooldownEntryActive(entry, now = Date.now()) {
+  return evaluateCooldownEntry(entry, now).active;
+}
+
+/**
+ * Evaluates one exact dispatch key. Key-only entries (no `backend` field) are
+ * supported because dispatch keys are self-describing (`dsh:...`).
+ */
+export function evaluateCooldownMap(cooldowns, targetKey, now = Date.now()) {
+  if (!cooldowns || typeof cooldowns !== "object" || !targetKey) {
+    return { key: targetKey || null, active: false, blocksDispatch: false, remainingMs: 0, entry: null };
+  }
+  if (!hasOwn(cooldowns, targetKey)) {
+    return { key: targetKey, active: false, blocksDispatch: false, remainingMs: 0, entry: null };
+  }
+  return { key: targetKey, ...evaluateCooldownEntry(cooldowns[targetKey], now) };
 }
 
 function resolveLoopScopeKey(args = {}) {
@@ -287,13 +497,23 @@ export class TelemetryStore {
       const parsed = JSON.parse(fs.readFileSync(this.metricsPath, "utf8"));
       const daily = toNullProtoDict(parsed?.daily);
       for (const dayKey of Object.keys(daily)) {
-        daily[dayKey] = toNullProtoDict(daily[dayKey]);
+        const rawBuckets = toNullProtoDict(daily[dayKey]);
+        const buckets = Object.create(null);
+        for (const [key, rawBucket] of Object.entries(rawBuckets)) {
+          buckets[key] = sanitizeDailyBucket(rawBucket);
+        }
+        daily[dayKey] = buckets;
+      }
+      const rawTasks = toNullProtoDict(parsed?.tasks);
+      const tasks = Object.create(null);
+      for (const [taskId, rawTask] of Object.entries(rawTasks)) {
+        tasks[taskId] = sanitizeTaskRecord(rawTask, taskId, Date.now());
       }
       return {
         version: 3,
         daily,
         cooldowns: toNullProtoDict(parsed?.cooldowns),
-        tasks: toNullProtoDict(parsed?.tasks),
+        tasks,
         loops: toNullProtoDict(parsed?.loops),
         routingStats: readRoutingStats(parsed?.routingStats),
       };
@@ -327,26 +547,26 @@ export class TelemetryStore {
     }
 
     for (const [k, entry] of Object.entries(state.tasks)) {
-      const updatedMs = entry?.updatedAt ? Date.parse(entry.updatedAt) : 0;
+      const updatedMs = parseTimestampMs(entry?.updatedAt);
       if (!updatedMs || now - updatedMs > TASK_TTL_MS) {
         delete state.tasks[k];
       }
     }
     const remainingTasks = Object.entries(state.tasks).sort(
-      (a, b) => Date.parse(b[1]?.updatedAt || 0) - Date.parse(a[1]?.updatedAt || 0)
+      (a, b) => parseTimestampMs(b[1]?.updatedAt) - parseTimestampMs(a[1]?.updatedAt)
     );
     for (const [staleKey] of remainingTasks.slice(MAX_TASKS_RETAINED)) {
       delete state.tasks[staleKey];
     }
 
     for (const [k, entry] of Object.entries(state.loops)) {
-      const updatedMs = entry?.updatedAt ? Date.parse(entry.updatedAt) : 0;
+      const updatedMs = parseTimestampMs(entry?.updatedAt);
       if (!updatedMs || now - updatedMs > LOOP_TTL_MS) {
         delete state.loops[k];
       }
     }
     const remainingLoops = Object.entries(state.loops).sort(
-      (a, b) => Date.parse(b[1]?.updatedAt || 0) - Date.parse(a[1]?.updatedAt || 0)
+      (a, b) => parseTimestampMs(b[1]?.updatedAt) - parseTimestampMs(a[1]?.updatedAt)
     );
     for (const [staleKey] of remainingLoops.slice(MAX_LOOPS_RETAINED)) {
       delete state.loops[staleKey];
@@ -358,23 +578,16 @@ export class TelemetryStore {
     const state = this.readState();
     this.prune(state, now);
     const entry = hasOwn(state.cooldowns, key) ? state.cooldowns[key] : null;
-    if (!entry) {
+    const evaluated = evaluateCooldownEntry(entry, now);
+    if (!evaluated.active) {
       return { blocked: false, advisory: false, key, entry: null, remainingMs: 0 };
     }
-    const expiresMs = resolveCooldownExpiryMs(entry);
-    const remainingMs = Math.max(0, expiresMs - now);
-    if (remainingMs <= 0) {
-      return { blocked: false, advisory: false, key, entry: null, remainingMs: 0 };
-    }
-    const policy = COOLDOWN_POLICY[entry.errorKind] || { blocksDispatch: true };
-    const blocksDispatch =
-      typeof entry.blocksDispatch === "boolean" ? entry.blocksDispatch : policy.blocksDispatch;
     return {
-      blocked: blocksDispatch,
-      advisory: !blocksDispatch,
+      blocked: evaluated.blocksDispatch,
+      advisory: !evaluated.blocksDispatch,
       key,
-      entry,
-      remainingMs,
+      entry: evaluated.entry,
+      remainingMs: evaluated.remainingMs,
     };
   }
 
@@ -413,26 +626,15 @@ export class TelemetryStore {
 
     if (!hasOwn(state.daily, day)) state.daily[day] = Object.create(null);
     const bucket = hasOwn(state.daily[day], key)
-      ? state.daily[day][key]
-      : {
-          calls: 0,
-          succeeded: 0,
-          failed: 0,
-          reworkCalls: 0,
-          verdictRejections: 0,
-          quotaErrors: 0,
-          rateLimitErrors: 0,
-          authErrors: 0,
-          totalDurationMs: 0,
-          inputTokens: 0,
-          cachedInputTokens: 0,
-          outputTokens: 0,
-          lastUsedAt: null,
-        };
-    if (typeof bucket.reworkCalls !== "number") bucket.reworkCalls = 0;
-    if (typeof bucket.verdictRejections !== "number") bucket.verdictRejections = 0;
+      ? sanitizeDailyBucket(state.daily[day][key])
+      : emptyDailyBucket();
 
-    const dur = Math.max(0, Math.round(Number(durationMs) || 0));
+    const parsedDuration = Number(durationMs);
+    const hasValidDuration =
+      typeof durationMs !== "object" &&
+      Number.isFinite(parsedDuration) &&
+      parsedDuration >= 0;
+    const dur = hasValidDuration ? parsedDuration : 0;
     bucket.calls += 1;
     bucket.totalDurationMs += dur;
     bucket.lastUsedAt = new Date(now).toISOString();
@@ -444,9 +646,15 @@ export class TelemetryStore {
     if (Number.isFinite(cachedTok) && cachedTok > 0) bucket.cachedInputTokens += cachedTok;
     if (Number.isFinite(outTok) && outTok > 0) bucket.outputTokens += outTok;
 
+    // A backend may report a stop even when the transport call itself
+    // resolved. Never let that masquerade as a clean routing success or as
+    // authorship evidence.
+    const backendCancelled =
+      result?.stopReason === "cancelled" || result?.stopReason === "prompt_stopped";
+    const effectiveOk = ok && !backendCancelled;
     const verdictValue = result?.parsedVerdict?.verdict || null;
-    const isVerdictRejected = ok && verdictValue === "REJECTED";
-    const isVerdictAccepted = ok && verdictValue === "ACCEPTED";
+    const isVerdictRejected = effectiveOk && verdictValue === "REJECTED";
+    const isVerdictAccepted = effectiveOk && verdictValue === "ACCEPTED";
     if (isVerdictRejected) {
       bucket.verdictRejections += 1;
     }
@@ -504,28 +712,34 @@ export class TelemetryStore {
       ? result.scopeAudit.violations
       : [];
     const scopeViolated = scopeViolations.length > 0;
-    const failureKind = ok ? null : errorInfo?.errorKind || "backend_error";
-    const environmentFailure = Boolean(failureKind && NON_LOOP_ERROR_KINDS.has(failureKind));
+    const failureKind = effectiveOk
+      ? null
+      : backendCancelled
+        ? "cancelled"
+        : errorInfo?.errorKind || "backend_error";
+    const environmentFailure = Boolean(
+      !effectiveOk && failureKind && NON_LOOP_ERROR_KINDS.has(failureKind)
+    );
 
-    if (!isReviewTurn && isWorkerPool) {
-      if (!ok && !environmentFailure) {
+    if (!isReviewTurn && isWorkerPool && !backendCancelled) {
+      if (!effectiveOk && !environmentFailure) {
         mutateRoutingEntry(state, taskType, poolId, now, halfLifeMs, (entry) => {
           entry.beta += 1;
           entry.samples += 1;
         });
-      } else if (ok && scopeViolated) {
+      } else if (effectiveOk && scopeViolated) {
         mutateRoutingEntry(state, taskType, poolId, now, halfLifeMs, (entry) => {
           entry.beta += 1;
           entry.scopeViolations += 1;
           entry.samples += 1;
-          entry.avgDurationMs = updateRoutingEma(entry.avgDurationMs, dur, emaAlpha);
+          if (hasValidDuration) updateRoutingEma(entry, dur, emaAlpha);
         });
-      } else if (ok && !scopeViolated) {
+      } else if (effectiveOk && !scopeViolated) {
         mutateRoutingEntry(state, taskType, poolId, now, halfLifeMs, (entry) => {
           entry.alpha += 1;
           entry.cleanRuns += 1;
           entry.samples += 1;
-          entry.avgDurationMs = updateRoutingEma(entry.avgDurationMs, dur, emaAlpha);
+          if (hasValidDuration) updateRoutingEma(entry, dur, emaAlpha);
         });
       }
     }
@@ -535,55 +749,41 @@ export class TelemetryStore {
     const rawTaskId =
       typeof args?.taskId === "string" && args.taskId.trim() ? args.taskId.trim() : null;
     if (rawTaskId && rawTaskId !== "__proto__" && rawTaskId !== "prototype") {
-      const task = hasOwn(state.tasks, rawTaskId)
-        ? state.tasks[rawTaskId]
-        : {
-            taskId: rawTaskId,
-            attempts: 0,
-            reworkAttempts: 0,
-            verdictRejections: 0,
-            totalDurationMs: 0,
-            inputTokens: 0,
-            outputTokens: 0,
-            modelsUsed: [],
-            acceptance: null,
-            lastTool: null,
-            lastStatus: null,
-            authorPoolId: null,
-            authorTaskType: null,
-            pendingRejection: false,
-            createdAt: new Date(now).toISOString(),
-            updatedAt: new Date(now).toISOString(),
-          };
-      if (typeof task.pendingRejection !== "boolean") task.pendingRejection = false;
-      if (typeof task.authorPoolId !== "string") task.authorPoolId = null;
-      if (typeof task.authorTaskType !== "string") task.authorTaskType = null;
+      const task = sanitizeTaskRecord(
+        hasOwn(state.tasks, rawTaskId) ? state.tasks[rawTaskId] : null,
+        rawTaskId,
+        now
+      );
+      // Historical tasks did not track implementation turns separately.
+      task.implAttempts = Number.isFinite(task.implAttempts)
+        ? task.implAttempts
+        : Number.isFinite(task.attempts)
+          ? task.attempts
+          : 0;
 
       task.attempts += 1;
-      const isRework = task.attempts > 1 && !args?.verdictMode;
-      if (isRework) {
-        task.reworkAttempts += 1;
-        bucket.reworkCalls += 1;
+      if (!isReviewTurn) {
+        task.implAttempts += 1;
+        if (task.implAttempts > 1) {
+          task.reworkAttempts += 1;
+          bucket.reworkCalls += 1;
+        }
       }
       if (isVerdictRejected) {
         task.verdictRejections += 1;
       }
 
-      if (
-        isRework &&
-        !isReviewTurn &&
-        task.pendingRejection === true &&
-        task.authorPoolId &&
-        !environmentFailure
-      ) {
+      const pending = pendingRejectionOf(task);
+      if (!isReviewTurn && pending && effectiveOk) {
         // A real rework after a review rejection is proof the reviewer was
-        // correct. Only now do we penalize the authoring pool, which avoids
-        // punishing pools for hallucinated reviewer findings. Environment
-        // failures are excluded so a rate-limited retry proves nothing.
+        // correct. Only now do we penalize the authoring pool, and always the
+        // pool that actually authored this task (not the retry backend). A
+        // failed/rate-limited/timed-out retry leaves the pending rejection
+        // untouched so the next clean implementation turn can still confirm it.
         mutateRoutingEntry(
           state,
-          task.authorTaskType || taskType,
-          task.authorPoolId,
+          pending.authorTaskType || taskType,
+          pending.authorPoolId,
           now,
           halfLifeMs,
           (entry) => {
@@ -594,8 +794,9 @@ export class TelemetryStore {
         task.pendingRejection = false;
       }
 
-      if (!isReviewTurn && isWorkerPool) {
-        // First/most-recent non-verdict worker pool that authored this task.
+      if (!isReviewTurn && isWorkerPool && effectiveOk) {
+        // First/most-recent clean non-review worker turn that authored this
+        // task. Failed turns must never steal authorship from the real author.
         task.authorPoolId = poolId;
         task.authorTaskType = taskType;
       }
@@ -615,8 +816,13 @@ export class TelemetryStore {
           task.pendingRejection = false;
         } else if (isVerdictRejected) {
           // Do not penalize immediately: wait for a genuine rework to confirm
-          // that the rejection reflected a real defect.
-          task.pendingRejection = true;
+          // that the rejection reflected a real defect. Bind the rejection to
+          // the reviewed author so a cross-pool retry cannot shift the blame.
+          task.pendingRejection = {
+            authorPoolId: task.authorPoolId,
+            authorTaskType:
+              typeof task.authorTaskType === "string" ? task.authorTaskType : null,
+          };
         }
       }
 
@@ -631,8 +837,10 @@ export class TelemetryStore {
         task.acceptance = args.acceptance.trim().slice(0, 300);
       }
       task.lastTool = tool;
-      task.lastStatus = !ok
-        ? errorInfo?.errorKind || "failed"
+      task.lastStatus = !effectiveOk
+        ? backendCancelled
+          ? "cancelled"
+          : errorInfo?.errorKind || "failed"
         : verdictValue
           ? `verdict_${verdictValue.toLowerCase()}`
           : "completed";
@@ -642,6 +850,7 @@ export class TelemetryStore {
       taskSummary = {
         taskId: task.taskId,
         attempt: task.attempts,
+        implAttempts: task.implAttempts,
         reworkAttempts: task.reworkAttempts,
         verdictRejections: task.verdictRejections,
         lastStatus: task.lastStatus,
@@ -736,7 +945,13 @@ export class TelemetryStore {
     for (const [taskType, pools] of Object.entries(state.routingStats)) {
       const poolSnapshot = Object.create(null);
       for (const [poolId, entry] of Object.entries(pools || {})) {
-        poolSnapshot[poolId] = decayRoutingEntry(entry, now, halfLifeMs);
+        const decayed = decayRoutingEntry(entry, now, halfLifeMs);
+        // Internal state keeps full float precision; only public snapshots
+        // round the duration average for display.
+        poolSnapshot[poolId] = {
+          ...decayed,
+          avgDurationMs: Math.round(decayed.avgDurationMs),
+        };
       }
       snapshot[taskType] = poolSnapshot;
     }
@@ -765,10 +980,10 @@ export class TelemetryStore {
 
     const activeLoops = Object.values(state.loops)
       .filter((entry) => entry && entry.consecutiveFailures >= 2)
-      .sort((a, b) => Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0));
+      .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt));
 
     const recentTasks = Object.values(state.tasks)
-      .sort((a, b) => Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0))
+      .sort((a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt))
       .slice(0, 10);
 
     return {

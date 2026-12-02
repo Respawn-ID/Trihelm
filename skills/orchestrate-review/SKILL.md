@@ -52,7 +52,7 @@ Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派
 - `confident`：样本足够，直接按建议走；
 - 建议的池子不可用时**回退（fallback）**到其他健康且空闲的池子，不要硬等。
 
-派单时请带上 `taskType`：`feature`（新功能）、`bugfix`（修 Bug）、`test`（补测试）、`refactor`（重构）、`large_context`（整仓/大上下文）、`review`（只读复查）。同一任务线复用同一个 `taskId`，不同 `taskId` 分开记账——这样某个任务碰到额度不足/限流，只会进冷却和配额统计，不会被算成这个池子“能力不行”；复查方提出的问题也要等主控核实后才计数，没被证实的误报不会拉低任何池子的评分。
+派单时请带上 `taskType`：`feature`（新功能）、`bugfix`（修 Bug）、`test`（补测试）、`refactor`（重构）、`large_context`（整仓/大上下文）、`review`（只读复查）。其中 `review` 只是遥测标签，复查仍走跨模型家族的验证规则，因此 `routing.activeRecommendation` 对 `review` 返回 `mode: "not_applicable"`，不会伪造 worker-pool 建议；自适应建议只覆盖实现类 `taskType`。同一任务线复用同一个 `taskId`，不同 `taskId` 分开记账——这样某个任务碰到额度不足/限流，只会进冷却和配额统计，不会被算成这个池子“能力不行”；复查方提出的问题也要等主控核实后才计数，没被证实的误报不会拉低任何池子的评分。
 
 ---
 

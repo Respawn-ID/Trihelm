@@ -141,10 +141,37 @@ function resolveInputImages(images, cwd) {
   return resolved;
 }
 
+const VALID_TASK_TYPE_SET = new Set(VALID_TASK_TYPES);
+
+/**
+ * Shared strict `taskType` validator for every backend. Omitted values stay
+ * omitted so telemetry can apply its tool/verdict-aware default (`review` for
+ * verifier turns, `general` otherwise); anything provided must be one of the
+ * documented adaptive task categories.
+ */
+function validateTaskType(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string") {
+    throw new Error(
+      `Invalid taskType ${JSON.stringify(raw)}; expected a string. Valid values: ${VALID_TASK_TYPES.join(
+        ", "
+      )}.`
+    );
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (!VALID_TASK_TYPE_SET.has(normalized)) {
+    throw new Error(
+      `Invalid taskType ${JSON.stringify(raw)}. Valid values: ${VALID_TASK_TYPES.join(", ")}.`
+    );
+  }
+  return normalized;
+}
+
 function validateCodexArgs(args) {
   if (!args?.prompt || typeof args.prompt !== "string") {
     throw new Error("`prompt` (string) is required.");
   }
+  validateTaskType(args.taskType);
   const cwd = resolveCwd(args.cwd);
   resolveInputImages(args.images, cwd);
   const effectiveArgs = {
@@ -358,7 +385,7 @@ async function runCodex(args, { signal, onProgress, isAsync = false } = {}) {
     };
 
     if (verdictPrep.active) {
-      const parsed = parseVerdictResponse(finalResponse, { cwd });
+      const parsed = parseVerdictResponse(finalResponse, { cwd, strictEvidence: true });
       if (parsed.ok) {
         payload.parsedVerdict = parsed.verdict;
         if (parsed.consistencyWarning) {
@@ -584,6 +611,7 @@ function validateDshArgs(args) {
   if (!args?.prompt || typeof args.prompt !== "string") {
     throw new Error("`prompt` (string) is required.");
   }
+  validateTaskType(args.taskType);
   resolveCwd(args.cwd);
   const effectiveArgs = {
     ...args,
@@ -622,6 +650,7 @@ function validateZcodeArgs(args) {
   if (!args?.prompt || typeof args.prompt !== "string") {
     throw new Error("`prompt` (string) is required.");
   }
+  validateTaskType(args.taskType);
   resolveCwd(args.cwd);
   const effectiveArgs = {
     ...args,
@@ -683,7 +712,7 @@ async function runPooledBackend({
     backend === "zcode" ? payload.response || "" : payload.response;
   if (verdictPrep.active) {
     payload.verdictMode = true;
-    const parsed = parseVerdictResponse(rawResponse, { cwd });
+    const parsed = parseVerdictResponse(rawResponse, { cwd, strictEvidence: true });
     if (parsed.ok) {
       payload.parsedVerdict = parsed.verdict;
       if (parsed.consistencyWarning) {
@@ -1122,6 +1151,8 @@ class JobManager {
 const jobManager = new JobManager(JOBS_DIR);
 
 async function checkStatus(args = {}) {
+  // Fail fast on invalid taskType before probing three backend processes.
+  validateTaskType(args?.taskType);
   const result = {
     version: SERVER_VERSION,
     codex: {
@@ -1209,10 +1240,7 @@ async function checkStatus(args = {}) {
   result.dsh.pool = dshPoolStats;
   result.zcode.pool = zcodePoolStats;
 
-  const requestedTaskType =
-    typeof args?.taskType === "string" && args.taskType.trim()
-      ? args.taskType.trim().toLowerCase()
-      : null;
+  const requestedTaskType = validateTaskType(args?.taskType) ?? null;
   result.routing = buildRoutingOverview({
     routingStats: telemetry.getRoutingStatsSnapshot(),
     poolStates: {
@@ -1779,7 +1807,10 @@ async function handleMcpRequest(msg) {
         payload = await dispatchBackendTool({
           toolName: name,
           toolArgs,
-          validate: (args) => resolveCwd(args?.cwd),
+          validate: (args) => {
+            validateTaskType(args?.taskType);
+            resolveCwd(args?.cwd);
+          },
           runner: runCodexReview,
           onProgress,
         });

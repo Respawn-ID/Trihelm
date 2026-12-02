@@ -922,6 +922,22 @@ export class DshAcpClient {
           }
         );
 
+        if (
+          promptRes?.stopReason === "cancelled" ||
+          promptRes?.stopReason === "prompt_stopped"
+        ) {
+          // The backend reported cancellation in a normal JSON-RPC result.
+          // Classify it as a cancellation instead of a clean routing success.
+          const stopErr = createAbortError(
+            `DSH prompt was stopped by the backend (${promptRes.stopReason})`
+          );
+          stopErr.sessionId = sessionId;
+          stopErr.workerId = this.workerId;
+          stopErr.stopReason = promptRes.stopReason;
+          stopErr.backendCancelled = true;
+          throw stopErr;
+        }
+
         const responseText = this.activeTurn.textChunks.join("");
         const toolCalls = Array.from(this.activeTurn.toolCalls.values());
         const deniedActions = this.activeTurn.deniedActions;
@@ -945,8 +961,11 @@ export class DshAcpClient {
         let outErr = err;
         const cancelled = err?.name === "AbortError";
         const timedOut = /timed\s*out/i.test(String(err?.message || ""));
+        // A backend-reported stop already settled the prompt RPC; sending
+        // session/cancel again would be a pointless second cancellation.
+        const backendCancelled = err?.backendCancelled === true;
 
-        if ((cancelled || timedOut) && sessionId) {
+        if ((cancelled || timedOut) && sessionId && !backendCancelled) {
           // Suppress late session/update chunks for the abandoned turn while
           // waiting for the original RPC to settle.
           if (this.activeTurn) this.activeTurn.aborted = true;

@@ -315,3 +315,211 @@ test("auditVerdictEvidence is exported and returns plain warning strings", () =>
   assert.deepEqual(auditVerdictEvidence([], {}), []);
   assert.deepEqual(auditVerdictEvidence(undefined, {}), []);
 });
+
+// ---------------------------------------------------------------------------
+// v1.7.0 regression coverage: symlink containment, read budgets, strict mode
+// ---------------------------------------------------------------------------
+
+test("symlinked file and symlinked parent directory escaping cwd are rejected", () => {
+  const { root, repoDir } = makeTempRepo();
+  try {
+    const outsideFile = path.join(root, "outside-secret.js");
+    fs.writeFileSync(outsideFile, "export const secret = true;\n", "utf8");
+    const outsideDir = path.join(root, "outside-dir");
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, "secret.js"), "export const secret = 1;\n", "utf8");
+
+    fs.symlinkSync(outsideFile, path.join(repoDir, "src", "linked-file.js"), "file");
+    fs.symlinkSync(outsideDir, path.join(repoDir, "linked-dir"), "dir");
+
+    const fileLink = parseVerdict(
+      verdictWith([finding({ file: "src/linked-file.js", line_start: 1, line_end: 1 })]),
+      { cwd: repoDir }
+    );
+    assert.equal(fileLink.ok, true);
+    assert.match(fileLink.evidenceWarnings.join("\n"), /symbolic link|outside the verification cwd/i);
+    assert.doesNotMatch(fileLink.evidenceWarnings.join("\n"), /only has \d+ line\(s\)/);
+
+    const dirLink = parseVerdict(
+      verdictWith([finding({ file: "linked-dir/secret.js", line_start: 1, line_end: 1 })]),
+      { cwd: repoDir }
+    );
+    assert.equal(dirLink.ok, true);
+    assert.match(dirLink.evidenceWarnings.join("\n"), /symbolic link|outside the verification cwd/i);
+    assert.doesNotMatch(dirLink.evidenceWarnings.join("\n"), /only has \d+ line\(s\)/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("per-file read budget emits a budget warning instead of trusting a partial line count", () => {
+  const { root, repoDir } = makeTempRepo();
+  try {
+    const bigFile = path.join(repoDir, "src", "big.js");
+    fs.writeFileSync(bigFile, "const value = 1;\n".repeat(80_000), "utf8");
+    assert.ok(fs.statSync(bigFile).size > 512 * 1024);
+
+    const parsed = parseVerdict(
+      verdictWith([finding({ file: "src/big.js", line_start: 1, line_end: 2 })]),
+      { cwd: repoDir }
+    );
+    assert.equal(parsed.ok, true);
+    assert.match(parsed.evidenceWarnings.join("\n"), /budget/i);
+    assert.match(parsed.evidenceWarnings.join("\n"), /line-range grounding was skipped/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("per-verdict aggregate read budget stops reading additional files", () => {
+  const { root, repoDir } = makeTempRepo();
+  try {
+    const findings = [];
+    // Each file is below the per-file budget but four already consume ~2MB.
+    for (let i = 0; i < 5; i += 1) {
+      const file = `src/chunk-${i}.js`;
+      fs.writeFileSync(
+        path.join(repoDir, file),
+        "line\n" + "a".repeat(500 * 1024),
+        "utf8"
+      );
+      findings.push(finding({ file, line_start: 1, line_end: 1 }));
+    }
+
+    const parsed = parseVerdict(verdictWith(findings), { cwd: repoDir });
+    assert.equal(parsed.ok, true);
+    const budgetWarnings = parsed.evidenceWarnings.filter((warning) =>
+      /budget/i.test(warning)
+    );
+    assert.equal(budgetWarnings.length, 1, "only the file crossing the aggregate budget warns");
+    assert.match(budgetWarnings[0], /chunk-4|per-verdict/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("binary files emit a NUL warning and never fake source line counts", () => {
+  const { root, repoDir } = makeTempRepo();
+  try {
+    fs.writeFileSync(
+      path.join(repoDir, "src", "image.bin"),
+      Buffer.from([0x00, 0x01, 0x0a, 0x02, 0x00, 0x0a])
+    );
+    const parsed = parseVerdict(
+      verdictWith([finding({ file: "src/image.bin", line_start: 1, line_end: 1 })]),
+      { cwd: repoDir }
+    );
+    assert.equal(parsed.ok, true);
+    assert.match(parsed.evidenceWarnings.join("\n"), /binary/i);
+    assert.match(parsed.evidenceWarnings.join("\n"), /NUL bytes/i);
+    assert.doesNotMatch(parsed.evidenceWarnings.join("\n"), /only has \d+ line\(s\)/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("invalid line ranges skip file contents but still enforce existence and containment", () => {
+  const { root, repoDir } = makeTempRepo();
+  try {
+    // A binary file with an invalid range must not be read, so the binary
+    // warning must not appear; the range warning still does.
+    fs.writeFileSync(path.join(repoDir, "src", "image.bin"), Buffer.from([0x00, 0x0a]));
+    const invalid = parseVerdict(
+      verdictWith([finding({ file: "src/image.bin", line_start: 0, line_end: 2 })]),
+      { cwd: repoDir }
+    );
+    assert.equal(invalid.ok, true);
+    assert.match(invalid.evidenceWarnings.join("\n"), /invalid 1-based line range/);
+    assert.doesNotMatch(invalid.evidenceWarnings.join("\n"), /binary|NUL bytes/i);
+
+    // Containment still applies even when the range is invalid.
+    const outsideFile = path.join(root, "outside.js");
+    fs.writeFileSync(outsideFile, "export const nope = 1;\n", "utf8");
+    fs.symlinkSync(outsideFile, path.join(repoDir, "src", "escape-invalid.js"), "file");
+    const escaped = parseVerdict(
+      verdictWith([
+        finding({ file: "src/escape-invalid.js", line_start: -1, line_end: 2 }),
+      ]),
+      { cwd: repoDir }
+    );
+    assert.equal(escaped.ok, true);
+    assert.match(escaped.evidenceWarnings.join("\n"), /symbolic link|outside the verification cwd/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("strictEvidence requires confidence and trigger_path on blocking findings", () => {
+  const { root, repoDir } = makeTempRepo();
+  try {
+    const legacyFinding = {
+      severity: "high",
+      file: "src/orders.js",
+      line_start: 1,
+      line_end: 1,
+      evidence: "legacy payload without the new protocol fields",
+      fix: "add the protocol fields",
+    };
+    const legacyPayload = verdictWith([legacyFinding]);
+
+    // 1-arg/tolerant legacy calls stay quiet.
+    const tolerantLegacy = validateVerdictObject(legacyPayload, { cwd: repoDir });
+    assert.equal(tolerantLegacy.ok, true);
+    assert.equal(tolerantLegacy.evidenceWarnings, undefined);
+
+    // Live strict mode warns about both omissions.
+    const strictLegacy = validateVerdictObject(legacyPayload, {
+      cwd: repoDir,
+      strictEvidence: true,
+    });
+    assert.equal(strictLegacy.ok, true);
+    assert.match(strictLegacy.evidenceWarnings.join("\n"), /omits confidence/);
+    assert.match(strictLegacy.evidenceWarnings.join("\n"), /no trigger_path/);
+
+    // parseVerdictResponse forwards strictEvidence through its options.
+    const parsedStrict = parseVerdictResponse(JSON.stringify(legacyPayload), {
+      cwd: repoDir,
+      strictEvidence: true,
+    });
+    assert.equal(parsedStrict.ok, true);
+    assert.match(parsedStrict.evidenceWarnings.join("\n"), /omits confidence/);
+    assert.match(parsedStrict.evidenceWarnings.join("\n"), /no trigger_path/);
+
+    // Explicit empty trigger_path is also treated as missing.
+    const emptyTrigger = parseVerdict(
+      verdictWith([finding({ trigger_path: "   " })]),
+      { cwd: repoDir, strictEvidence: true }
+    );
+    assert.match(emptyTrigger.evidenceWarnings.join("\n"), /no trigger_path/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("invalid confidence values always warn, even outside strict mode", () => {
+  const { root, repoDir } = makeTempRepo();
+  try {
+    const invalidString = parseVerdict(
+      verdictWith([finding({ severity: "low", confidence: "invalid" })]),
+      { cwd: repoDir }
+    );
+    assert.equal(invalidString.ok, true);
+    assert.match(invalidString.evidenceWarnings.join("\n"), /invalid confidence/i);
+
+    const invalidNumber = parseVerdict(
+      verdictWith([finding({ severity: "low", confidence: 5 })]),
+      { cwd: repoDir }
+    );
+    assert.equal(invalidNumber.ok, true);
+    assert.match(invalidNumber.evidenceWarnings.join("\n"), /invalid confidence/i);
+
+    // Legacy tolerant callers still see the invalid-value warning.
+    const tolerant = parseVerdictResponse(
+      JSON.stringify(verdictWith([finding({ severity: "low", confidence: "nope" })]))
+    );
+    assert.equal(tolerant.ok, true);
+    assert.match(tolerant.evidenceWarnings.join("\n"), /invalid confidence/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

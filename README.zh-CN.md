@@ -59,7 +59,7 @@ node install.mjs
 重要改动需要换模型复查时，尽量找不同模型：DSH 写的代码交给 **ZCode** 或 **Codex Sol**；ZCode 写的代码交给 **DSH** 或 **Codex Sol**；Neon / Opus 写的代码交给 **Codex Sol**、**DSH** 或 **ZCode**。哪边没额度就换另一边：DSH 空了先推荐 **ZCode 和 Codex Sol**，ZCode 空了先推荐 **DSH 和 Codex Sol**。换之前一定先说明情况、等你确认，绝不悄悄切走。
 
 ### 自适应路由与复查证据核对（`v1.7.0`）
-- **按任务类型积累路由表现（`orchestrator_status.routing`）**：服务端会按任务类型分别记录各池子最近的表现，用 Thompson Sampling 在“继续用表现更好的那个”和“换一个试试”之间做平衡，并按 14 天衰减让旧结果慢慢变轻。每个类型会标出当前处在 `cold_start`（样本太少）、`warming`（开始有倾向）还是 `confident`（样本足够）阶段；建议的池子不可用时会回退到其他健康且空闲的池子。派单时请带上 `taskType`（`feature` / `bugfix` / `test` / `refactor` / `large_context` / `review`），统计才会记到正确的类别里。
+- **按任务类型积累路由表现（`orchestrator_status.routing`）**：服务端会按任务类型分别记录各池子最近的表现，用 Thompson Sampling 在“继续用表现更好的那个”和“换一个试试”之间做平衡，并按 14 天衰减让旧结果慢慢变轻。每个类型会标出当前处在 `cold_start`（样本太少）、`warming`（开始有倾向）还是 `confident`（样本足够）阶段；建议的池子不可用时会回退到其他健康且空闲的池子。派单时请带上 `taskType`（`feature` / `bugfix` / `test` / `refactor` / `large_context` / `review`），统计才会记到正确的类别里。`review` 只是遥测标签，复查遵循跨模型家族的验证规则；自适应池推荐只覆盖实现类 `taskType`，请求 `review` 时会明确返回 `not_applicable` 提示。
 - **按 `taskId` 分开记账**：同一条任务线复用同一个 `taskId`，不同任务互不影响。遇到额度不足或限流，只会记进冷却和配额，不会让这个池子显得“能力不行”；复查方提出的问题要等主控核实后才计数，没被证实的误报不会拉低任何池子的评分。
 - **复查结论要带证据（`verdictMode: true`）**：每条问题现在都要写 `confidence`（`high` / `medium` / `low`）和 `trigger_path`（具体调用路径、触发条件或最小复现）。服务端会拿它和仓库里的真实文件、行号核对：文件不存在、指向目录、路径越出工作目录、行号超过文件长度或行范围倒着写时，会在 `evidenceWarnings` 里给出提醒（任务结果里是 `verdictEvidenceWarnings`），同时完整保留原始复查结论，不会偷偷删掉。
 - **返工前先核实**：收到 `REJECTED` 后，先看 `verdictEvidenceWarnings` 和每条阻断问题的 `trigger_path`；并发、状态机、逻辑类的争议，先在源码里确认或跑一个最小复现，确认是复查方看错了就直接忽略，别让 worker 去改本来没问题的代码。纯风格、命名、个人偏好类建议只算 `low`，不会挡住 `ACCEPTED`。

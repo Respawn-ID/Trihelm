@@ -8,15 +8,21 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  ADAPTIVE_TASK_TYPES,
   buildRoutingOverview,
   classifyMaturity,
   recommendWorkerPool,
   sampleBeta,
   WORKER_PROFILES,
 } from "../lib/router.mjs";
+import { DshAcpPool } from "../lib/dsh-pool.mjs";
+import { ZcodeAppServerPool } from "../lib/zcode-pool.mjs";
 import {
   decayRoutingEntry,
+  evaluateCooldownEntry,
+  evaluateCooldownMap,
   normalizeTaskType,
+  resolveModelKey,
   resolvePoolId,
   ROUTING_HALF_LIFE_MS,
   TelemetryStore,
@@ -90,6 +96,12 @@ rl.on("line", (line) => {
   if (msg.method === "session/prompt") {
     const text = (msg.params && msg.params.prompt && msg.params.prompt[0] && msg.params.prompt[0].text) || "";
     const sessionId = msg.params && msg.params.sessionId;
+    if (text.includes("BACKEND_CANCEL")) {
+      setTimeout(() => {
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "cancelled" } });
+      }, 5);
+      return;
+    }
     setTimeout(() => {
       send({
         jsonrpc: "2.0",
@@ -458,7 +470,10 @@ test("quota, rate-limit, auth, and cancel failures never modify routingStats", (
     assert.equal(afterRateLimit.feature.dsh.samples, beforeRateLimit.feature.dsh.samples);
     assert.equal(afterRateLimit.feature.dsh.confirmedReworks, 0);
     assert.ok(afterRateLimit.feature.dsh.beta < 0.001);
-    assert.equal(envStore.readState().tasks["env-rework"].pendingRejection, true);
+    assert.deepEqual(envStore.readState().tasks["env-rework"].pendingRejection, {
+      authorPoolId: "dsh",
+      authorTaskType: "feature",
+    });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -551,7 +566,10 @@ test("ACCEPTED boosts author alpha; REJECTED waits for a confirmed rework before
     assert.ok(Math.abs(snapshot.feature.dsh.alpha - 1) < 1e-5);
     assert.equal(snapshot.feature.dsh.beta, 0, "rejection alone must not penalize the author");
     assert.equal(snapshot.feature.dsh.confirmedReworks, 0);
-    assert.equal(store.readState().tasks["task-1"].pendingRejection, true);
+    assert.deepEqual(store.readState().tasks["task-1"].pendingRejection, {
+      authorPoolId: "dsh",
+      authorTaskType: "feature",
+    });
 
     // The subsequent real rework confirms the rejection and penalizes the author.
     store.recordCall({
@@ -696,7 +714,13 @@ test("router prefers ZCode for large_context, skips blocked pools, and yields sa
     routingStats: {},
     poolStates: pools,
     activeCooldowns: {
-      "dsh:default-dsh": { backend: "dsh", blocksDispatch: true, errorKind: "rate_limited" },
+      "dsh:default-dsh": {
+        backend: "dsh",
+        blocksDispatch: true,
+        errorKind: "rate_limited",
+        recordedAt: new Date().toISOString(),
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      },
     },
     rng: mulberry32(21),
   });
@@ -910,6 +934,850 @@ test("MCP E2E: status returns routing overview and dsh_run/zcode_run persist tas
     const focused = JSON.parse(focusedRes.result.content[0].text);
     assert.equal(focused.routing.activeRecommendation.taskType, "large_context");
     assert.equal(focused.telemetry.routingStats.feature.dsh.samples, 1);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. v1.7.0 regression coverage (Codex Sol independent review findings)
+// ---------------------------------------------------------------------------
+
+function createDshPoolForTest(mockDsh, tmpDir, options = {}) {
+  return new DshAcpPool({
+    dshBin: mockDsh,
+    dshArgs: [],
+    maxConcurrency: 2,
+    idleTimeoutMs: 10_000,
+    boundSessionIdleTimeoutMs: 20_000,
+    resolveCwd: (cwd) => cwd || tmpDir,
+    resolveTimeoutMs: (args, isAsync) =>
+      Number(args?.timeoutMs) > 0 ? Number(args.timeoutMs) : isAsync ? 20_000 : 10_000,
+    truncate: (s) => s,
+    log: () => {},
+    ...options,
+  });
+}
+
+function createZcodePoolForTest(mockZcode, tmpDir, options = {}) {
+  return new ZcodeAppServerPool({
+    zcodeBin: mockZcode,
+    maxConcurrency: 2,
+    idleTimeoutMs: 10_000,
+    boundSessionIdleTimeoutMs: 20_000,
+    resolveCwd: (cwd) => cwd || tmpDir,
+    resolveTimeoutMs: (args, isAsync) =>
+      Number(args?.timeoutMs) > 0 ? Number(args.timeoutMs) : isAsync ? 20_000 : 10_000,
+    truncate: (s) => s,
+    log: () => {},
+    env: { ...process.env, ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "" },
+    ...options,
+  });
+}
+
+test("cross-pool rate-limited retry preserves the reviewed author and pendingRejection", () => {
+  const tmp = makeTempDir("trihelm-v17-crosspool-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const store = new TelemetryStore(metricsFile);
+    const now = Date.now();
+    const taskId = "cross-pool-task";
+
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId },
+      ok: true,
+      durationMs: 50,
+      now,
+    });
+    store.recordCall({
+      tool: "codex_run",
+      args: { taskType: "review", taskId, verdictMode: true },
+      ok: true,
+      result: { parsedVerdict: { verdict: "REJECTED" } },
+      now: now + 1_000,
+    });
+    let state = store.readState();
+    assert.equal(state.tasks[taskId].authorPoolId, "dsh");
+    assert.deepEqual(state.tasks[taskId].pendingRejection, {
+      authorPoolId: "dsh",
+      authorTaskType: "feature",
+    });
+
+    const before = store.getRoutingStatsSnapshot(now + 1_001);
+    // A rate-limited retry on the same pool must not steal authorship, clear
+    // the pending rejection, or penalize the author.
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId },
+      ok: false,
+      errorInfo: {
+        errorKind: "rate_limited",
+        backend: "dsh",
+        reportBeforeFallback: true,
+        message: "429 rate limited",
+      },
+      now: now + 2_000,
+    });
+    state = store.readState();
+    assert.equal(state.tasks[taskId].authorPoolId, "dsh");
+    assert.deepEqual(state.tasks[taskId].pendingRejection, {
+      authorPoolId: "dsh",
+      authorTaskType: "feature",
+    });
+    const afterFailure = store.getRoutingStatsSnapshot(now + 2_001);
+    assert.equal(afterFailure.feature.dsh.samples, before.feature.dsh.samples);
+    assert.equal(afterFailure.feature.dsh.confirmedReworks, 0);
+
+    // A clean cross-pool rework confirms the rejection against the original
+    // author (dsh), then authorship moves to the pool that actually reworked.
+    store.recordCall({
+      tool: "zcode_run",
+      args: { taskType: "feature", taskId },
+      ok: true,
+      durationMs: 75,
+      now: now + 3_000,
+    });
+    state = store.readState();
+    assert.equal(state.tasks[taskId].authorPoolId, "zcode");
+    assert.equal(state.tasks[taskId].authorTaskType, "feature");
+    assert.equal(state.tasks[taskId].pendingRejection, false);
+    const afterRework = store.getRoutingStatsSnapshot(now + 3_001);
+    assert.equal(afterRework.feature.dsh.confirmedReworks, 1);
+    assert.ok(afterRework.feature.dsh.beta > 0.99, "the original dsh author is penalized");
+    assert.equal(afterRework.feature.dsh.samples, 1);
+    assert.ok(Math.abs(afterRework.feature.zcode.alpha - 1) < 1e-9);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("codex_review never increments reworkAttempts or daily reworkCalls", () => {
+  const tmp = makeTempDir("trihelm-v17-review-attempts-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const store = new TelemetryStore(metricsFile);
+    const now = Date.now();
+    const taskId = "review-attempts-task";
+
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId },
+      ok: true,
+      durationMs: 10,
+      now,
+    });
+    store.recordCall({
+      tool: "codex_review",
+      args: { taskId },
+      ok: true,
+      result: { parsedVerdict: { verdict: "REJECTED" } },
+      now: now + 1_000,
+    });
+    let state = store.readState();
+    assert.equal(state.tasks[taskId].attempts, 2);
+    assert.equal(state.tasks[taskId].implAttempts, 1);
+    assert.equal(state.tasks[taskId].reworkAttempts, 0);
+
+    store.recordCall({
+      tool: "codex_run",
+      args: { taskId, verdictMode: true, taskType: "review" },
+      ok: true,
+      result: { parsedVerdict: { verdict: "REJECTED" } },
+      now: now + 2_000,
+    });
+    state = store.readState();
+    assert.equal(state.tasks[taskId].attempts, 3);
+    assert.equal(state.tasks[taskId].implAttempts, 1);
+    assert.equal(state.tasks[taskId].reworkAttempts, 0);
+
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId },
+      ok: true,
+      durationMs: 10,
+      now: now + 3_000,
+    });
+    state = store.readState();
+    assert.equal(state.tasks[taskId].attempts, 4);
+    assert.equal(state.tasks[taskId].implAttempts, 2);
+    assert.equal(state.tasks[taskId].reworkAttempts, 1);
+    const key = resolveModelKey("dsh_run", {});
+    const bucket = state.daily[localDateKey(now + 3_000)][key];
+    assert.equal(bucket.reworkCalls, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("corrupt object fields degrade independently instead of wiping daily history", () => {
+  const tmp = makeTempDir("trihelm-v17-corrupt-values-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const now = Date.now();
+    const day = localDateKey(now);
+    const anchor = new Date(now).toISOString();
+    fs.writeFileSync(
+      metricsFile,
+      JSON.stringify({
+        version: 3,
+        daily: {
+          [day]: {
+            "dsh:healthy": { calls: 5, succeeded: 4, failed: 1, totalDurationMs: 100 },
+            "dsh:corrupt": {
+              calls: { toString: null },
+              succeeded: 2,
+              totalDurationMs: { toString: null },
+            },
+          },
+        },
+        cooldowns: {
+          "dsh:corrupt-cooldown": {
+            errorKind: "rate_limited",
+            recordedAt: { toString: null },
+            expiresAt: { toString: null },
+          },
+        },
+        tasks: {
+          corrupt: {
+            taskId: "corrupt",
+            attempts: { toString: null },
+            reworkAttempts: "3",
+            pendingRejection: { toString: null },
+            authorPoolId: "dsh",
+            updatedAt: anchor,
+          },
+          healthy: { taskId: "healthy", attempts: 2, updatedAt: anchor },
+        },
+        loops: {
+          "err|task:corrupt": { updatedAt: { toString: null }, consecutiveFailures: 2 },
+        },
+        routingStats: {
+          feature: {
+            dsh: {
+              alpha: { toString: null },
+              beta: "2",
+              samples: { toString: null },
+              lastUpdatedAt: anchor,
+            },
+            zcode: { alpha: 1, beta: 2, samples: 3, lastUpdatedAt: anchor },
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    const store = new TelemetryStore(metricsFile);
+    let state;
+    assert.doesNotThrow(() => {
+      state = store.readState();
+    });
+    assert.equal(state.daily[day]["dsh:healthy"].calls, 5);
+    assert.equal(state.daily[day]["dsh:corrupt"].calls, 0);
+    assert.equal(state.daily[day]["dsh:corrupt"].succeeded, 2);
+    assert.equal(state.tasks.corrupt.attempts, 0);
+    assert.equal(state.tasks.corrupt.reworkAttempts, 3);
+    assert.equal(state.tasks.corrupt.pendingRejection, false);
+    assert.equal(state.tasks.healthy.attempts, 2);
+    assert.equal(state.routingStats.feature.dsh.alpha, 0);
+    assert.equal(state.routingStats.feature.dsh.beta, 2);
+    assert.equal(state.routingStats.feature.dsh.samples, 0);
+    assert.equal(state.routingStats.feature.zcode.alpha, 1);
+    assert.equal(state.routingStats.feature.zcode.samples, 3);
+    assert.doesNotThrow(() => store.getSummary(now));
+
+    assert.doesNotThrow(() => {
+      store.recordCall({
+        tool: "dsh_run",
+        args: { taskType: "feature", taskId: "corrupt" },
+        ok: true,
+        durationMs: 10,
+        now,
+      });
+    });
+    const persisted = readMetrics(metricsFile);
+    assert.equal(persisted.daily[day]["dsh:healthy"].calls, 5);
+    assert.equal(persisted.tasks.healthy.attempts, 2);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("decay anchor is monotonic and idempotent at the same now", () => {
+  const now = 1_800_000_000_000;
+  const entry = {
+    alpha: 8,
+    beta: 4,
+    samples: 12,
+    cleanRuns: 10,
+    scopeViolations: 2,
+    confirmedReworks: 1,
+    avgDurationMs: 1234.5,
+    durationSamples: 3,
+    lastUpdatedAt: new Date(now).toISOString(),
+  };
+  const once = decayRoutingEntry(entry, now);
+  const twice = decayRoutingEntry(once, now);
+  assert.equal(once.alpha, entry.alpha);
+  assert.equal(once.beta, entry.beta);
+  assert.equal(once.lastUpdatedAt, new Date(now).toISOString());
+  assert.deepEqual(
+    { alpha: twice.alpha, beta: twice.beta, lastUpdatedAt: twice.lastUpdatedAt },
+    { alpha: once.alpha, beta: once.beta, lastUpdatedAt: once.lastUpdatedAt }
+  );
+
+  // Clock rollback must not move the persisted anchor backwards or decay twice.
+  const rolledBack = decayRoutingEntry(entry, now - DAY_MS);
+  assert.equal(rolledBack.alpha, entry.alpha);
+  assert.equal(rolledBack.beta, entry.beta);
+  assert.equal(rolledBack.lastUpdatedAt, new Date(now).toISOString());
+
+  const tmp = makeTempDir("trihelm-v17-monotonic-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const store = new TelemetryStore(metricsFile);
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId: "monotonic" },
+      ok: true,
+      durationMs: 10,
+      now,
+    });
+    const anchor = readMetrics(metricsFile).routingStats.feature.dsh.lastUpdatedAt;
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId: "monotonic" },
+      ok: true,
+      durationMs: 10,
+      now: now - DAY_MS,
+    });
+    const persisted = readMetrics(metricsFile);
+    assert.equal(persisted.routingStats.feature.dsh.lastUpdatedAt, anchor);
+    assert.equal(persisted.routingStats.feature.dsh.samples, 2);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("duration EMA keeps float precision and treats zero as an initialized sample", () => {
+  const tmp = makeTempDir("trihelm-v17-ema-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const store = new TelemetryStore(metricsFile, { routingEmaAlpha: 0.3 });
+    const now = Date.now();
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId: "ema-task" },
+      ok: true,
+      durationMs: 10.25,
+      now,
+    });
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId: "ema-task" },
+      ok: true,
+      durationMs: 20.5,
+      now: now + 1_000,
+    });
+    const raw = store.readState().routingStats.feature.dsh;
+    const expected = 10.25 * 0.7 + 20.5 * 0.3;
+    assert.ok(Math.abs(raw.avgDurationMs - expected) < 1e-9);
+    assert.equal(raw.durationSamples, 2);
+    const snapshot = store.getRoutingStatsSnapshot(now + 1_001);
+    assert.equal(snapshot.feature.dsh.avgDurationMs, Math.round(expected));
+
+    // A real zero first observation must initialize the EMA; a later 100ms
+    // sample must average against it instead of reinitializing to 100.
+    const zeroMetrics = path.join(tmp, "metrics-zero.json");
+    const zeroStore = new TelemetryStore(zeroMetrics, { routingEmaAlpha: 0.3 });
+    zeroStore.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId: "ema-zero" },
+      ok: true,
+      durationMs: 0,
+      now,
+    });
+    assert.equal(zeroStore.readState().routingStats.feature.dsh.avgDurationMs, 0);
+    assert.equal(zeroStore.readState().routingStats.feature.dsh.durationSamples, 1);
+    zeroStore.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId: "ema-zero" },
+      ok: true,
+      durationMs: 100,
+      now: now + 1_000,
+    });
+    const zeroRaw = zeroStore.readState().routingStats.feature.dsh;
+    assert.ok(Math.abs(zeroRaw.avgDurationMs - 30) < 1e-9);
+
+    const invalidMetrics = path.join(tmp, "metrics-invalid.json");
+    const invalidStore = new TelemetryStore(invalidMetrics, { routingEmaAlpha: 0.3 });
+    invalidStore.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId: "ema-invalid" },
+      ok: true,
+      durationMs: Number.NaN,
+      now,
+    });
+    invalidStore.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId: "ema-invalid" },
+      ok: true,
+      durationMs: -5,
+      now: now + 1_000,
+    });
+    const invalidRaw = invalidStore.readState().routingStats.feature.dsh;
+    assert.equal(invalidRaw.durationSamples, 0, "non-finite/negative durations must not seed the EMA");
+    assert.equal(invalidRaw.avgDurationMs, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("Gamma/Beta sampling is bounded for adversarial RNGs and stable for tiny shapes", () => {
+  const makeAdversarialRng = () => {
+    let index = 0;
+    return () => {
+      index += 1;
+      return index % 2 === 1 ? Number.EPSILON : 0.5;
+    };
+  };
+
+  const started = Date.now();
+  const capped = sampleBeta(2, 2, makeAdversarialRng(), { maxAttempts: 50 });
+  assert.ok(Date.now() - started < 1_000, "the retry cap must terminate immediately");
+  assert.ok(Number.isFinite(capped) && capped >= 0 && capped <= 1);
+  assert.ok(
+    Number.isFinite(sampleBeta(2, 2, makeAdversarialRng(), 25)),
+    "a numeric maxAttempts argument is supported"
+  );
+  assert.ok(
+    Number.isFinite(
+      sampleBeta(2, 2, () => {
+        throw new Error("rng exploded");
+      }, { maxAttempts: 10 })
+    )
+  );
+
+  const tiny = [1, 2, 3, 4, 5].map((seed) => sampleBeta(1e-6, 1e-6, mulberry32(seed)));
+  for (const value of tiny) {
+    assert.ok(Number.isFinite(value));
+    assert.ok(value >= 0 && value <= 1);
+  }
+  assert.ok(
+    tiny.some((value) => value < 0.49 || value > 0.51),
+    "tiny shapes must not both underflow and collapse to 0.5"
+  );
+});
+
+test("router cooldown matching is exact, key-only aware, and expiry checked", () => {
+  const pools = {
+    dsh: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+    zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+  };
+  const now = Date.now();
+  const future = new Date(now + 60_000).toISOString();
+  const past = new Date(now - 60_000).toISOString();
+  const defaultKey = resolveModelKey("dsh_run", {});
+
+  const customModel = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: {},
+    poolStates: pools,
+    activeCooldowns: {
+      "dsh:provider/custom-model": {
+        backend: "dsh",
+        blocksDispatch: true,
+        errorKind: "rate_limited",
+        expiresAt: future,
+      },
+    },
+    rng: mulberry32(1),
+    now,
+  });
+  assert.equal(
+    customModel.candidates.find((c) => c.poolId === "dsh").cooldownBlocked,
+    false,
+    "a custom-model cooldown must not hide the healthy default route"
+  );
+
+  const keyOnlyCustom = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: {},
+    poolStates: pools,
+    activeCooldowns: {
+      "dsh:provider/custom-model": {
+        blocksDispatch: true,
+        errorKind: "rate_limited",
+        expiresAt: future,
+      },
+    },
+    rng: mulberry32(5),
+    now,
+  });
+  assert.equal(
+    keyOnlyCustom.candidates.find((c) => c.poolId === "dsh").cooldownBlocked,
+    false,
+    "a key-only custom-model cooldown must not hide the default route either"
+  );
+
+  const keyOnly = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: {},
+    poolStates: pools,
+    activeCooldowns: {
+      [defaultKey]: { blocksDispatch: true, errorKind: "rate_limited", expiresAt: future },
+    },
+    rng: mulberry32(2),
+    now,
+  });
+  assert.equal(keyOnly.candidates.find((c) => c.poolId === "dsh").cooldownBlocked, true);
+  assert.equal(keyOnly.recommendedPool, "zcode");
+  assert.equal(keyOnly.mode, "fallback");
+
+  const expired = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: {},
+    poolStates: pools,
+    activeCooldowns: {
+      [defaultKey]: { blocksDispatch: true, errorKind: "rate_limited", expiresAt: past },
+    },
+    rng: mulberry32(3),
+    now,
+  });
+  assert.equal(expired.candidates.find((c) => c.poolId === "dsh").cooldownBlocked, false);
+
+  const advisory = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: {},
+    poolStates: pools,
+    activeCooldowns: {
+      [defaultKey]: { blocksDispatch: false, errorKind: "auth_error", expiresAt: future },
+    },
+    rng: mulberry32(4),
+    now,
+  });
+  assert.equal(advisory.candidates.find((c) => c.poolId === "dsh").cooldownBlocked, false);
+
+  assert.equal(evaluateCooldownEntry({ expiresAt: past }, now).active, false);
+  assert.equal(evaluateCooldownMap({ [defaultKey]: { expiresAt: future } }, defaultKey, now).blocksDispatch, true);
+  assert.equal(evaluateCooldownMap({}, defaultKey, now).active, false);
+});
+
+test("router reports fallback mode on constraint displacement and allSaturated", () => {
+  const now = Date.now();
+  const stats = {
+    feature: {
+      dsh: { alpha: 50, beta: 1, samples: 30 },
+      zcode: { alpha: 1, beta: 20, samples: 30 },
+    },
+  };
+
+  const displaced = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: stats,
+    poolStates: {
+      dsh: { available: true, busyWorkers: 3, maxConcurrency: 3 },
+      zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+    },
+    rng: mulberry32(41),
+    now,
+  });
+  assert.equal(displaced.recommendedPool, "zcode");
+  assert.equal(displaced.mode, "fallback");
+  assert.equal(displaced.allSaturated, false);
+  assert.match(displaced.reason, /saturated/);
+
+  const allSaturated = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: stats,
+    poolStates: {
+      dsh: { available: true, busyWorkers: 3, maxConcurrency: 3 },
+      zcode: { available: true, busyWorkers: 3, maxConcurrency: 3 },
+    },
+    rng: mulberry32(42),
+    now,
+  });
+  assert.equal(allSaturated.mode, "fallback");
+  assert.equal(allSaturated.allSaturated, true);
+  assert.ok(allSaturated.recommendedPool);
+  assert.match(allSaturated.reason, /saturation|queued fallback/i);
+
+  const displacedByAvailability = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: { feature: { dsh: { alpha: 50, beta: 1, samples: 30 } } },
+    poolStates: {
+      dsh: { available: false, busyWorkers: 0, maxConcurrency: 3 },
+      zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+    },
+    rng: mulberry32(44),
+    now,
+  });
+  assert.equal(displacedByAvailability.recommendedPool, "zcode");
+  assert.equal(
+    displacedByAvailability.candidates.find((c) => c.poolId === "zcode").maturity,
+    "cold_start"
+  );
+  assert.equal(
+    displacedByAvailability.mode,
+    "fallback",
+    "constraint displacement must be fallback even for a cold-start replacement"
+  );
+  assert.match(displacedByAvailability.reason, /fallback due to constraints/);
+});
+
+test("router maturity and general fallback use decayed effective evidence", () => {
+  const pools = {
+    dsh: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+    zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+  };
+  const now = Date.now();
+
+  const decayed = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: {
+      feature: {
+        dsh: { alpha: 0.001, beta: 0.001, samples: 30 },
+        zcode: { alpha: 30, beta: 1, samples: 30 },
+      },
+    },
+    poolStates: pools,
+    rng: mulberry32(51),
+    now,
+  });
+  const dsh = decayed.candidates.find((c) => c.poolId === "dsh");
+  assert.equal(dsh.rawSamples, 30);
+  assert.ok(dsh.effectiveSamples < 1);
+  assert.equal(dsh.maturity, "cold_start", "fully decayed evidence must not stay confident");
+
+  const general = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: {
+      general: { dsh: { alpha: 10, beta: 2, samples: 20 } },
+    },
+    poolStates: pools,
+    rng: mulberry32(52),
+    now,
+  });
+  const generalDsh = general.candidates.find((c) => c.poolId === "dsh");
+  assert.equal(generalDsh.usedGeneralFallback, true);
+  assert.equal(generalDsh.statsSource, "general_fallback");
+  assert.equal(generalDsh.rawSamples, 20);
+  assert.ok(Math.abs(generalDsh.effectiveSamples - 3.6) < 1e-9);
+  assert.equal(generalDsh.maturity, "cold_start");
+});
+
+test("review taskType returns the explicit non-adaptive advisory", () => {
+  const direct = recommendWorkerPool({ taskType: "review" });
+  assert.equal(direct.adaptive, false);
+  assert.equal(direct.recommendedPool, null);
+  assert.equal(direct.recommendedTool, null);
+  assert.equal(direct.mode, "not_applicable");
+  assert.equal(
+    direct.reason,
+    "Review turns follow cross-family verification rules rather than worker-pool Thompson Sampling."
+  );
+
+  const overview = buildRoutingOverview({
+    taskType: "review",
+    routingStats: {},
+    poolStates: {},
+    rng: mulberry32(61),
+  });
+  assert.deepEqual(Object.keys(overview.byTaskType), ADAPTIVE_TASK_TYPES);
+  assert.equal(overview.activeRecommendation.mode, "not_applicable");
+  assert.equal(overview.activeRecommendation.adaptive, false);
+  assert.equal(overview.activeRecommendation.recommendedPool, null);
+  assert.match(overview.activeRecommendation.reason, /cross-family verification/i);
+});
+
+test("backend-reported cancellation never becomes routing evidence or authorship", () => {
+  const tmp = makeTempDir("trihelm-v17-backend-cancel-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const store = new TelemetryStore(metricsFile);
+    const now = Date.now();
+
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId: "cancel-1" },
+      ok: true,
+      durationMs: 20,
+      result: { stopReason: "cancelled" },
+      now,
+    });
+    store.recordCall({
+      tool: "zcode_run",
+      args: { taskType: "bugfix", taskId: "cancel-2" },
+      ok: true,
+      durationMs: 20,
+      result: { stopReason: "prompt_stopped" },
+      now: now + 1_000,
+    });
+    let state = store.readState();
+    assert.equal(state.routingStats.feature?.dsh, undefined);
+    assert.equal(state.routingStats.bugfix?.zcode, undefined);
+    assert.equal(state.tasks["cancel-1"].authorPoolId, null);
+    assert.equal(state.tasks["cancel-2"].authorPoolId, null);
+    assert.equal(state.tasks["cancel-1"].lastStatus, "cancelled");
+
+    // A rejected review binds the dsh author; a backend-stopped zcode retry
+    // must leave the rejection pending and unconfirmed.
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId: "cancel-rework" },
+      ok: true,
+      durationMs: 20,
+      now: now + 2_000,
+    });
+    store.recordCall({
+      tool: "codex_run",
+      args: { taskType: "review", taskId: "cancel-rework", verdictMode: true },
+      ok: true,
+      result: { parsedVerdict: { verdict: "REJECTED" } },
+      now: now + 3_000,
+    });
+    store.recordCall({
+      tool: "zcode_run",
+      args: { taskType: "feature", taskId: "cancel-rework" },
+      ok: true,
+      durationMs: 20,
+      result: { stopReason: "prompt_stopped" },
+      now: now + 4_000,
+    });
+    state = store.readState();
+    assert.equal(state.tasks["cancel-rework"].authorPoolId, "dsh");
+    assert.deepEqual(state.tasks["cancel-rework"].pendingRejection, {
+      authorPoolId: "dsh",
+      authorTaskType: "feature",
+    });
+    const routing = store.getRoutingStatsSnapshot(now + 4_001);
+    assert.equal(routing.feature.dsh.confirmedReworks, 0);
+    assert.ok(routing.feature.dsh.beta < 0.001);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("DSH backend-reported cancelled stopReason surfaces a typed AbortError", async () => {
+  const tmp = makeTempDir("trihelm-v17-dsh-cancel-");
+  try {
+    const mockDsh = writeMockDsh(tmp);
+    const pool = createDshPoolForTest(mockDsh, tmp);
+    try {
+      let caught = null;
+      try {
+        await pool.runPrompt({ prompt: "BACKEND_CANCEL", cwd: tmp, timeoutMs: 5_000 });
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught, "a cancelled stopReason must not resolve as a clean run");
+      assert.equal(caught.name, "AbortError");
+      assert.equal(caught.stopReason, "cancelled");
+      assert.ok(caught.sessionId, "sessionId must be preserved for resumability");
+      assert.ok(caught.workerId);
+
+      const follow = await pool.runPrompt({ prompt: "after cancel", cwd: tmp, timeoutMs: 5_000 });
+      assert.match(follow.response, /ECHO:after cancel/);
+    } finally {
+      pool.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ZCode backend-reported prompt_stopped surfaces a typed AbortError", async () => {
+  const tmp = makeTempDir("trihelm-v17-zcode-stop-");
+  try {
+    const pool = createZcodePoolForTest(MOCK_ZCODE, tmp);
+    try {
+      let caught = null;
+      try {
+        await pool.runPrompt({ prompt: "BACKEND_STOP_TURN", cwd: tmp, timeoutMs: 5_000 });
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught, "prompt_stopped must not hang until timeout");
+      assert.equal(caught.name, "AbortError");
+      assert.equal(caught.stopReason, "prompt_stopped");
+      assert.ok(caught.sessionId, "sessionId must be preserved for resumability");
+      assert.ok(caught.workerId);
+
+      const follow = await pool.runPrompt({ prompt: "AFTER_BACKEND_STOP", cwd: tmp });
+      assert.match(follow.response, /ECHO:AFTER_BACKEND_STOP/);
+    } finally {
+      pool.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("MCP strict taskType validation rejects invalid strings/numbers and accepts review advisory", async () => {
+  const tmpDir = makeTempDir("trihelm-v17-tasktype-");
+  const jobsDir = path.join(tmpDir, "jobs");
+  const metricsFile = path.join(tmpDir, "metrics.json");
+  const mockDsh = writeMockDsh(tmpDir);
+  const absent = path.join(tmpDir, "absent-backend");
+
+  const server = startMcpServer({
+    DSH_BIN: mockDsh,
+    DSH_MAX_CONCURRENCY: "1",
+    ZCODE_BIN: absent,
+    CODEX_BIN: absent,
+    JOBS_DIR: jobsDir,
+    METRICS_FILE: metricsFile,
+  });
+
+  try {
+    const init = await server.call("initialize", { protocolVersion: "2025-03-26" });
+    assert.equal(init.result.serverInfo.version, "1.7.0");
+
+    const invalidNumber = await server.call("tools/call", {
+      name: "orchestrator_status",
+      arguments: { taskType: 42 },
+    });
+    assert.equal(invalidNumber.result.isError, true);
+    assert.match(invalidNumber.result.content[0].text, /Invalid taskType/);
+
+    const invalidString = await server.call("tools/call", {
+      name: "orchestrator_status",
+      arguments: { taskType: "not_a_task_type" },
+    });
+    assert.equal(invalidString.result.isError, true);
+    assert.match(invalidString.result.content[0].text, /Valid values:/);
+
+    const invalidDsh = await server.call("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "do work", cwd: tmpDir, taskType: 7 },
+    });
+    assert.equal(invalidDsh.result.isError, true);
+    assert.match(invalidDsh.result.content[0].text, /Invalid taskType/);
+
+    const invalidReview = await server.call("tools/call", {
+      name: "codex_review",
+      arguments: { cwd: tmpDir, taskType: "bogus" },
+    });
+    assert.equal(invalidReview.result.isError, true);
+    assert.match(invalidReview.result.content[0].text, /Invalid taskType/);
+
+    const normalized = await server.call("tools/call", {
+      name: "orchestrator_status",
+      arguments: { taskType: "  FEATURE " },
+    });
+    assert.notEqual(normalized.result.isError, true);
+    const status = JSON.parse(normalized.result.content[0].text);
+    assert.equal(status.routing.activeRecommendation.taskType, "feature");
+
+    const review = await server.call("tools/call", {
+      name: "orchestrator_status",
+      arguments: { taskType: "review" },
+    });
+    assert.notEqual(review.result.isError, true);
+    const reviewStatus = JSON.parse(review.result.content[0].text);
+    assert.equal(reviewStatus.routing.activeRecommendation.mode, "not_applicable");
+    assert.equal(reviewStatus.routing.activeRecommendation.adaptive, false);
   } finally {
     await server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

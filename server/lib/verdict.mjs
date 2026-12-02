@@ -167,36 +167,98 @@ export function prepareVerdictArgs(backend, args) {
 }
 
 const BLOCKING_SEVERITY = /^(critical|high)$/i;
+const CONFIDENCE_VALUES = new Set(["high", "medium", "low"]);
+
+// Evidence grounding budgets. A verdict can cite an arbitrary number of files;
+// without caps a single pathological response could read gigabytes or a FIFO
+// could block the server forever.
+export const MAX_AUDIT_FILE_BYTES = 512 * 1024;
+export const MAX_AUDIT_TOTAL_BYTES = 2 * 1024 * 1024;
+const AUDIT_CHUNK_BYTES = 64 * 1024;
 
 function isPositiveInteger(value) {
   return typeof value === "number" && Number.isInteger(value) && value > 0;
 }
 
-function countFileLines(text) {
-  if (typeof text !== "string" || text.length === 0) return 0;
-  const body = text.endsWith("\n") ? text.slice(0, -1) : text;
-  if (body.length === 0) return 1;
-  return body.split("\n").length;
+function hasOwn(obj, key) {
+  return Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key);
 }
 
-function cacheLineCount(cache, absFile) {
-  if (cache.has(absFile)) return cache.get(absFile);
-  let entry;
+function isEscape(relative) {
+  return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+}
+
+/**
+ * Reads a regular file in bounded chunks, counting newlines incrementally and
+ * refusing to treat NUL-containing binary data as a text source. Returns
+ * `not_file` for directories/special files and `budget` metadata whenever the
+ * per-file or aggregate audit budget prevented a complete read.
+ */
+function readFileEvidence(realTarget, remainingAggregate) {
+  // O_NOFOLLOW closes the realpath->open swap race; O_NONBLOCK keeps a FIFO
+  // from hanging the server before fstat can reject it as non-regular.
+  const openFlags =
+    fs.constants.O_RDONLY |
+    (fs.constants.O_NOFOLLOW ?? 0) |
+    (fs.constants.O_NONBLOCK ?? 0);
+  const fd = fs.openSync(realTarget, openFlags);
   try {
-    entry = { lineCount: countFileLines(fs.readFileSync(absFile, "utf8")) };
-  } catch (err) {
-    entry = { error: err?.code || err?.message || "read failed" };
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) return { error: "not_file", bytesRead: 0 };
+    const size = Number(stat.size);
+    const readableBudget = Math.max(
+      0,
+      Math.min(MAX_AUDIT_FILE_BYTES, Math.max(0, remainingAggregate))
+    );
+    const bytesToRead =
+      Number.isFinite(size) && size >= 0 ? Math.min(size, readableBudget) : readableBudget;
+    const budgetExceeded = Number.isFinite(size) && size > readableBudget;
+    const chunk = Buffer.alloc(Math.min(AUDIT_CHUNK_BYTES, Math.max(1, bytesToRead)));
+    let bytesRead = 0;
+    let newlines = 0;
+    let lastByte = -1;
+    let binary = false;
+
+    while (bytesRead < bytesToRead) {
+      const want = Math.min(chunk.length, bytesToRead - bytesRead);
+      const n = fs.readSync(fd, chunk, 0, want, bytesRead);
+      if (!n) break;
+      for (let i = 0; i < n; i += 1) {
+        const byte = chunk[i];
+        if (byte === 0) {
+          binary = true;
+          break;
+        }
+        if (byte === 10) {
+          newlines += 1;
+          lastByte = 10;
+        } else {
+          lastByte = byte;
+        }
+      }
+      bytesRead += n;
+      if (binary) break;
+    }
+
+    const lineCount =
+      binary || bytesRead === 0 ? 0 : lastByte === 10 ? newlines : newlines + 1;
+    return { bytesRead, lineCount, binary, budgetExceeded };
+  } finally {
+    // Always release the descriptor, including directory/symlink-race errors.
+    fs.closeSync(fd);
   }
-  cache.set(absFile, entry);
-  return entry;
 }
 
 /**
  * Audits verdict findings for likely hallucinations. Never mutates or drops
  * findings; returns human-readable warnings for the main controller.
+ *
+ * `strictEvidence` is enabled for live verifier turns. Legacy 1-arg callers
+ * keep the tolerant behaviour: missing confidence/trigger_path only warns once
+ * the evidence protocol is visibly in use.
  */
 export function auditVerdictEvidence(findings, options = {}) {
-  const { cwd } = options || {};
+  const { cwd, strictEvidence = false } = options || {};
   const warnings = [];
   if (!Array.isArray(findings) || findings.length === 0) return warnings;
 
@@ -204,22 +266,23 @@ export function auditVerdictEvidence(findings, options = {}) {
   // The evidence protocol is "in use" as soon as any finding reports
   // confidence/trigger_path; legacy payloads without those fields stay quiet.
   const protocolActive = objects.some(
-    (f) =>
-      Object.prototype.hasOwnProperty.call(f, "confidence") ||
-      Object.prototype.hasOwnProperty.call(f, "trigger_path")
+    (f) => hasOwn(f, "confidence") || hasOwn(f, "trigger_path")
   );
 
-  const rootDir =
-    typeof cwd === "string" && cwd.trim() ? path.resolve(cwd) : null;
+  const requestedRoot = typeof cwd === "string" && cwd.trim() ? path.resolve(cwd) : null;
+  let realRoot = null;
   let rootIsDir = false;
-  if (rootDir) {
+  if (requestedRoot) {
     try {
-      rootIsDir = fs.statSync(rootDir).isDirectory();
+      realRoot = fs.realpathSync(requestedRoot);
+      rootIsDir = fs.statSync(realRoot).isDirectory();
     } catch {
+      realRoot = null;
       rootIsDir = false;
     }
   }
-  const lineCountCache = new Map();
+  const fileCache = new Map();
+  let aggregateBytesRead = 0;
 
   findings.forEach((finding, index) => {
     if (!finding || typeof finding !== "object" || Array.isArray(finding)) return;
@@ -228,8 +291,12 @@ export function auditVerdictEvidence(findings, options = {}) {
     const severity = String(finding.severity || "").trim();
     const blocking = BLOCKING_SEVERITY.test(severity);
     const label = `finding[${index}] (${severity || "unknown"}${file ? `, ${file}` : ""})`;
-    const confidence = String(finding.confidence || "").trim().toLowerCase();
-    const hasTriggerKey = Object.prototype.hasOwnProperty.call(finding, "trigger_path");
+    const hasConfidenceKey = hasOwn(finding, "confidence");
+    const confidence =
+      typeof finding.confidence === "string"
+        ? finding.confidence.trim().toLowerCase()
+        : "";
+    const hasTriggerKey = hasOwn(finding, "trigger_path");
     const triggerPath =
       typeof finding.trigger_path === "string" ? finding.trigger_path.trim() : "";
 
@@ -249,32 +316,51 @@ export function auditVerdictEvidence(findings, options = {}) {
       rangeUsable = false;
     }
 
-    // 2. Blocking findings backed by "low" confidence are speculative.
+    // 2. A present-but-invalid confidence is always suspicious, even for
+    // non-blocking findings and legacy callers.
+    if (hasConfidenceKey && !CONFIDENCE_VALUES.has(confidence)) {
+      warnings.push(
+        `${label} has invalid confidence=${JSON.stringify(
+          finding.confidence
+        )}; expected one of high, medium, or low.`
+      );
+    }
+
+    // 3. Blocking findings backed by "low" confidence are speculative.
     if (blocking && confidence === "low") {
       warnings.push(
         `${label} is blocking (${severity}) but reports confidence='low'; treat it as speculative and verify it against source or a minimal repro before dispatching rework.`
       );
     }
 
-    // 3. Blocking findings need a concrete trigger/reproduction path.
-    if (blocking && (hasTriggerKey ? !triggerPath : protocolActive)) {
+    // 4. Blocking findings need a concrete trigger/reproduction path, and in
+    // live strict mode they must also carry an explicit confidence.
+    if (strictEvidence) {
+      if (blocking && !hasConfidenceKey) {
+        warnings.push(
+          `${label} is blocking (${severity}) but omits confidence; ask the verifier for an explicit high/medium/low confidence before dispatching rework.`
+        );
+      }
+      if (blocking && !triggerPath) {
+        warnings.push(
+          `${label} is blocking (${severity}) but has no trigger_path; ask the verifier for the concrete call path or reproduction trigger before dispatching rework.`
+        );
+      }
+    } else if (blocking && (hasTriggerKey ? !triggerPath : protocolActive)) {
       warnings.push(
         `${label} is blocking (${severity}) but has no trigger_path; ask the verifier for the concrete call path or reproduction trigger before dispatching rework.`
       );
     }
 
-    // 4. Ground file/line claims against the real repository when cwd is known.
-    if (!rootIsDir) return;
+    // 5. Ground file/line claims against the real repository when cwd is known.
+    if (!rootIsDir || !realRoot) return;
     if (!file) {
       warnings.push(`${label} has no file path, so it cannot be grounded against the repository.`);
       return;
     }
 
-    const absFile = path.resolve(rootDir, file);
-    const relative = path.relative(rootDir, absFile);
-    const escapesCwd =
-      relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
-    if (escapesCwd) {
+    const absFile = path.resolve(requestedRoot, file);
+    if (isEscape(path.relative(requestedRoot, absFile))) {
       warnings.push(
         `${label} points outside the verification cwd (${JSON.stringify(
           file
@@ -283,9 +369,11 @@ export function auditVerdictEvidence(findings, options = {}) {
       return;
     }
 
-    let stat;
+    // Resolve symlinks before reading so a repo-local link can never smuggle
+    // in a target outside the canonical verification root.
+    let realTarget;
     try {
-      stat = fs.statSync(absFile);
+      realTarget = fs.realpathSync(absFile);
     } catch {
       warnings.push(
         `${label} references ${JSON.stringify(
@@ -294,7 +382,52 @@ export function auditVerdictEvidence(findings, options = {}) {
       );
       return;
     }
-    if (!stat.isFile()) {
+    const realRelative = path.relative(realRoot, realTarget);
+    if (isEscape(realRelative)) {
+      warnings.push(
+        `${label} points outside the verification cwd via a symbolic link (${JSON.stringify(
+          file
+        )}); path traversal rejected, likely file/line hallucination.`
+      );
+      return;
+    }
+
+    // Invalid/inverted ranges never need file contents, but existence and
+    // containment above still apply.
+    if (!rangeUsable) {
+      try {
+        if (!fs.statSync(realTarget).isFile()) {
+          warnings.push(
+            `${label} references ${JSON.stringify(
+              file
+            )}, which is not a regular file (directory or special file); likely file/line hallucination.`
+          );
+        }
+      } catch {
+        warnings.push(
+          `${label} references ${JSON.stringify(
+            file
+          )}, which could not be read for evidence grounding; treat the citation as unverified.`
+        );
+      }
+      return;
+    }
+
+    let cached = fileCache.get(realTarget);
+    if (!cached) {
+      try {
+        cached = readFileEvidence(
+          realTarget,
+          Math.max(0, MAX_AUDIT_TOTAL_BYTES - aggregateBytesRead)
+        );
+      } catch (err) {
+        cached = { error: err?.code || err?.message || "read failed", bytesRead: 0 };
+      }
+      aggregateBytesRead += cached.bytesRead || 0;
+      fileCache.set(realTarget, cached);
+    }
+
+    if (cached.error === "not_file") {
       warnings.push(
         `${label} references ${JSON.stringify(
           file
@@ -302,8 +435,6 @@ export function auditVerdictEvidence(findings, options = {}) {
       );
       return;
     }
-
-    const cached = cacheLineCount(lineCountCache, absFile);
     if (cached.error) {
       warnings.push(
         `${label} references ${JSON.stringify(
@@ -312,7 +443,22 @@ export function auditVerdictEvidence(findings, options = {}) {
       );
       return;
     }
-    if (!rangeUsable) return;
+    if (cached.binary) {
+      warnings.push(
+        `${label} references ${JSON.stringify(
+          file
+        )}, which appears to be binary (NUL bytes found); line-range grounding was skipped instead of treating binary newlines as source lines.`
+      );
+      return;
+    }
+    if (cached.budgetExceeded) {
+      warnings.push(
+        `${label} references ${JSON.stringify(
+          file
+        )}, whose evidence audit exceeded the ${MAX_AUDIT_FILE_BYTES}-byte per-file or ${MAX_AUDIT_TOTAL_BYTES}-byte per-verdict budget; line-range grounding was skipped.`
+      );
+      return;
+    }
     if (finding.line_start > cached.lineCount || finding.line_end > cached.lineCount) {
       warnings.push(
         `${label} cites line range ${finding.line_start}-${finding.line_end} but ${JSON.stringify(

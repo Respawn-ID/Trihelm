@@ -559,7 +559,17 @@ export class ZcodeAppServerClient {
     // interaction/requestPermission callback can never be approved.
     turn.turnActive = false;
     if (turn.completion.settled) return;
-    if (reason !== "prompt_completed" && reason !== "prompt_failed") return;
+    // `prompt_stopped` must settle the completion too: an external/server-side
+    // stop otherwise hangs until timeout and is miscounted as a routing
+    // failure. Locally-requested session/stop cancellation still rejects via
+    // the AbortSignal first, so this path only fires when we did not cancel.
+    if (
+      reason !== "prompt_completed" &&
+      reason !== "prompt_failed" &&
+      reason !== "prompt_stopped"
+    ) {
+      return;
+    }
     turn.completion.resolve({
       reason,
       error:
@@ -1299,6 +1309,20 @@ export class ZcodeAppServerClient {
         this.emitActiveProgress(true);
 
         const completionState = await completion.promise;
+
+        if (completionState.reason === "prompt_stopped") {
+          // The backend stopped the turn on its own. Surface it as a typed
+          // cancellation (not a clean routing success) while keeping the
+          // resumable session binding on the error.
+          const stopErr = createAbortError(
+            "ZCode turn was stopped by the backend (prompt_stopped)"
+          );
+          stopErr.sessionId = sessionId;
+          stopErr.workerId = this.workerId;
+          stopErr.stopReason = "prompt_stopped";
+          stopErr.backendCancelled = true;
+          throw stopErr;
+        }
 
         const messagesRes = await this.request(
           "session/messages",
