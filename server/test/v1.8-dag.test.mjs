@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,6 +14,9 @@ import {
   selectCrossFamilyReviewBackend,
   validateDagSpec,
 } from "../lib/dag.mjs";
+import { worktreeCreateAsync } from "../lib/worktree.mjs";
+
+const DAG_MODULE_URL = new URL("../lib/dag.mjs", import.meta.url).href;
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -885,8 +889,14 @@ test("v1.8 failFast stops new dispatch and aborts in-flight independent branches
     );
 
     assert.equal(result.status, "failed");
-    assert.equal(independentFinished, false);
-    assert.ok(Date.now() - startedAt < 3000);
+    assert.equal(
+      independentFinished,
+      true,
+      "failFast must wait for bounded in-flight sibling cleanup before finalizing"
+    );
+    const elapsed = Date.now() - startedAt;
+    assert.ok(elapsed >= 450, `returned before sibling cleanup settled (${elapsed}ms)`);
+    assert.ok(elapsed < 3000, `cleanup grace exceeded (${elapsed}ms)`);
     assert.equal(result.nodes.find((node) => node.id === "A").status, "failed");
     assert.equal(result.nodes.find((node) => node.id === "B").status, "cancelled");
     assert.equal(result.nodes.find((node) => node.id === "C").status, "blocked");
@@ -2010,5 +2020,480 @@ test("v1.8 DAG executor forwards isAsync and validates node.timeoutMs", async ()
     });
     assert.equal(timed.status, "failed");
     assert.equal(timed.nodes[0].exitCode, 124);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 20. Final Pass-2 Codex Sol regressions
+// ---------------------------------------------------------------------------
+
+test("v1.8 effective workspaces resolve before conflicts, distinguish worktrees, inherit directories, and handle ..notes", () => {
+  const root = makeTempRoot("trihelm-v18-effective-workspace-");
+  try {
+    // The documented per-worktree shape must validate cleanly: two isolated
+    // autoWorktree tracks never conflict with each other or their own tests.
+    assert.doesNotThrow(() =>
+      validateDagSpec({
+        defaultCwd: root,
+        autoWorktree: true,
+        nodes: [
+          worker("api", { backend: "dsh" }),
+          shell("api-test", { dependsOn: ["api"] }),
+          worker("ui", { backend: "zcode" }),
+          shell("ui-test", { dependsOn: ["ui"] }),
+        ],
+      })
+    );
+
+    // A writable shell that inherits a real directory from a read-only worker
+    // must conflict with another writer declaring that same directory.
+    const sharedDir = path.join(root, "server", "test");
+    fs.mkdirSync(sharedDir, { recursive: true });
+    assert.throws(
+      () =>
+        validateDagSpec({
+          defaultCwd: root,
+          nodes: [
+            worker("LOOK", {
+              backend: "dsh",
+              permissionPolicy: "read_only",
+              cwd: sharedDir,
+            }),
+            shell("B", { dependsOn: ["LOOK"] }),
+            shell("C", { cwd: sharedDir }),
+          ],
+        }),
+      /overlapping workspace/i
+    );
+
+    // `..notes` is a normal child directory; a naive startsWith("..") check
+    // would incorrectly treat it as outside the parent.
+    fs.mkdirSync(path.join(root, "..notes"), { recursive: true });
+    assert.throws(
+      () =>
+        validateDagSpec({
+          defaultCwd: root,
+          nodes: [
+            shell("ROOT", { cwd: root }),
+            shell("NOTES", { cwd: path.join(root, "..notes") }),
+          ],
+        }),
+      /overlapping workspace/i
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("v1.8 documented parallel worktree DAG with per-track test and review validates", () => {
+  const root = makeTempRoot("trihelm-v18-skill-dag-");
+  try {
+    const validation = validateDagSpec(
+      {
+        cwd: root,
+        defaultCwd: root,
+        preference: "fast",
+        autoWorktree: true,
+        nodes: [
+          { id: "api", kind: "worker", backend: "dsh", taskType: "feature",
+            prompt: "Implement API idempotency fix", allowedPaths: ["src/api/**"] },
+          { id: "api-test", kind: "shell", dependsOn: ["api"], argv: ["npm", "test"] },
+          { id: "api-review", kind: "review", backend: "codex", dependsOn: ["api-test"],
+            prompt: "Read-only review of the API track" },
+          { id: "ui", kind: "worker", backend: "zcode", taskType: "feature",
+            prompt: "Implement settings interaction", allowedPaths: ["src/ui/**"] },
+          { id: "ui-test", kind: "shell", dependsOn: ["ui"], argv: ["npm", "test"] },
+          { id: "ui-review", kind: "review", backend: "codex", dependsOn: ["ui-test"],
+            prompt: "Read-only review of the UI track" },
+        ],
+      },
+      { defaultCwd: root }
+    );
+    assert.equal(validation.topoOrder.length, 6);
+    assert.ok(validation.concurrentWriteNodeIds.includes("api"));
+    assert.ok(validation.concurrentWriteNodeIds.includes("ui"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("v1.8 OS lockfile rejects a second process contending for the same DAG lease", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX process-liveness semantics only");
+    return;
+  }
+  await withTempRoot(async (root) => {
+    const dagsDir = path.join(root, "dags");
+    const dagId = "dag-cross-process-lock";
+    const holderScript = path.join(root, "holder.mjs");
+    const contenderScript = path.join(root, "contender.mjs");
+    fs.writeFileSync(
+      holderScript,
+      `import { DagExecutor } from ${JSON.stringify(DAG_MODULE_URL)};
+const [dagsDir, dagId] = process.argv.slice(2);
+const executor = new DagExecutor({ dagsDir });
+const lease = executor.reserveDagLease(dagId);
+process.stdout.write("HELD\\n");
+setTimeout(() => {
+  executor.releaseDagLease(lease);
+  process.stdout.write("RELEASED\\n");
+}, 1500);
+`,
+      "utf8"
+    );
+    fs.writeFileSync(
+      contenderScript,
+      `import { DagExecutor } from ${JSON.stringify(DAG_MODULE_URL)};
+const [dagsDir, dagId] = process.argv.slice(2);
+const executor = new DagExecutor({ dagsDir });
+try {
+  const lease = executor.reserveDagLease(dagId);
+  executor.releaseDagLease(lease);
+  process.stdout.write("ACQUIRED\\n");
+  process.exit(3);
+} catch (err) {
+  process.stdout.write("BLOCKED:" + err.message + "\\n");
+  process.exit(0);
+}
+`,
+      "utf8"
+    );
+
+    const holder = spawn(process.execPath, [holderScript, dagsDir, dagId], {
+      cwd: root,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    try {
+      await new Promise((resolve, reject) => {
+        let buffer = "";
+        const timer = setTimeout(
+          () => reject(new Error(`holder did not acquire the lease: ${buffer}`)),
+          5000
+        );
+        holder.stdout.on("data", (chunk) => {
+          buffer += chunk.toString();
+          if (buffer.includes("HELD")) {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+        holder.on("exit", (code) => {
+          clearTimeout(timer);
+          reject(new Error(`holder exited early (${code}): ${buffer}`));
+        });
+      });
+
+      const lockFile = path.join(dagsDir, `${dagId}.lock`);
+      assert.equal(fs.existsSync(lockFile), true, "the OS lockfile must exist while held");
+
+      const contender = spawn(process.execPath, [contenderScript, dagsDir, dagId], {
+        cwd: root,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let contenderOut = "";
+      contender.stdout.on("data", (chunk) => {
+        contenderOut += chunk.toString();
+      });
+      const contenderCode = await new Promise((resolve) =>
+        contender.on("exit", resolve)
+      );
+      assert.equal(contenderCode, 0, contenderOut);
+      assert.match(contenderOut, /BLOCKED:DAG .* is already running/);
+
+      const holderOut = await new Promise((resolve) => {
+        let buffer = "";
+        holder.stdout.on("data", (chunk) => {
+          buffer += chunk.toString();
+        });
+        holder.on("exit", () => resolve(buffer));
+      });
+      assert.match(holderOut, /RELEASED/);
+      assert.equal(fs.existsSync(lockFile), false, "the lease owner must unlink its lockfile");
+    } finally {
+      if (holder.exitCode === null) holder.kill("SIGKILL");
+    }
+  });
+});
+
+test("v1.8 review scopeAudit violations fail the node and block dependents even when ACCEPTED", async () => {
+  await withTempRoot(async (root) => {
+    let reviewCalls = 0;
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      executeWorker: async () => ({ summary: "worker", backend: "dsh" }),
+      executeReview: async () => {
+        reviewCalls += 1;
+        return {
+          summary: "looks accepted",
+          backend: "codex",
+          parsedVerdict: acceptedVerdict("accepted"),
+          scopeAudit: {
+            violations: [{ path: "src/outside.js", reason: "outside allowedPaths" }],
+          },
+        };
+      },
+    });
+    const result = await executor.run({
+      nodes: [
+        worker("W", { backend: "dsh", permissionPolicy: "read_only", cwd: root }),
+        review("R", { backend: "codex", permissionPolicy: "read_only", cwd: root, dependsOn: ["W"] }),
+        shell("D", { cwd: root, dependsOn: ["R"] }),
+      ],
+    });
+    assert.equal(result.status, "failed");
+    const failedReview = result.nodes.find((node) => node.id === "R");
+    assert.equal(failedReview.status, "failed");
+    assert.equal(failedReview.verdict, "ACCEPTED");
+    assert.equal(failedReview.errorInfo.errorKind, "scope_violation");
+    assert.equal(failedReview.scopeViolations.length, 1);
+    assert.match(failedReview.errorTail, /outside its allowed scope/);
+    assert.equal(result.nodes.find((node) => node.id === "D").status, "blocked");
+    assert.equal(reviewCalls, 1, "a scope-violating review must not be retried");
+  });
+});
+
+test("v1.8 resolved backend/model pins survive paused_quota -> backend_error -> prompt-only resumes", async () => {
+  await withTempRoot(async (root) => {
+    const seen = [];
+    let phase = 0;
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      recommendPool: () => ({ recommendedPool: "dsh", model: "pinned-model", mode: "exploit" }),
+      executeWorker: async (node) => {
+        seen.push({ backend: node.backend, model: node.model });
+        phase += 1;
+        if (phase === 1) throw quotaError("quota_exhausted", "pin test quota");
+        if (phase === 2) {
+          const err = new Error("backend exploded");
+          err.errorInfo = {
+            errorKind: "backend_error",
+            backend: "dsh",
+            retryable: false,
+            reportBeforeFallback: false,
+            message: "backend exploded",
+          };
+          throw err;
+        }
+        return { summary: "done", backend: "dsh", model: "runtime-model" };
+      },
+    });
+
+    const first = await executor.run({
+      nodes: [worker("W", { backend: "auto", permissionPolicy: "read_only", cwd: root })],
+    });
+    assert.equal(first.status, "paused_quota");
+    let checkpoint = executor.loadCheckpoint(first.dagId);
+    assert.equal(checkpoint.nodes.W.resolvedBackend, "dsh");
+    assert.equal(checkpoint.nodes.W.resolvedModel, "pinned-model");
+
+    const second = await executor.resume(first.dagId, {
+      patchNodes: [{ id: "W", prompt: "prompt-only retry after quota" }],
+    });
+    assert.equal(second.status, "failed");
+    checkpoint = executor.loadCheckpoint(first.dagId);
+    assert.equal(checkpoint.nodes.W.resolvedBackend, "dsh");
+    assert.equal(checkpoint.nodes.W.resolvedModel, "pinned-model");
+
+    const third = await executor.resume(first.dagId, {
+      patchNodes: [{ id: "W", prompt: "prompt-only recovery" }],
+    });
+    assert.equal(third.status, "completed");
+    checkpoint = executor.loadCheckpoint(first.dagId);
+    assert.equal(checkpoint.nodes.W.resolvedBackend, "dsh");
+    assert.equal(
+      checkpoint.nodes.W.resolvedModel,
+      "runtime-model",
+      "the production backend's actual model is persisted"
+    );
+    assert.deepEqual(
+      seen,
+      [
+        { backend: "dsh", model: "pinned-model" },
+        { backend: "dsh", model: "pinned-model" },
+        { backend: "dsh", model: "pinned-model" },
+      ],
+      "auto routing must not re-run and the pin must survive every resume"
+    );
+  });
+});
+
+test("v1.8 pinned review preserves sameFamilyFallback across repeated prompt-only resumes", async () => {
+  await withTempRoot(async (root) => {
+    let reviewPhase = 0;
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      isBackendAvailable: (backend) => backend === "dsh",
+      executeWorker: async (node) => ({ summary: node.id, backend: node.backend }),
+      executeReview: async (node) => {
+        reviewPhase += 1;
+        if (reviewPhase === 1) throw quotaError("quota_exhausted", "review quota");
+        if (reviewPhase === 2) {
+          const err = new Error("review backend exploded");
+          err.errorInfo = {
+            errorKind: "backend_error",
+            backend: "dsh",
+            retryable: false,
+            reportBeforeFallback: false,
+            message: "review backend exploded",
+          };
+          throw err;
+        }
+        return {
+          summary: "accepted",
+          backend: "dsh",
+          model: node.model,
+          parsedVerdict: acceptedVerdict("accepted"),
+        };
+      },
+    });
+    const spec = {
+      nodes: [
+        worker("W", { backend: "dsh", permissionPolicy: "read_only", cwd: root }),
+        review("R", {
+          backend: "dsh",
+          model: "review-model",
+          permissionPolicy: "read_only",
+          cwd: root,
+          dependsOn: ["W"],
+        }),
+      ],
+    };
+
+    const first = await executor.run(spec);
+    assert.equal(first.status, "paused_quota");
+    let checkpoint = executor.loadCheckpoint(first.dagId);
+    assert.equal(checkpoint.nodes.R.resolvedBackend, "dsh");
+    assert.equal(checkpoint.nodes.R.resolvedModel, "review-model");
+    assert.equal(checkpoint.nodes.R.sameFamilyFallback, true);
+
+    const second = await executor.resume(first.dagId, {
+      patchNodes: [{ id: "R", prompt: "review retry one" }],
+    });
+    assert.equal(second.status, "failed");
+    checkpoint = executor.loadCheckpoint(first.dagId);
+    assert.equal(checkpoint.nodes.R.resolvedBackend, "dsh");
+    assert.equal(checkpoint.nodes.R.resolvedModel, "review-model");
+    assert.equal(checkpoint.nodes.R.sameFamilyFallback, true);
+
+    const third = await executor.resume(first.dagId, {
+      patchNodes: [{ id: "R", prompt: "review retry two" }],
+    });
+    assert.equal(third.status, "completed");
+    checkpoint = executor.loadCheckpoint(first.dagId);
+    assert.equal(checkpoint.nodes.R.resolvedBackend, "dsh");
+    assert.equal(checkpoint.nodes.R.resolvedModel, "review-model");
+    assert.equal(
+      checkpoint.nodes.R.sameFamilyFallback,
+      true,
+      "sameFamilyFallback is never silently dropped on resume"
+    );
+    assert.equal(third.nodes.find((node) => node.id === "R").sameFamilyFallback, true);
+  });
+});
+
+test("v1.8 DagExecutor streams a full >1MB shell capture to disk via jobsDir", async () => {
+  await withTempRoot(async (root) => {
+    const payloadLength = 1_500_000;
+    const executor = new DagExecutor({ dagsDir: path.join(root, "dags") });
+    const result = await executor.run({
+      nodes: [
+        shell("BIG", {
+          cwd: root,
+          argv: [
+            process.execPath,
+            "-e",
+            `process.stdout.write("Q".repeat(${payloadLength}))`,
+          ],
+        }),
+      ],
+    });
+    assert.equal(result.status, "completed");
+    const node = result.nodes.find((entry) => entry.id === "BIG");
+    assert.ok(node.outputFile, "a >1MB shell capture must spill to disk");
+    assert.ok(
+      path.resolve(node.outputFile).startsWith(path.join(root, "outputs") + path.sep),
+      `unexpected spill path ${node.outputFile}`
+    );
+    assert.equal(fs.statSync(node.outputFile).size, payloadLength);
+    assert.equal(node.outputPartial, undefined);
+    assert.equal(node.droppedChars, undefined);
+  });
+});
+
+test("v1.8 worktreeCreateAsync aborts a running git worktree add and kills it cleanly", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX process-group semantics only");
+    return;
+  }
+  await withTempRoot(async (root) => {
+    const repo = path.join(root, "repo");
+    const binDir = path.join(root, "bin");
+    fs.mkdirSync(repo, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    const pidFile = path.join(root, "git.pid");
+    const fakeGit = path.join(binDir, "git");
+    fs.writeFileSync(
+      fakeGit,
+      `#!/bin/sh
+if [ "$1" = "rev-parse" ]; then
+  echo "$FAKE_REPO_ROOT"
+  exit 0
+fi
+if [ "$1" = "worktree" ]; then
+  echo $$ > "$FAKE_GIT_PID"
+  sleep 30
+  exit 1
+fi
+exit 0
+`,
+      "utf8"
+    );
+    fs.chmodSync(fakeGit, 0o755);
+
+    const originalPath = process.env.PATH;
+    const originalRepo = process.env.FAKE_REPO_ROOT;
+    const originalPidFile = process.env.FAKE_GIT_PID;
+    process.env.PATH = `${binDir}${path.delimiter}${originalPath || ""}`;
+    process.env.FAKE_REPO_ROOT = repo;
+    process.env.FAKE_GIT_PID = pidFile;
+    try {
+      const controller = new AbortController();
+      const startedAt = Date.now();
+      const pending = worktreeCreateAsync(
+        { repoCwd: repo, name: "abort-me" },
+        { signal: controller.signal, timeoutMs: 10_000 }
+      );
+      assert.equal(
+        await waitFor(() => fs.existsSync(pidFile), { timeoutMs: 3000 }),
+        true,
+        "fake git worktree add did not start"
+      );
+      const gitPid = Number(fs.readFileSync(pidFile, "utf8").trim());
+      controller.abort();
+      await assert.rejects(
+        pending,
+        (err) => err?.name === "AbortError" || err?.code === "ABORT_ERR"
+      );
+      assert.ok(Date.now() - startedAt < 3000, "abort must not wait for the 30s git sleep");
+      const dead = await waitFor(
+        () => {
+          try {
+            process.kill(gitPid, 0);
+            return false;
+          } catch (err) {
+            return err.code === "ESRCH";
+          }
+        },
+        { timeoutMs: 2500 }
+      );
+      assert.equal(dead, true, `git pid ${gitPid} survived abort`);
+    } finally {
+      if (originalPath === undefined) delete process.env.PATH;
+      else process.env.PATH = originalPath;
+      if (originalRepo === undefined) delete process.env.FAKE_REPO_ROOT;
+      else process.env.FAKE_REPO_ROOT = originalRepo;
+      if (originalPidFile === undefined) delete process.env.FAKE_GIT_PID;
+      else process.env.FAKE_GIT_PID = originalPidFile;
+    }
   });
 });

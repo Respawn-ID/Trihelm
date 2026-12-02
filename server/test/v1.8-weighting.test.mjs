@@ -1101,8 +1101,8 @@ test("legacy tasks without implementation outcome evidence suppress the first fa
     );
     assert.equal(
       state.tasks["legacy-review-only"].lastImplOutcomeWasEnvError,
-      false,
-      "review-only legacy records have no implementation outcome to suppress"
+      true,
+      "a review-overwritten legacy record cannot establish an implementation outcome"
     );
 
     store.recordCall({
@@ -1439,4 +1439,126 @@ test("normalizePreference distinguishes omitted preference from an explicit null
     () => normalizePreference(null, { strict: true }),
     /Invalid preference: null\. Expected one of: balanced, quality, fast, economy/
   );
+});
+
+test("legacy review-overwritten tasks suppress false direct rework until a new outcome is recorded", () => {
+  const tmp = makeTempDir("trihelm-v18-legacy-review-overwritten-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const now = Date.now();
+    const anchor = new Date(now).toISOString();
+    fs.writeFileSync(
+      metricsFile,
+      JSON.stringify({
+        version: 3,
+        tasks: {
+          "legacy-review-overwritten": {
+            taskId: "legacy-review-overwritten",
+            attempts: 3,
+            implAttempts: 2,
+            reworkAttempts: 1,
+            authorPoolId: "dsh",
+            authorTaskType: "feature",
+            lastTool: "codex_review",
+            lastStatus: "verdict_accepted",
+            updatedAt: anchor,
+          },
+          "legacy-verdict-status": {
+            taskId: "legacy-verdict-status",
+            attempts: 2,
+            implAttempts: 2,
+            reworkAttempts: 1,
+            authorPoolId: "dsh",
+            authorTaskType: "bugfix",
+            lastTool: "dsh_run",
+            lastStatus: "verdict_rejected",
+            updatedAt: anchor,
+          },
+        },
+        routingStats: {
+          feature: {
+            dsh: { alpha: 1, beta: 0, samples: 1, cleanRuns: 1, lastUpdatedAt: anchor },
+          },
+          bugfix: {
+            dsh: { alpha: 1, beta: 0, samples: 1, cleanRuns: 1, lastUpdatedAt: anchor },
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    const store = new TelemetryStore(metricsFile);
+    let state = store.readState();
+    assert.equal(
+      state.tasks["legacy-review-overwritten"].lastImplOutcomeWasEnvError,
+      true,
+      "a review-overwritten task must not be read as a clean implementation"
+    );
+    assert.equal(
+      state.tasks["legacy-verdict-status"].lastImplOutcomeWasEnvError,
+      true,
+      "a verdict_* legacy status is review-shaped evidence"
+    );
+
+    store.recordCall({
+      tool: "zcode_run",
+      args: { taskType: "feature", taskId: "legacy-review-overwritten" },
+      ok: true,
+      durationMs: 50,
+      now,
+    });
+    store.recordCall({
+      tool: "zcode_run",
+      args: { taskType: "bugfix", taskId: "legacy-verdict-status" },
+      ok: true,
+      durationMs: 50,
+      now: now + 1_000,
+    });
+    const snapshot = store.getRoutingStatsSnapshot(now + 1_001);
+    assert.equal(snapshot.feature.dsh.directReworks, 0);
+    assert.equal(snapshot.bugfix.dsh.directReworks, 0);
+    assert.equal(snapshot.feature.dsh.beta, 0);
+    assert.equal(snapshot.bugfix.dsh.beta, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("durationSamples counts only explicitly supplied finite non-negative durations", () => {
+  const tmp = makeTempDir("trihelm-v18-strict-duration-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const store = new TelemetryStore(metricsFile);
+    const now = Date.now();
+    const args = { taskType: "feature" };
+
+    const invalidDurations = [undefined, null, false, true, " ", "", Number.NaN, -1, "-2"];
+    invalidDurations.forEach((durationMs, index) => {
+      store.recordCall({
+        tool: "dsh_run",
+        args,
+        ok: true,
+        ...(durationMs === undefined ? {} : { durationMs }),
+        now: now + index * 10,
+      });
+    });
+    let raw = store.readState().routingStats.feature.dsh;
+    assert.equal(raw.durationSamples, 0, "invalid/omitted durations must not add samples");
+    assert.equal(raw.avgDurationMs, 0, "no duration observation may be recorded");
+
+    // An explicitly measured zero is a real sample.
+    store.recordCall({ tool: "dsh_run", args, ok: true, durationMs: 0, now: now + 1_000 });
+    raw = store.readState().routingStats.feature.dsh;
+    assert.equal(raw.durationSamples, 1);
+    assert.equal(raw.avgDurationMs, 0);
+
+    // Non-empty numeric strings are valid measurements.
+    store.recordCall({ tool: "dsh_run", args, ok: true, durationMs: "0", now: now + 2_000 });
+    store.recordCall({ tool: "dsh_run", args, ok: true, durationMs: "12.5", now: now + 3_000 });
+    raw = store.readState().routingStats.feature.dsh;
+    assert.equal(raw.durationSamples, 3);
+    assert.ok(raw.avgDurationMs > 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

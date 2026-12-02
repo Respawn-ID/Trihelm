@@ -115,7 +115,14 @@ function canonicalPath(value) {
 
 function workspaceContains(parent, child) {
   const relative = path.relative(parent, child);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  // `.startsWith("..")` is not enough: a directory literally named `..notes`
+  // inside the parent returns a relative path of `..notes`, which is a child.
+  return (
+    relative === "" ||
+    (relative !== ".." &&
+      !relative.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relative))
+  );
 }
 
 function workspacesOverlap(a, b) {
@@ -752,64 +759,91 @@ export function validateDagSpec(spec, { defaultCwd } = {}) {
       if (isAncestor(a.id, b.id) || isAncestor(b.id, a.id)) continue;
       concurrentWriteNodeIds.add(a.id);
       concurrentWriteNodeIds.add(b.id);
-      // Runtime and validation must agree about isolation. In particular an
-      // explicit `worktree: false` is never upgraded by autoWorktree.
+    }
+  }
+
+  // Resolve each node's static effective workspace in topological order BEFORE
+  // conflict checks. A shell/review with one shared upstream workspace inherits
+  // that exact workspace at runtime, so validation must compare the same paths
+  // (including a real directory inherited from a read-only upstream worker).
+  const workspaceKey = (workspace) =>
+    workspace.kind === "worktree"
+      ? `worktree:${workspace.id}`
+      : `cwd:${workspace.path}`;
+  const workspaceLabel = (workspace) =>
+    workspace.kind === "worktree" ? `worktree:${workspace.id}` : workspace.path;
+  const effectiveWorkspaces = new Map();
+  for (const id of topoOrder) {
+    const node = nodeMap[id];
+    let workspace;
+    if (node.kind === "worker" && willNodeUseWorktree(node, spec, concurrentWriteNodeIds)) {
+      workspace = { kind: "worktree", id: node.id };
+    } else if (node.cwd !== undefined) {
+      workspace = { kind: "path", path: canonicalPath(node.resolvedCwd) };
+    } else if (
+      (node.kind === "shell" || node.kind === "review") &&
+      node.dependsOn.length > 0
+    ) {
+      const upstream = node.dependsOn
+        .map((depId) => effectiveWorkspaces.get(depId))
+        .filter(Boolean);
       if (
-        willNodeUseWorktree(a, spec, concurrentWriteNodeIds) ||
-        willNodeUseWorktree(b, spec, concurrentWriteNodeIds)
+        upstream.length === node.dependsOn.length &&
+        new Set(upstream.map(workspaceKey)).size === 1
       ) {
-        continue;
+        workspace = upstream[0];
       }
-      const aWorkspace = a.canonicalCwd || canonicalPath(a.resolvedCwd);
-      const bWorkspace = b.canonicalCwd || canonicalPath(b.resolvedCwd);
-      if (!workspacesOverlap(aWorkspace, bWorkspace)) continue;
+    }
+    if (!workspace) {
+      workspace = { kind: "path", path: canonicalPath(baseCwd) };
+    }
+    effectiveWorkspaces.set(id, workspace);
+  }
+
+  // Conflict checks operate on the resolved effective workspaces. Two distinct
+  // isolated worktrees never overlap, while two writers resolving to the same
+  // inherited/declared directory do.
+  for (let i = 0; i < writers.length; i += 1) {
+    for (let j = i + 1; j < writers.length; j += 1) {
+      const a = writers[i];
+      const b = writers[j];
+      if (isAncestor(a.id, b.id) || isAncestor(b.id, a.id)) continue;
+      const aWorkspace = effectiveWorkspaces.get(a.id);
+      const bWorkspace = effectiveWorkspaces.get(b.id);
+      if (!aWorkspace || !bWorkspace) continue;
+      // Distinct isolated worktrees never overlap. Two writers resolving to the
+      // SAME worktree id (for example two writable shells inheriting one
+      // upstream worker's worktree) are a real concurrent-write conflict.
+      let overlap;
+      if (aWorkspace.kind === "worktree" && bWorkspace.kind === "worktree") {
+        if (aWorkspace.id !== bWorkspace.id) continue;
+        overlap = true;
+      } else if (aWorkspace.kind === "worktree" || bWorkspace.kind === "worktree") {
+        continue;
+      } else {
+        overlap = workspacesOverlap(aWorkspace.path, bWorkspace.path);
+      }
+      if (!overlap) continue;
       throw validationError(
         `Concurrent write nodes "${a.id}" and "${b.id}" share an overlapping workspace ` +
-          `("${a.resolvedCwd}" vs "${b.resolvedCwd}") without an ordering edge. ` +
+          `("${workspaceLabel(aWorkspace)}" vs "${workspaceLabel(bWorkspace)}") without an ordering edge. ` +
           `Add a dependsOn edge to serialize them, set worktree: true on one or both nodes, ` +
           `mark local verification shell nodes readOnly: true, or enable spec.autoWorktree: true.`
       );
     }
   }
 
-  // Statically infer which workspace each node will use. A shell/review fan-in
-  // that stitches together distinct worktrees (or a worktree and the base
-  // checkout) without an explicit integration cwd would silently verify an
-  // unmerged tree, so reject it during validation.
-  const workspaceMemo = new Map();
-  const workspaceOrigins = (id, stack = new Set()) => {
-    if (workspaceMemo.has(id)) return workspaceMemo.get(id);
-    const node = nodeMap[id];
-    if (!node || stack.has(id)) return new Set();
-    stack.add(id);
-    let origins;
-    if (node.kind === "worker") {
-      origins = new Set([
-        willNodeUseWorktree(node, spec, concurrentWriteNodeIds)
-          ? `worktree:${node.id}`
-          : `cwd:${node.canonicalCwd || canonicalPath(node.resolvedCwd)}`,
-      ]);
-    } else if (node.cwd !== undefined || node.dependsOn.length === 0) {
-      origins = new Set([`cwd:${node.canonicalCwd || canonicalPath(node.resolvedCwd)}`]);
-    } else if (node.dependsOn.length === 1) {
-      origins = new Set(workspaceOrigins(node.dependsOn[0], stack));
-    } else {
-      origins = new Set();
-      for (const dep of node.dependsOn) {
-        for (const origin of workspaceOrigins(dep, stack)) origins.add(origin);
-      }
-    }
-    stack.delete(id);
-    workspaceMemo.set(id, origins);
-    return origins;
-  };
-
+  // A shell/review fan-in that stitches together distinct workspaces without an
+  // explicit integration cwd would silently verify an unmerged tree, so reject
+  // it during validation. A single shared origin (worktree or real directory)
+  // is inherited rather than rejected.
   for (const node of nodes) {
     if (node.kind !== "shell" && node.kind !== "review") continue;
     if (node.cwd !== undefined || node.dependsOn.length <= 1) continue;
     const origins = new Set();
     for (const dep of node.dependsOn) {
-      for (const origin of workspaceOrigins(dep)) origins.add(origin);
+      const workspace = effectiveWorkspaces.get(dep);
+      if (workspace) origins.add(workspaceKey(workspace));
     }
     if (origins.size <= 1) continue;
     throw validationError(
@@ -1623,20 +1657,124 @@ export class DagExecutor {
     return this.checkpointPath(dagId);
   }
 
+  _lockPath(dagId, leaseKey = this._leaseKey(dagId)) {
+    const checkpointFile =
+      typeof leaseKey === "string" && leaseKey ? leaseKey : this.checkpointPath(dagId);
+    return checkpointFile.replace(/\.json$/i, ".lock");
+  }
+
+  _readLockOwner(lockPath) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  _isProcessAlive(pid) {
+    const numeric = Number(pid);
+    if (!Number.isInteger(numeric) || numeric <= 0) return false;
+    try {
+      process.kill(numeric, 0);
+      return true;
+    } catch (err) {
+      // EPERM means the process exists but belongs to another user; ESRCH is
+      // the only reliable "dead/stale" signal. Unknown errors stay conservative.
+      if (err?.code === "EPERM") return true;
+      if (err?.code === "ESRCH") return false;
+      return true;
+    }
+  }
+
+  /**
+   * Cross-process exclusive lease backed by an OS lockfile. The in-memory
+   * `activeDags`/`activeOwner` guard remains authoritative inside one process;
+   * the `O_EXCL` file extends that guarantee across separate processes (for
+   * example two MCP transports or a CLI resume racing a running job).
+   */
+  _acquireDiskLease(dagId, leaseKey) {
+    if (!this.dagsDir) return null;
+    try {
+      fs.mkdirSync(this.dagsDir, { recursive: true });
+    } catch {
+      return null;
+    }
+    const lockPath = this._lockPath(dagId, leaseKey);
+    const payload = JSON.stringify({
+      pid: process.pid,
+      dagId,
+      acquiredAt: this._isoNow(),
+    });
+    let fd = null;
+    for (let attempt = 0; attempt < 2 && fd === null; attempt += 1) {
+      try {
+        fd = fs.openSync(lockPath, "wx");
+        break;
+      } catch (err) {
+        if (err?.code !== "EEXIST") throw err;
+        const owner = this._readLockOwner(lockPath);
+        if (owner && this._isProcessAlive(owner.pid)) {
+          throw new Error(`DAG ${dagId} is already running`);
+        }
+        // Stale (dead PID) or malformed lock: remove it and retry exactly once.
+        // Re-read first so a fresh lock acquired between our read and unlink is
+        // never deleted by this process.
+        const current = this._readLockOwner(lockPath);
+        if (current && this._isProcessAlive(current.pid)) {
+          throw new Error(`DAG ${dagId} is already running`);
+        }
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {
+          // ENOENT means another contender already cleaned it up.
+        }
+      }
+    }
+    if (fd === null) throw new Error(`DAG ${dagId} is already running`);
+    try {
+      fs.writeSync(fd, payload);
+      try {
+        fs.fsyncSync(fd);
+      } catch {
+        // fsync is best-effort on exotic filesystems.
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    return lockPath;
+  }
+
+  _releaseDiskLease(owner) {
+    if (!owner?.lockPath) return;
+    const current = this._readLockOwner(owner.lockPath);
+    if (!current || Number(current.pid) !== process.pid) return;
+    if (current.dagId && current.dagId !== owner.dagId) return;
+    try {
+      fs.unlinkSync(owner.lockPath);
+    } catch {
+      // Already removed by cleanup.
+    }
+  }
+
   _acquireLease(dagId, leaseKey = this._leaseKey(dagId)) {
     if (activeDags.has(leaseKey)) {
       throw new Error(`DAG ${dagId} is already running`);
     }
+    const lockPath = this._acquireDiskLease(dagId, leaseKey);
     activeDags.add(leaseKey);
     this.activeOwner.set(leaseKey, {
       dagId,
       pid: process.pid,
       acquiredAt: this._isoNow(),
+      lockPath,
     });
     return leaseKey;
   }
 
   _releaseLease(leaseKey) {
+    const owner = this.activeOwner.get(leaseKey);
+    this._releaseDiskLease(owner);
     activeDags.delete(leaseKey);
     this.activeOwner.delete(leaseKey);
   }
@@ -1978,8 +2116,8 @@ export class DagExecutor {
       existing.errorInfo = undefined;
       existing.errorTail = undefined;
       existing.reportBeforeFallback = false;
-      existing.resolvedBackend = undefined;
-      existing.resolvedModel = undefined;
+      // Resolved backend/model pins are intentionally preserved: only an
+      // explicit backend/model patch may replace them.
       existing.finishedAt = this._isoNow();
       state.nodes[id] = existing;
     }
@@ -2080,13 +2218,16 @@ export class DagExecutor {
   ) {
     let nodeState = state.nodes[nodeSpec.id];
     if (!nodeState) nodeState = this._initStateNode(nodeSpec);
-    const wasPaused = nodeState.status === "paused_quota";
     const previousResolvedBackend =
       nodeState.resolvedBackend ||
       (nodeState.backend && nodeState.backend !== "auto" ? nodeState.backend : undefined);
     const previousResolvedModel = nodeState.resolvedModel || nodeState.model;
-    const pinBackend = wasPaused && preserveQuotaBackend !== false;
-    const pinModel = wasPaused && preserveQuotaModel !== false;
+    const previousSameFamilyFallback = nodeState.sameFamilyFallback === true;
+    // Carry the resolved pin across paused_quota, failed, cancelled, pending,
+    // and repeated prompt-only resumes. Only an explicit backend/model patch
+    // clears it.
+    const pinBackend = preserveQuotaBackend !== false;
+    const pinModel = preserveQuotaModel !== false;
     nodeState.status = "pending";
     nodeState.dependsOn = [...(nodeSpec.dependsOn || [])];
     nodeState.attempts = resetAttempts ? 0 : nodeState.attempts || 0;
@@ -2109,7 +2250,8 @@ export class DagExecutor {
     nodeState.scopeViolations = undefined;
     nodeState.outputPartial = undefined;
     nodeState.droppedChars = undefined;
-    nodeState.sameFamilyFallback = undefined;
+    nodeState.sameFamilyFallback =
+      pinBackend && pinModel && previousSameFamilyFallback ? true : undefined;
     nodeState.verdictParseWarning = undefined;
     nodeState.effectiveWorkspace = undefined;
     nodeState.resolvedBackend = pinBackend ? previousResolvedBackend : undefined;
@@ -2295,9 +2437,21 @@ export class DagExecutor {
 
     // External AbortSignal cancellation already awaited cleanup in the loop;
     // this covers an abort that arrived between scheduler iterations. failFast
-    // is intentionally non-blocking for independent backend turns.
-    if (signal?.aborted && !cleanupWaitDone) {
-      await this._waitForInvocationCleanup(activeInvocations);
+    // also aborts sibling in-flight branches, so wait the same bounded grace
+    // window for their backend turns to settle before the terminal checkpoint
+    // is written and the lease is released.
+    if ((signal?.aborted || stopScheduling) && !cleanupWaitDone) {
+      const cleanupDeadline = Date.now() + this.cleanupGraceMs;
+      await this._waitForPromises(
+        Array.from(running.values()).map((entry) => entry.promise),
+        Math.max(0, cleanupDeadline - Date.now())
+      );
+      running.clear();
+      await this._waitForInvocationCleanup(
+        activeInvocations,
+        Math.max(0, cleanupDeadline - Date.now())
+      );
+      cleanupWaitDone = true;
     }
     // Any node still pending/running after the loop is unfinished.
     if (!cancelled) {
@@ -2514,6 +2668,22 @@ export class DagExecutor {
     }
   }
 
+  _upstreamWorkerBackends(state, nodeSpec) {
+    const backends = [];
+    for (const ancestorId of this._ancestorIds(state, nodeSpec.id)) {
+      const ancestor = state.nodes[ancestorId];
+      if (
+        ancestor &&
+        ancestor.kind === "worker" &&
+        ancestor.backend &&
+        ancestor.backend !== "auto"
+      ) {
+        backends.push(ancestor.backend);
+      }
+    }
+    return backends;
+  }
+
   async _prepareNode(state, nodeSpec, nodeState, { signal } = {}) {
     let worktreePath = nodeState.worktreePath;
     let branch = nodeState.branch;
@@ -2567,12 +2737,18 @@ export class DagExecutor {
           };
           throw err;
         }
-        const created = await this.createWorktree({
-          repoCwd: targetRepoCwd,
-          name: nodeSpec.worktreeName || nodeSpec.id,
-          symlinkDirs: nodeSpec.symlinkDirs ?? state.spec.symlinkDirs,
-          copyEnv: nodeSpec.copyEnv !== false,
-        });
+        const created = await this.createWorktree(
+          {
+            repoCwd: targetRepoCwd,
+            name: nodeSpec.worktreeName || nodeSpec.id,
+            symlinkDirs: nodeSpec.symlinkDirs ?? state.spec.symlinkDirs,
+            copyEnv: nodeSpec.copyEnv !== false,
+          },
+          {
+            signal,
+            timeoutMs: Number.isInteger(nodeSpec.timeoutMs) ? nodeSpec.timeoutMs : undefined,
+          }
+        );
         if (state.__finalized || signal?.aborted) {
           // Never let a late worktree creation overwrite the terminal
           // cancelled checkpoint after the bounded cleanup grace expired.
@@ -2718,18 +2894,7 @@ export class DagExecutor {
     }
 
     if (nodeSpec.kind === "review" && backend === "auto") {
-      const upstreamBackends = [];
-      for (const ancestorId of this._ancestorIds(state, nodeSpec.id)) {
-        const ancestor = state.nodes[ancestorId];
-        if (
-          ancestor &&
-          ancestor.kind === "worker" &&
-          ancestor.backend &&
-          ancestor.backend !== "auto"
-        ) {
-          upstreamBackends.push(ancestor.backend);
-        }
-      }
+      const upstreamBackends = this._upstreamWorkerBackends(state, nodeSpec);
       const availableBackends = {
         codex: Boolean(this.isBackendAvailable("codex")),
         dsh: Boolean(this.isBackendAvailable("dsh")),
@@ -2761,14 +2926,28 @@ export class DagExecutor {
       backend = selection.backend;
       model = selection.model || model;
       reasoningEffort = selection.reasoningEffort || reasoningEffort;
-      if (selection.sameFamilyFallback) nodeState.sameFamilyFallback = true;
+      nodeState.sameFamilyFallback = selection.sameFamilyFallback === true ? true : undefined;
       recommendation = selection;
+    } else if (nodeSpec.kind === "review" && backend !== "auto") {
+      // A review resumed with a pinned backend skips auto-selection. Recompute
+      // (or preserve) the same-family marker from the pinned reviewer and the
+      // actual upstream authors so it is never silently dropped on resume.
+      const upstreamBackends = this._upstreamWorkerBackends(state, nodeSpec);
+      if (upstreamBackends.length > 0) {
+        const pinnedFamily = normalizeBackendName(backend);
+        const sameFamily = upstreamBackends.some(
+          (upstream) => normalizeBackendName(upstream) === pinnedFamily
+        );
+        nodeState.sameFamilyFallback = sameFamily ? true : undefined;
+      }
     }
 
     nodeState.backend = backend;
     nodeState.model = model;
     nodeState.reasoningEffort = reasoningEffort;
     nodeState.poolId = poolId;
+    if (backend && backend !== "auto") nodeState.resolvedBackend = backend;
+    if (typeof model === "string" && model) nodeState.resolvedModel = model;
     if (signal?.aborted) return { aborted: true, cwd, worktreePath, branch, backend };
     return {
       cwd,
@@ -2885,6 +3064,11 @@ export class DagExecutor {
       ...(effectiveNode.command !== undefined ? { command: effectiveNode.command } : {}),
       ...(Array.isArray(effectiveNode.argv) ? { argv: effectiveNode.argv } : {}),
       cwd: prep.cwd,
+      // Stream oversized shell output straight to disk in production so early
+      // bytes are never dropped at the in-memory capture limit. `spillOutput`
+      // remains the fallback when no jobs directory exists or disk streaming
+      // itself fails.
+      ...(this.dagsDir ? { jobsDir: path.dirname(this.dagsDir) } : {}),
       ...(effectiveNode.timeoutMs !== undefined ? { timeoutMs: effectiveNode.timeoutMs } : {}),
       signal,
       maxTailLines: DAG_LIMITS.maxShellTailLines,
@@ -3339,9 +3523,46 @@ export class DagExecutor {
 
       const normalized = this._normalizeNodeResult(rawResult, { nodeSpec, prep });
       const failure = detectResultFailure(rawResult, prep.backend);
+      // Persist the production backend's actual model/backend so a later
+      // prompt-only resume keeps the same resolved pin.
+      if (normalized.backend && normalized.backend !== "auto") {
+        nodeState.resolvedBackend = normalized.backend;
+      }
+      if (typeof normalized.model === "string" && normalized.model) {
+        nodeState.resolvedModel = normalized.model;
+      }
+      const scopeViolations = normalized.scopeViolations;
+      const scopeViolationCount = Array.isArray(scopeViolations)
+        ? scopeViolations.length
+        : typeof scopeViolations === "string"
+          ? (scopeViolations.trim() ? 1 : 0)
+          : scopeViolations && typeof scopeViolations === "object"
+            ? Object.keys(scopeViolations).length
+            : 0;
 
       if (failure?.aborted) {
         this._cancelNode(state, nodeSpec, nodeState, "DAG execution cancelled.");
+        return;
+      }
+      // A review is read-only by design. Any scopeAudit violations mean the
+      // reviewer (or its wrapper) wrote outside its allowed scope, so an
+      // "ACCEPTED" verdict can never be trusted as completed.
+      if (nodeSpec.kind === "review" && scopeViolationCount > 0) {
+        const message =
+          `Review node "${nodeSpec.id}" changed files outside its allowed scope ` +
+          `(${scopeViolationCount} violation(s)).`;
+        this._failNode(state, nodeSpec, nodeState, {
+          info: {
+            errorKind: "scope_violation",
+            backend: normalized.backend || prep.backend,
+            retryable: false,
+            reportBeforeFallback: false,
+            message,
+          },
+          errorTail: message,
+          normalized,
+          errorKind: "scope_violation",
+        });
         return;
       }
       if (failure?.pause) {
@@ -3422,14 +3643,6 @@ export class DagExecutor {
         return;
       }
 
-      const scopeViolations = normalized.scopeViolations;
-      const scopeViolationCount = Array.isArray(scopeViolations)
-        ? scopeViolations.length
-        : typeof scopeViolations === "string"
-          ? (scopeViolations.trim() ? 1 : 0)
-          : scopeViolations && typeof scopeViolations === "object"
-            ? Object.keys(scopeViolations).length
-            : 0;
       if (nodeSpec.kind === "worker" && scopeViolationCount > 0) {
         const message =
           `Worker node "${nodeSpec.id}" changed files outside its allowed scope ` +

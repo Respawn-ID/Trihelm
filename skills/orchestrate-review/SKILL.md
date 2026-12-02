@@ -89,11 +89,15 @@ const run = await dag_run({
   nodes: [
     { id: "api", kind: "worker", backend: "dsh", taskType: "feature",
       prompt: "实现 API 幂等修复", allowedPaths: ["src/api/**"] },
-    // 每条并行 worktree 都在自己的 workspace 内做确定性校验。
+    // 每条并行 worktree 都在自己的 workspace 内做确定性校验和只读复查。
     { id: "api-test", kind: "shell", dependsOn: ["api"], argv: ["npm", "test"] },
+    { id: "api-review", kind: "review", backend: "codex", dependsOn: ["api-test"],
+      prompt: "只读复查 API 轨道，确认测试与 allowedPaths" },
     { id: "ui", kind: "worker", backend: "zcode", taskType: "feature",
       prompt: "实现设置页交互", allowedPaths: ["src/ui/**"] },
-    { id: "ui-test", kind: "shell", dependsOn: ["ui"], argv: ["npm", "test"] }
+    { id: "ui-test", kind: "shell", dependsOn: ["ui"], argv: ["npm", "test"] },
+    { id: "ui-review", kind: "review", backend: "codex", dependsOn: ["ui-test"],
+      prompt: "只读复查 UI 轨道，确认测试与 allowedPaths" }
   ]
 });
 // 长任务默认 async: true，用返回的 waitCommand / job_status 等完成。

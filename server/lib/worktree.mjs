@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -16,6 +16,154 @@ function git(args, cwd) {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 10 * 1024 * 1024,
+  });
+}
+
+function makeWorktreeAbortError() {
+  const err = new Error("Worktree creation aborted");
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  return err;
+}
+
+function makeWorktreeTimeoutError(timeoutMs) {
+  const err = new Error(`git command timed out after ${timeoutMs}ms`);
+  err.name = "TimeoutError";
+  err.code = "ETIMEDOUT";
+  return err;
+}
+
+/**
+ * Async, abortable git runner used by DAG worktree preparation. The synchronous
+ * `worktreeCreate` path stays untouched for backwards compatibility.
+ */
+function gitAsync(args, cwd, { signal, timeoutMs } = {}) {
+  if (signal?.aborted) return Promise.reject(makeWorktreeAbortError());
+  if (timeoutMs !== undefined && !(Number(timeoutMs) > 0)) {
+    return Promise.reject(makeWorktreeTimeoutError(timeoutMs));
+  }
+  return new Promise((resolve, reject) => {
+    const useProcessGroup = process.platform !== "win32";
+    let child;
+    try {
+      child = spawn("git", args, {
+        cwd,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        detached: useProcessGroup,
+      });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let aborted = false;
+    let timedOut = false;
+    let timeoutTimer = null;
+    let killTimer = null;
+    const MAX_BUFFER = 10 * 1024 * 1024;
+
+    const signalChild = (signalName) => {
+      if (!child?.pid) return;
+      if (useProcessGroup) {
+        try {
+          process.kill(-child.pid, signalName);
+          return;
+        } catch {
+          // Fall through to a direct kill.
+        }
+      }
+      try {
+        child.kill(signalName);
+      } catch {
+        // Already exited.
+      }
+    };
+
+    const terminate = () => {
+      signalChild("SIGTERM");
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          signalChild("SIGKILL");
+        }, 250);
+      }
+    };
+
+    const cleanup = () => {
+      if (timeoutTimer) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn(value);
+    };
+
+    function onAbort() {
+      if (settled) return;
+      aborted = true;
+      terminate();
+    }
+
+    if (timeoutMs !== undefined) {
+      timeoutTimer = setTimeout(() => {
+        if (settled) return;
+        timedOut = true;
+        terminate();
+      }, Math.floor(Number(timeoutMs)));
+    }
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+      if (signal.aborted) onAbort();
+    }
+
+    child.stdout.on("data", (chunk) => {
+      if (stdout.length >= MAX_BUFFER) return;
+      stdout += chunk.toString();
+      if (stdout.length > MAX_BUFFER) stdout = stdout.slice(0, MAX_BUFFER);
+    });
+    child.stderr.on("data", (chunk) => {
+      if (stderr.length >= MAX_BUFFER) return;
+      stderr += chunk.toString();
+      if (stderr.length > MAX_BUFFER) stderr = stderr.slice(0, MAX_BUFFER);
+    });
+    child.on("error", (err) => {
+      settle(reject, err);
+    });
+    child.on("close", (code) => {
+      if (aborted) {
+        settle(reject, makeWorktreeAbortError());
+        return;
+      }
+      if (timedOut) {
+        settle(reject, makeWorktreeTimeoutError(timeoutMs));
+        return;
+      }
+      if (code !== 0) {
+        const detail = (stderr || stdout || "").trim();
+        settle(
+          reject,
+          new Error(
+            `git ${args.join(" ")} failed (exit ${code})${detail ? `: ${detail}` : ""}`
+          )
+        );
+        return;
+      }
+      settle(resolve, stdout);
+    });
   });
 }
 
@@ -212,6 +360,124 @@ export function worktreeCreate(args) {
   const symlinkedDirs = [];
   const skippedSymlinks = [];
   for (const relDir of symlinkDirs) {
+    const cleanRel = relDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    if (!cleanRel || cleanRel.includes("..")) {
+      skippedSymlinks.push({ dir: relDir, reason: "Invalid relative directory path" });
+      continue;
+    }
+    const src = path.join(repoRoot, cleanRel);
+    const dst = path.join(realWorktreePath, cleanRel);
+    if (!fs.existsSync(src)) {
+      skippedSymlinks.push({ dir: cleanRel, reason: "Source directory does not exist in main repo" });
+      continue;
+    }
+    if (fs.existsSync(dst)) {
+      skippedSymlinks.push({ dir: cleanRel, reason: "Destination already exists in worktree" });
+      continue;
+    }
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.symlinkSync(src, dst, "dir");
+    symlinkedDirs.push(cleanRel);
+  }
+
+  const manifest = readManifest(worktreesRoot);
+  manifest.entries[realWorktreePath] = {
+    repoRoot,
+    name: slug,
+    branch,
+    baseRef,
+    createdAt: new Date().toISOString(),
+    copiedEnvFiles,
+    symlinkedDirs,
+  };
+  writeManifest(worktreesRoot, manifest);
+
+  return {
+    repoRoot,
+    worktreePath: realWorktreePath,
+    branch,
+    baseRef,
+    copiedEnvFiles,
+    symlinkedDirs,
+    skippedSymlinks: skippedSymlinks.length > 0 ? skippedSymlinks : undefined,
+    hint: "Pass `worktreePath` as `cwd` to codex_run/dsh_run. Merge changes from the main repo after verification, then call worktree_cleanup.",
+  };
+}
+
+/**
+ * Async variant of `worktreeCreate` for DAG preparation. Runs every git command
+ * through an abortable child process, honours an overall deadline, and kills
+ * git cleanly (SIGTERM then SIGKILL) on abort/timeout.
+ */
+export async function worktreeCreateAsync(args, { signal, timeoutMs } = {}) {
+  const deadline =
+    Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+      ? Date.now() + Math.floor(Number(timeoutMs))
+      : null;
+  const checkAbort = () => {
+    if (signal?.aborted) throw makeWorktreeAbortError();
+  };
+  const runGit = async (gitArgs, cwd) => {
+    checkAbort();
+    const remaining = deadline === null ? undefined : deadline - Date.now();
+    if (remaining !== undefined && remaining <= 0) {
+      throw makeWorktreeTimeoutError(timeoutMs);
+    }
+    return gitAsync(gitArgs, cwd, { signal, timeoutMs: remaining });
+  };
+
+  checkAbort();
+  const target = args?.repoCwd ? path.resolve(args.repoCwd) : process.cwd();
+  if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+    throw new Error(`Repository directory does not exist: ${target}`);
+  }
+  let topLevel;
+  try {
+    topLevel = (await runGit(["rev-parse", "--show-toplevel"], target)).trim();
+  } catch (err) {
+    if (err?.name === "AbortError" || err?.code === "ABORT_ERR" || err?.code === "ETIMEDOUT") {
+      throw err;
+    }
+    throw new Error(`Not a git repository: ${target} (${err.message})`);
+  }
+  const repoRoot = fs.realpathSync(topLevel);
+  const slug = sanitizeSlug(args?.name);
+  const baseRef = args?.baseRef ? String(args.baseRef).trim() : "HEAD";
+  const copyEnv = args?.copyEnv !== false;
+  const symlinkDirs = Array.isArray(args?.symlinkDirs)
+    ? args.symlinkDirs.map((d) => String(d).trim()).filter(Boolean)
+    : [];
+
+  const shortId = crypto.randomBytes(2).toString("hex");
+  const repoName = path.basename(repoRoot);
+  const worktreesRoot = getWorktreesRoot(repoRoot);
+  fs.mkdirSync(worktreesRoot, { recursive: true });
+
+  const worktreePath = path.join(worktreesRoot, `${repoName}-${slug}-${shortId}`);
+  const branch = `orch/${slug}-${shortId}`;
+
+  await runGit(["worktree", "add", "-b", branch, worktreePath, baseRef], repoRoot);
+  checkAbort();
+  const realWorktreePath = fs.realpathSync(worktreePath);
+
+  const copiedEnvFiles = [];
+  if (copyEnv) {
+    for (const entry of fs.readdirSync(repoRoot, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      if (!ENV_FILE_RE.test(entry.name) || ENV_TEMPLATE_RE.test(entry.name)) continue;
+      const src = path.join(repoRoot, entry.name);
+      const dst = path.join(realWorktreePath, entry.name);
+      if (!fs.existsSync(dst)) {
+        fs.copyFileSync(src, dst);
+        copiedEnvFiles.push(entry.name);
+      }
+    }
+  }
+
+  const symlinkedDirs = [];
+  const skippedSymlinks = [];
+  for (const relDir of symlinkDirs) {
+    checkAbort();
     const cleanRel = relDir.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
     if (!cleanRel || cleanRel.includes("..")) {
       skippedSymlinks.push({ dir: relDir, reason: "Invalid relative directory path" });

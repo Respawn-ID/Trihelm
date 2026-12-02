@@ -427,15 +427,14 @@ function sanitizeTaskRecord(raw, fallbackTaskId, now) {
   if (recordedImplOutcome != null) {
     task.lastImplOutcomeWasEnvError = recordedImplOutcome;
   } else {
-    const legacyStatus = typeof raw.lastStatus === "string" ? raw.lastStatus : null;
-    const legacyStatusWasEnvError =
-      legacyStatus != null && NON_LOOP_ERROR_KINDS.has(legacyStatus);
     // v2/v3 records predate the split between review and implementation
-    // outcomes. When a task already had implementation attempts but never
-    // stored the outcome, it is ambiguous at best, so suppress the first
-    // post-upgrade retry's direct-rework attribution instead of guessing.
-    task.lastImplOutcomeWasEnvError =
-      legacyStatusWasEnvError || task.implAttempts > 0;
+    // outcomes. A legacy record may have been overwritten by a review turn
+    // (lastTool === "codex_review", a `verdict_*` status) or by an
+    // environment-shaped failure; otherwise the outcome simply cannot be
+    // established. In every case the conservative migration is to suppress
+    // direct-rework attribution for the first post-upgrade implementation
+    // until a new turn records a trustworthy outcome.
+    task.lastImplOutcomeWasEnvError = true;
   }
   // Keep the legacy field readable and in sync for older consumers.
   task.lastOutcomeWasEnvError = task.lastImplOutcomeWasEnvError;
@@ -752,7 +751,7 @@ export class TelemetryStore {
     tool,
     args = {},
     ok = true,
-    durationMs = 0,
+    durationMs = undefined,
     usage = null,
     errorInfo = null,
     result = null,
@@ -786,12 +785,20 @@ export class TelemetryStore {
       ? sanitizeDailyBucket(state.daily[day][key])
       : emptyDailyBucket();
 
-    const parsedDuration = Number(durationMs);
+    // Only an explicitly supplied measured duration counts: a finite number
+    // >= 0 or a non-empty numeric string. Omission, null, booleans, blank
+    // strings, NaN and negatives must not create a bogus zero-duration sample.
+    const numericDuration =
+      typeof durationMs === "number"
+        ? durationMs
+        : typeof durationMs === "string" && durationMs.trim() !== ""
+          ? Number(durationMs)
+          : Number.NaN;
     const hasValidDuration =
-      typeof durationMs !== "object" &&
-      Number.isFinite(parsedDuration) &&
-      parsedDuration >= 0;
-    const dur = hasValidDuration ? parsedDuration : 0;
+      (typeof durationMs === "number" || typeof durationMs === "string") &&
+      Number.isFinite(numericDuration) &&
+      numericDuration >= 0;
+    const dur = hasValidDuration ? numericDuration : 0;
     bucket.calls += 1;
     bucket.totalDurationMs += dur;
     bucket.lastUsedAt = new Date(now).toISOString();

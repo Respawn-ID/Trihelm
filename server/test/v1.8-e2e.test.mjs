@@ -498,6 +498,117 @@ test("v1.8 MCP stdio: dag_run executes parallel dsh/zcode workers, a zero-LLM sh
 });
 
 // ---------------------------------------------------------------------------
+// 3b. Documented per-worktree test + review DAG shape
+// ---------------------------------------------------------------------------
+
+test("v1.8 MCP stdio: per-worktree test and review tracks keep isolated effective workspaces", async () => {
+  const tmpDir = makeTempDir("trihelm-v18-e2e-track-review-");
+  const repoDir = path.join(tmpDir, "repo");
+  const logFile = path.join(tmpDir, "dsh-prompts.log");
+  initRepo(repoDir);
+  const mockDsh = writeMockDsh(tmpDir, logFile);
+  const mockCodex = writeMockCodex(tmpDir);
+  const server = startMcpServer(
+    baseEnv(tmpDir, {
+      dshBin: mockDsh,
+      zcodeBin: MOCK_ZCODE,
+      codexBin: mockCodex,
+    })
+  );
+
+  try {
+    const response = await server.call(
+      "tools/call",
+      {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: false,
+          preference: "fast",
+          autoWorktree: true,
+          maxConcurrency: 2,
+          timeoutMs: 60_000,
+          nodes: [
+            {
+              id: "api",
+              kind: "worker",
+              backend: "dsh",
+              permissionPolicy: "allow_all",
+              taskType: "feature",
+              prompt: "IMPLEMENT_API_TRACK",
+            },
+            {
+              id: "api-test",
+              kind: "shell",
+              dependsOn: ["api"],
+              argv: [process.execPath, "-e", "console.log('API_TEST_OK')"],
+            },
+            {
+              id: "api-review",
+              kind: "review",
+              backend: "codex",
+              dependsOn: ["api-test"],
+              prompt: "Review the API track only.",
+            },
+            {
+              id: "ui",
+              kind: "worker",
+              backend: "zcode",
+              permissionPolicy: "allow_all",
+              taskType: "feature",
+              prompt: "IMPLEMENT_UI_TRACK",
+            },
+            {
+              id: "ui-test",
+              kind: "shell",
+              dependsOn: ["ui"],
+              argv: [process.execPath, "-e", "console.log('UI_TEST_OK')"],
+            },
+            {
+              id: "ui-review",
+              kind: "review",
+              backend: "codex",
+              dependsOn: ["ui-test"],
+              prompt: "Review the UI track only.",
+            },
+          ],
+        },
+      },
+      60_000
+    );
+    const result = readPayload(response);
+    assert.equal(result.status, "completed");
+    assert.deepEqual(result.summaryCounts, {
+      completed: 6,
+      failed: 0,
+      paused_quota: 0,
+      blocked: 0,
+      skipped: 0,
+      cancelled: 0,
+    });
+    assert.equal(result.createdWorktrees.length, 2);
+
+    const worktrees = new Map(
+      result.createdWorktrees.map((entry) => [entry.nodeId, entry.worktreePath])
+    );
+    const nodes = Object.fromEntries(result.nodes.map((node) => [node.id, node]));
+    for (const track of ["api", "ui"]) {
+      const worktreePath = worktrees.get(track);
+      assert.ok(worktreePath && fs.existsSync(worktreePath), `missing ${track} worktree`);
+      assert.equal(nodes[`${track}-test`].effectiveWorkspace, worktreePath);
+      assert.equal(nodes[`${track}-review`].effectiveWorkspace, worktreePath);
+      assert.equal(nodes[`${track}-review`].status, "completed");
+      assert.equal(nodes[`${track}-review`].verdict, "ACCEPTED");
+    }
+    assert.match(nodes["api-test"].summary, /API_TEST_OK/);
+    assert.match(nodes["ui-test"].summary, /UI_TEST_OK/);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // 4. Async dag_run wakes through wait-job.mjs and job_status
 // ---------------------------------------------------------------------------
 

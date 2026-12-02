@@ -44,7 +44,7 @@ import {
   validateDagSpec,
 } from "./lib/dag.mjs";
 import { normalizeConcurrency } from "./lib/worker-pool.mjs";
-import { worktreeCleanup, worktreeCreate, worktreeList } from "./lib/worktree.mjs";
+import { worktreeCleanup, worktreeCreate, worktreeCreateAsync, worktreeList } from "./lib/worktree.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WAIT_JOB_SCRIPT = path.join(__dirname, "wait-job.mjs");
@@ -967,8 +967,11 @@ function recommendDagPool({ taskType = "general", preference = "balanced", cwd }
   });
 }
 
-function createDagWorktree({ repoCwd, name, symlinkDirs, copyEnv }) {
-  return worktreeCreate({ repoCwd, name, symlinkDirs, copyEnv });
+function createDagWorktree({ repoCwd, name, symlinkDirs, copyEnv }, ctx = {}) {
+  return worktreeCreateAsync(
+    { repoCwd, name, symlinkDirs, copyEnv },
+    { signal: ctx?.signal, timeoutMs: ctx?.timeoutMs }
+  );
 }
 
 function isDagBackendAvailable(backend) {
