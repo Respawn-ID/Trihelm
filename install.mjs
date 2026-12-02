@@ -23,6 +23,7 @@ import {
   resolveZcodeBin,
   resolveZcodeBuiltinConfig,
 } from "./server/lib/paths.mjs";
+import { normalizeConcurrency } from "./server/lib/worker-pool.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ID = "codex-dsh-orchestrator";
@@ -30,12 +31,11 @@ const COPY_ITEMS = ["plugin.json", "assets", "rules", "skills", "server"];
 const SKIP_NAMES = new Set(["node_modules", ".git", ".DS_Store", "test"]);
 
 function parseConcurrency(value, flag) {
-  if (typeof value !== "string" || !/^[1-6]$/.test(value)) {
-    throw new Error(
-      `${flag} must be an integer from 1 to 6 (received: ${JSON.stringify(value)})`
-    );
+  try {
+    return normalizeConcurrency(value, { strict: true });
+  } catch (err) {
+    throw new Error(`${flag} ${err.message}`);
   }
-  return value;
 }
 
 function parseArgs(argv) {
@@ -161,6 +161,28 @@ function isFile(p) {
   }
 }
 
+/**
+ * Resolves the builtin provider config for the ZCode binary being installed.
+ * A bundled macOS config is only valid for binaries inside that same app
+ * bundle; otherwise an ambient ZCODE_BUILTIN_PROVIDER_CONFIG_FILE from the
+ * host would leak into an install that targets a different (or fake) binary.
+ */
+function resolveInstallerZcodeBuiltin(zcodeBin) {
+  const fromEnv = process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE?.trim();
+  if (fromEnv) {
+    const marker = ".app/Contents/";
+    const at = fromEnv.indexOf(marker);
+    if (at === -1) return fromEnv;
+    const appRoot = path.resolve(fromEnv.slice(0, at + 4));
+    const resolvedBin = zcodeBin ? path.resolve(zcodeBin) : "";
+    if (resolvedBin === appRoot || resolvedBin.startsWith(`${appRoot}${path.sep}`)) {
+      return fromEnv;
+    }
+    // Stale host-bundle config: infer from the explicitly selected binary.
+  }
+  return resolveZcodeBuiltinConfig(zcodeBin, { env: {} });
+}
+
 function runNpmInstall(serverDir) {
   const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
   const hasLock = fs.existsSync(path.join(serverDir, "package-lock.json"));
@@ -180,9 +202,9 @@ function install(opts) {
   const dshFound = isFile(resolvedDsh);
   const zcodeFound = isFile(resolvedZcode);
   const resolvedZcodeBuiltin = zcodeFound
-    ? resolveZcodeBuiltinConfig(resolvedZcode)
+    ? resolveInstallerZcodeBuiltin(resolvedZcode)
     : opts.zcodeBin
-      ? resolveZcodeBuiltinConfig(opts.zcodeBin)
+      ? resolveInstallerZcodeBuiltin(opts.zcodeBin)
       : null;
   const zcodeBuiltinFound = isFile(resolvedZcodeBuiltin);
 
@@ -263,7 +285,7 @@ function install(opts) {
   console.log(`[3/3] Registered "${PLUGIN_ID}" in ${opts.mcpConfig}`);
 
   console.log(`\nDone! Next steps:`);
-  console.log(`  1. Restart Antigravity (or reload MCP servers) to activate Trihelm v1.5.0.`);
+  console.log(`  1. Restart Antigravity (or reload MCP servers) to activate Trihelm v1.6.0.`);
   console.log(`  2. Verify inside Antigravity by asking: "检查编排器状态" (runs orchestrator_status).`);
   if (!codexFound) {
     console.log(`  - Optional: install Codex CLI and sign in to enable GPT-6.2 Sol/Astra & ChatGPT image_gen.`);
