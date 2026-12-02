@@ -58,6 +58,28 @@ function localDateKey(ts = Date.now()) {
   return `${y}-${m}-${day}`;
 }
 
+const TRACKED_POOL_PREFIXES = ["dsh", "zcode", "codex"];
+
+/**
+ * Daily call counts grouped by dispatch-pool prefix. Always returns all known
+ * pool keys (zero-filled) so callers can apply budget math without undefined
+ * checks. Only a daily bucket's sanitized `calls` counter is consulted.
+ */
+function aggregateTodayCallsByPool(state, now = Date.now()) {
+  const byPool = { dsh: 0, zcode: 0, codex: 0 };
+  const day = localDateKey(now);
+  if (!state || !state.daily || !hasOwn(state.daily, day)) return byPool;
+  const buckets = state.daily[day];
+  if (!buckets || typeof buckets !== "object") return byPool;
+  for (const [key, bucket] of Object.entries(buckets)) {
+    const separator = key.indexOf(":");
+    const prefix = separator >= 0 ? key.slice(0, separator) : key;
+    if (!TRACKED_POOL_PREFIXES.includes(prefix)) continue;
+    byPool[prefix] += safeNonNegNumber(bucket?.calls);
+  }
+  return byPool;
+}
+
 function normalizeHalfLifeMs(value, fallback = ROUTING_HALF_LIFE_MS) {
   const parsed = Number(value);
   if (Number.isFinite(parsed) && parsed > 0) return parsed;
@@ -90,8 +112,15 @@ function emptyRoutingEntry() {
     cleanRuns: 0,
     scopeViolations: 0,
     confirmedReworks: 0,
+    // v1.8.0 additive evidence. Old v1.7/v1.6 entries migrate with these
+    // defaults and every counter/EMA is sanitized independently.
+    directReworks: 0,
     avgDurationMs: 0,
     durationSamples: 0,
+    avgEffectiveDurationMs: null,
+    effectiveDurationSamples: 0,
+    avgTokens: null,
+    tokenSamples: 0,
     lastUpdatedAt: null,
   };
 }
@@ -107,6 +136,17 @@ export function safeNonNegNumber(value, fallback = 0) {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
+/**
+ * Nullable numeric counter used by the v1.8 EMAs. `null` means "never
+ * observed" and must stay distinct from a genuine zero observation.
+ */
+function safeNullableNonNegNumber(value) {
+  if (typeof value !== "number" && typeof value !== "string") return null;
+  if (typeof value === "string" && value.trim() === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
 function normalizeRoutingEntry(entry) {
   const out = emptyRoutingEntry();
   if (!entry || typeof entry !== "object" || Array.isArray(entry)) return out;
@@ -116,8 +156,13 @@ function normalizeRoutingEntry(entry) {
   out.cleanRuns = safeNonNegNumber(entry.cleanRuns);
   out.scopeViolations = safeNonNegNumber(entry.scopeViolations);
   out.confirmedReworks = safeNonNegNumber(entry.confirmedReworks);
+  out.directReworks = safeNonNegNumber(entry.directReworks);
   out.avgDurationMs = safeNonNegNumber(entry.avgDurationMs);
   out.durationSamples = safeNonNegNumber(entry.durationSamples);
+  out.avgEffectiveDurationMs = safeNullableNonNegNumber(entry.avgEffectiveDurationMs);
+  out.effectiveDurationSamples = safeNonNegNumber(entry.effectiveDurationSamples);
+  out.avgTokens = safeNullableNonNegNumber(entry.avgTokens);
+  out.tokenSamples = safeNonNegNumber(entry.tokenSamples);
   out.lastUpdatedAt =
     typeof entry.lastUpdatedAt === "string" && entry.lastUpdatedAt
       ? entry.lastUpdatedAt
@@ -146,8 +191,15 @@ export function decayRoutingEntry(entry, now = Date.now(), halfLifeMs = ROUTING_
     cleanRuns: normalized.cleanRuns,
     scopeViolations: normalized.scopeViolations,
     confirmedReworks: normalized.confirmedReworks,
+    // v1.8 counters and EMAs are truth-preserving observations, never decayed
+    // with the Beta posterior.
+    directReworks: normalized.directReworks,
     avgDurationMs: normalized.avgDurationMs,
     durationSamples: normalized.durationSamples,
+    avgEffectiveDurationMs: normalized.avgEffectiveDurationMs,
+    effectiveDurationSamples: normalized.effectiveDurationSamples,
+    avgTokens: normalized.avgTokens,
+    tokenSamples: normalized.tokenSamples,
     lastUpdatedAt: nextTsIso,
     decayedThrough: nextTsIso,
   };
@@ -223,6 +275,36 @@ function updateRoutingEma(entry, durationMs, emaAlpha = ROUTING_EMA_ALPHA) {
   return entry;
 }
 
+/**
+ * Same first-observation semantics as `updateRoutingEma`, but for nullable
+ * EMAs (`avgEffectiveDurationMs`, `avgTokens`). A missing observation must
+ * leave both the average and the sample counter untouched instead of being
+ * recorded as a zero-cost sample.
+ */
+function updateNullableEma(
+  entry,
+  value,
+  averageKey,
+  samplesKey,
+  emaAlpha = ROUTING_EMA_ALPHA
+) {
+  if (!entry || typeof entry !== "object") return entry;
+  const sample = Number(value);
+  if (!Number.isFinite(sample) || sample < 0) return entry;
+  const alpha = Math.min(1, Math.max(Number.EPSILON, Number(emaAlpha) || ROUTING_EMA_ALPHA));
+  const samples = safeNonNegNumber(entry[samplesKey]);
+  const current = entry[averageKey];
+  const currentNumber = Number(current);
+  if (samples === 0 || current == null || !Number.isFinite(currentNumber)) {
+    entry[averageKey] = sample;
+    entry[samplesKey] = 1;
+    return entry;
+  }
+  entry[averageKey] = currentNumber * (1 - alpha) + sample * alpha;
+  entry[samplesKey] = samples + 1;
+  return entry;
+}
+
 function emptyDailyBucket() {
   return {
     calls: 0,
@@ -272,6 +354,7 @@ function sanitizeTaskRecord(raw, fallbackTaskId, now) {
     reworkAttempts: 0,
     verdictRejections: 0,
     totalDurationMs: 0,
+    implDurationMs: 0,
     inputTokens: 0,
     outputTokens: 0,
     modelsUsed: [],
@@ -281,6 +364,7 @@ function sanitizeTaskRecord(raw, fallbackTaskId, now) {
     authorPoolId: null,
     authorTaskType: null,
     pendingRejection: false,
+    lastOutcomeWasEnvError: false,
     createdAt: new Date(now).toISOString(),
     updatedAt: new Date(now).toISOString(),
   };
@@ -291,6 +375,7 @@ function sanitizeTaskRecord(raw, fallbackTaskId, now) {
   task.reworkAttempts = safeNonNegNumber(raw.reworkAttempts);
   task.verdictRejections = safeNonNegNumber(raw.verdictRejections);
   task.totalDurationMs = safeNonNegNumber(raw.totalDurationMs);
+  task.implDurationMs = safeNonNegNumber(raw.implDurationMs);
   task.inputTokens = safeNonNegNumber(raw.inputTokens);
   task.outputTokens = safeNonNegNumber(raw.outputTokens);
   task.modelsUsed = Array.isArray(raw.modelsUsed)
@@ -302,6 +387,9 @@ function sanitizeTaskRecord(raw, fallbackTaskId, now) {
   task.authorPoolId = typeof raw.authorPoolId === "string" ? raw.authorPoolId : null;
   task.authorTaskType = typeof raw.authorTaskType === "string" ? raw.authorTaskType : null;
   task.pendingRejection = normalizePendingRejection(raw.pendingRejection, task);
+  // Set by the previous turn so a retry after an environment/quota/auth/cancel
+  // failure can never be mistaken for a controller-driven rework.
+  task.lastOutcomeWasEnvError = raw.lastOutcomeWasEnvError === true;
   // Legacy records did not separate implementation turns from review turns.
   // Conservative migration: a review-only record (or one whose attempts are
   // fully explained by verdict rejections) starts at zero implementation
@@ -512,7 +600,7 @@ export class TelemetryStore {
 
   readState() {
     const empty = {
-      version: 3,
+      version: 4,
       daily: Object.create(null),
       cooldowns: Object.create(null),
       tasks: Object.create(null),
@@ -543,7 +631,7 @@ export class TelemetryStore {
         if (entry) cooldowns[key] = entry;
       }
       return {
-        version: 3,
+        version: 4,
         daily,
         cooldowns,
         tasks,
@@ -678,6 +766,12 @@ export class TelemetryStore {
     if (Number.isFinite(inTok) && inTok > 0) bucket.inputTokens += inTok;
     if (Number.isFinite(cachedTok) && cachedTok > 0) bucket.cachedInputTokens += cachedTok;
     if (Number.isFinite(outTok) && outTok > 0) bucket.outputTokens += outTok;
+    // Only genuinely reported positive tokens count. A missing `usage` object
+    // (for example DSH ACP) leaves the routing token EMA untouched instead of
+    // recording a bogus 0-token observation.
+    const totalReportedTokens =
+      (Number.isFinite(inTok) && inTok > 0 ? inTok : 0) +
+      (Number.isFinite(outTok) && outTok > 0 ? outTok : 0);
 
     // A backend may report a stop even when the transport call itself
     // resolved. Never let that masquerade as a clean routing success or as
@@ -811,6 +905,13 @@ export class TelemetryStore {
         task.verdictRejections += 1;
       }
 
+      // End-to-end implementation duration: every non-review turn that was
+      // not an environment/quota/auth/cancel failure contributes, including
+      // scope-violating rework turns (they really did spend wall-clock time).
+      if (!isReviewTurn && hasValidDuration && !environmentFailure) {
+        task.implDurationMs += dur;
+      }
+
       const pending = pendingRejectionOf(task);
       if (!isReviewTurn && pending && effectiveOk && !scopeViolated) {
         // A real rework after a review rejection is proof the reviewer was
@@ -830,6 +931,36 @@ export class TelemetryStore {
           }
         );
         task.pendingRejection = false;
+      } else if (
+        !isReviewTurn &&
+        isWorkerPool &&
+        effectiveOk &&
+        !scopeViolated &&
+        task.implAttempts > 1 &&
+        typeof task.authorPoolId === "string" &&
+        task.authorPoolId &&
+        task.lastOutcomeWasEnvError !== true
+      ) {
+        // Controller-driven rework: the controller asked the same task to run
+        // again without an explicit reviewer rejection (for example because a
+        // prior attempt was abandoned or judged insufficient). This is weaker
+        // evidence than a confirmed review rejection, so apply a lighter
+        // 0.75 penalty to the pool that authored the previous attempt. A retry
+        // after an environment/quota/auth/cancel failure is explicitly
+        // excluded so backend outages never punish a healthy author.
+        mutateRoutingEntry(
+          state,
+          typeof task.authorTaskType === "string" && task.authorTaskType
+            ? task.authorTaskType
+            : taskType,
+          task.authorPoolId,
+          now,
+          halfLifeMs,
+          (entry) => {
+            entry.beta += 0.75;
+            entry.directReworks += 1;
+          }
+        );
       }
 
       if (!isReviewTurn && isWorkerPool && effectiveOk && !scopeViolated) {
@@ -838,6 +969,23 @@ export class TelemetryStore {
         // from the real author.
         task.authorPoolId = poolId;
         task.authorTaskType = taskType;
+
+        // Attribute the observed end-to-end task duration to the pool that
+        // actually completed the work. Token cost is only recorded when a
+        // backend genuinely reported positive usage; DSH ACP and other
+        // non-reporting backends must never be treated as free (0 tokens).
+        mutateRoutingEntry(state, taskType, poolId, now, halfLifeMs, (entry) => {
+          updateNullableEma(
+            entry,
+            task.implDurationMs,
+            "avgEffectiveDurationMs",
+            "effectiveDurationSamples",
+            emaAlpha
+          );
+          if (totalReportedTokens > 0) {
+            updateNullableEma(entry, totalReportedTokens, "avgTokens", "tokenSamples", emaAlpha);
+          }
+        });
       }
 
       if (isReviewTurn && task.authorPoolId) {
@@ -883,6 +1031,10 @@ export class TelemetryStore {
         : verdictValue
           ? `verdict_${verdictValue.toLowerCase()}`
           : "completed";
+      // Remember whether THIS turn failed for an environment-shaped reason.
+      // The next turn can then distinguish "the controller asked for rework"
+      // from "we are merely retrying an outage".
+      task.lastOutcomeWasEnvError = Boolean(environmentFailure);
       task.updatedAt = new Date(now).toISOString();
       state.tasks[rawTaskId] = task;
 
@@ -986,15 +1138,30 @@ export class TelemetryStore {
       for (const [poolId, entry] of Object.entries(pools || {})) {
         const decayed = decayRoutingEntry(entry, now, halfLifeMs);
         // Internal state keeps full float precision; only public snapshots
-        // round the duration average for display.
+        // round the duration/token averages for display. `null` keeps its
+        // "never observed" meaning instead of masquerading as zero cost.
         poolSnapshot[poolId] = {
           ...decayed,
           avgDurationMs: Math.round(decayed.avgDurationMs),
+          avgEffectiveDurationMs:
+            decayed.avgEffectiveDurationMs == null
+              ? null
+              : Math.round(decayed.avgEffectiveDurationMs),
+          avgTokens: decayed.avgTokens == null ? null : Math.round(decayed.avgTokens),
         };
       }
       snapshot[taskType] = poolSnapshot;
     }
     return snapshot;
+  }
+
+  /**
+   * Aggregates today's dispatch counts by pool prefix. Unknown/custom model
+   * keys are ignored, and corrupted daily buckets degrade to zero instead of
+   * throwing.
+   */
+  getTodayCallsByPool(now = Date.now()) {
+    return aggregateTodayCallsByPool(this.readState(), now);
   }
 
   getSummary(now = Date.now(), options = {}) {
@@ -1032,6 +1199,7 @@ export class TelemetryStore {
       reworkCallsToday,
       verdictRejectionsToday,
       todayByModel,
+      todayCallsByPool: aggregateTodayCallsByPool(state, now),
       activeCooldowns: { ...state.cooldowns },
       routingStats: this.getRoutingStatsSnapshot(now, options),
       ...(activeLoops.length > 0 ? { activeLoops } : {}),

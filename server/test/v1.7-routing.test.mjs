@@ -294,7 +294,7 @@ function readMetrics(file) {
 // 1. Telemetry schema migration
 // ---------------------------------------------------------------------------
 
-test("telemetry v2 metrics.json migrates to v3 without losing daily, cooldowns, tasks, or loops", () => {
+test("telemetry v2 metrics.json migrates to v4 without losing daily, cooldowns, tasks, or loops", () => {
   const tmp = makeTempDir("trihelm-v17-migrate-");
   try {
     const metricsFile = path.join(tmp, "metrics.json");
@@ -374,7 +374,7 @@ test("telemetry v2 metrics.json migrates to v3 without losing daily, cooldowns, 
 
     const store = new TelemetryStore(metricsFile);
     const migrated = store.readState();
-    assert.equal(migrated.version, 3);
+    assert.equal(migrated.version, 4);
     assert.equal(Object.getPrototypeOf(migrated.routingStats), null);
     assert.equal(migrated.daily[day]["dsh:legacy"].calls, 2);
     assert.equal(migrated.cooldowns["dsh:legacy"].errorKind, "rate_limited");
@@ -390,7 +390,7 @@ test("telemetry v2 metrics.json migrates to v3 without losing daily, cooldowns, 
       now,
     });
     const persisted = readMetrics(metricsFile);
-    assert.equal(persisted.version, 3);
+    assert.equal(persisted.version, 4);
     assert.equal(persisted.daily[day]["dsh:legacy"].calls, 2);
     assert.equal(persisted.cooldowns["dsh:legacy"].errorKind, "rate_limited");
     assert.equal(persisted.tasks[legacyTaskId].attempts, 1);
@@ -999,7 +999,7 @@ test("MCP E2E: status returns routing overview and dsh_run/zcode_run persist tas
     assert.equal(zcodePayload.taskSummary.taskId, "mcp-zcode-task");
 
     const metrics = readMetrics(metricsFile);
-    assert.equal(metrics.version, 3);
+    assert.equal(metrics.version, 4);
     assert.equal(metrics.routingStats.feature.dsh.samples, 1);
     assert.ok(metrics.routingStats.feature.dsh.alpha >= 1);
     assert.equal(metrics.routingStats.bugfix.zcode.samples, 1);
