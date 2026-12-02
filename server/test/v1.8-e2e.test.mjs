@@ -84,6 +84,7 @@ rl.on("line", (line) => {
       });
       return;
     }
+    const responseDelay = text.includes("SLOW_TIMEOUT") ? 1500 : 5;
     setTimeout(() => {
       send({
         jsonrpc: "2.0",
@@ -97,7 +98,7 @@ rl.on("line", (line) => {
         },
       });
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
-    }, 5);
+    }, responseDelay);
     return;
   }
 
@@ -414,6 +415,9 @@ test("v1.8 MCP stdio: dag_run executes parallel dsh/zcode workers, a zero-LLM sh
               id: "verify",
               kind: "shell",
               dependsOn: ["dsh-track", "zcode-track"],
+              // Explicit integration checkout: both worker tracks ran in
+              // isolated worktrees, so a cwd-less fan-in is intentionally rejected.
+              cwd: repoDir,
               argv: [process.execPath, "-e", "console.log('DETERMINISTIC_SHELL_OK')"],
             },
             {
@@ -763,6 +767,368 @@ test("v1.8 MCP stdio: dag_resume skipNodes bypasses a failed shell and never re-
     assert.match(resumedNodes.downstream.summary, /DOWNSTREAM_OK/);
     // The completed worker was not re-run during the resume.
     assert.equal(readLog(logFile).length, 1);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 6. v1.8.0 review-fix regressions (strict MCP validation, timeout wiring)
+// ---------------------------------------------------------------------------
+
+function expectMcpError(response, pattern) {
+  assert.equal(response.result?.isError, true, "expected an MCP tool error");
+  const text = response.result.content?.[0]?.text || "";
+  assert.match(text, pattern);
+  return text;
+}
+
+test("v1.8 MCP stdio rejects null preference, over-limit concurrency, and malformed resume mutations before queuing", async () => {
+  const tmpDir = makeTempDir("trihelm-v18-e2e-strict-");
+  const repoDir = path.join(tmpDir, "repo");
+  initRepo(repoDir);
+  const absent = path.join(tmpDir, "absent");
+  const server = startMcpServer(baseEnv(tmpDir, {
+    dshBin: absent,
+    zcodeBin: absent,
+    codexBin: absent,
+  }));
+  const jobsDir = path.join(tmpDir, "jobs");
+
+  try {
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "orchestrator_status",
+        arguments: { preference: null },
+      }),
+      /Invalid preference/i
+    );
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          maxConcurrency: 5,
+          nodes: [
+            { id: "S", kind: "shell", argv: [process.execPath, "-e", "console.log('x')"] },
+          ],
+        },
+      }),
+      /maximum is 4|maxConcurrency/i
+    );
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          preference: null,
+          nodes: [
+            { id: "S", kind: "shell", argv: [process.execPath, "-e", "console.log('x')"] },
+          ],
+        },
+      }),
+      /Invalid preference/i
+    );
+
+    const completed = readPayload(
+      await server.call("tools/call", {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: false,
+          nodes: [
+            { id: "S", kind: "shell", argv: [process.execPath, "-e", "console.log('VALID')"] },
+          ],
+        },
+      })
+    );
+    assert.equal(completed.status, "completed");
+
+    const jobsBefore = fs.existsSync(jobsDir)
+      ? fs.readdirSync(jobsDir).filter((name) => name.startsWith("job-") && name.endsWith(".json"))
+          .length
+      : 0;
+
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: { dagId: completed.dagId, preference: null },
+      }),
+      /Invalid preference/i
+    );
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: { dagId: completed.dagId, async: true, patchNodes: "not-an-array" },
+      }),
+      /patchNodes.*array/i
+    );
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: {
+          dagId: completed.dagId,
+          async: true,
+          patchNodes: [
+            {
+              id: "S",
+              forceRerun: true,
+              command: "echo both",
+              argv: ["echo", "both"],
+            },
+          ],
+        },
+      }),
+      /both .*command.*argv|exactly one execution mode/i
+    );
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: {
+          dagId: completed.dagId,
+          async: true,
+          rewireDependencies: [{ nodeId: "S", dependsOn: ["S"] }],
+        },
+      }),
+      /itself|cycle/i
+    );
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: { dagId: completed.dagId, async: true, skipNodes: [42] },
+      }),
+      /skipNodes/i
+    );
+
+    const jobsAfter = fs.existsSync(jobsDir)
+      ? fs.readdirSync(jobsDir).filter((name) => name.startsWith("job-") && name.endsWith(".json"))
+          .length
+      : 0;
+    assert.equal(jobsAfter, jobsBefore, "invalid async resumes must fail before job creation");
+
+    // A concurrent async resume must be rejected before a second job is
+    // created, not queued and failed later inside the job runner.
+    const runningResume = readPayload(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: {
+          dagId: completed.dagId,
+          async: true,
+          timeoutMs: 10_000,
+          patchNodes: [
+            {
+              id: "S",
+              forceRerun: true,
+              argv: [process.execPath, "-e", "setTimeout(() => {}, 5000)"],
+            },
+          ],
+        },
+      })
+    );
+    assert.equal(runningResume.status, "running");
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: { dagId: completed.dagId, async: true },
+      }),
+      /DAG .* is already running/
+    );
+    const cancelledJob = readPayload(
+      await server.call("tools/call", {
+        name: "job_cancel",
+        arguments: { jobId: runningResume.jobId },
+      })
+    );
+    assert.equal(cancelledJob.cancelled, true);
+    const cancelledStatus = readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId: runningResume.jobId, waitSeconds: 10 },
+      })
+    );
+    assert.equal(cancelledStatus.status, "cancelled");
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("v1.8 MCP stdio enforces graph timeout in sync and async dag_run and forwards node.timeoutMs", async () => {
+  const tmpDir = makeTempDir("trihelm-v18-e2e-timeout-");
+  const repoDir = path.join(tmpDir, "repo");
+  const logFile = path.join(tmpDir, "dsh-prompts.log");
+  initRepo(repoDir);
+  const mockDsh = writeMockDsh(tmpDir, logFile);
+  const absentCodex = path.join(tmpDir, "no-codex");
+  const server = startMcpServer(baseEnv(tmpDir, {
+    dshBin: mockDsh,
+    zcodeBin: MOCK_ZCODE,
+    codexBin: absentCodex,
+  }));
+
+  try {
+    // 1) Sync graph timeout aborts the active shell and returns a cancelled result.
+    const syncStarted = Date.now();
+    const syncTimedOut = readPayload(
+      await server.call(
+        "tools/call",
+        {
+          name: "dag_run",
+          arguments: {
+            cwd: repoDir,
+            async: false,
+            timeoutMs: 150,
+            nodes: [
+              {
+                id: "slow-shell",
+                kind: "shell",
+                argv: [process.execPath, "-e", "setTimeout(() => {}, 5000)"],
+              },
+            ],
+          },
+        },
+        10_000
+      )
+    );
+    assert.equal(syncTimedOut.status, "cancelled");
+    assert.ok(Date.now() - syncStarted < 2500, "sync DAG timeout was not applied promptly");
+
+    // 2) Async graph timeout is armed too and surfaces through the job result.
+    const asyncStarted = Date.now();
+    const started = readPayload(
+      await server.call("tools/call", {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: true,
+          timeoutMs: 150,
+          nodes: [
+            {
+              id: "slow-async-shell",
+              kind: "shell",
+              argv: [process.execPath, "-e", "setTimeout(() => {}, 5000)"],
+            },
+          ],
+        },
+      })
+    );
+    assert.equal(started.status, "running");
+    const asyncStatus = readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId: started.jobId, waitSeconds: 10 },
+      })
+    );
+    assert.equal(asyncStatus.status, "completed");
+    assert.equal(asyncStatus.result.status, "cancelled");
+    assert.ok(Date.now() - asyncStarted < 3000, "async DAG timeout was not applied");
+
+    // 3) node.timeoutMs must reach the backend runner. The mock DSH sleeps
+    // 1500ms for SLOW_TIMEOUT, so a forwarded 120ms timeout fails fast.
+    const nodeStarted = Date.now();
+    const nodeTimedOut = readPayload(
+      await server.call(
+        "tools/call",
+        {
+          name: "dag_run",
+          arguments: {
+            cwd: repoDir,
+            async: false,
+            timeoutMs: 10_000,
+            nodes: [
+              {
+                id: "slow-worker",
+                kind: "worker",
+                backend: "dsh",
+                permissionPolicy: "read_only",
+                prompt: "SLOW_TIMEOUT",
+                timeoutMs: 120,
+              },
+            ],
+          },
+        },
+        10_000
+      )
+    );
+    assert.equal(nodeTimedOut.status, "failed");
+    const slowWorker = nodeTimedOut.nodes.find((node) => node.id === "slow-worker");
+    assert.equal(slowWorker.status, "failed");
+    assert.ok(Date.now() - nodeStarted < 1200, "node.timeoutMs was not forwarded");
+    assert.match(
+      `${slowWorker.errorInfo?.errorKind || ""} ${slowWorker.errorTail || ""}`,
+      /timeout|timed out/i
+    );
+
+    // 4) Graph timeout is armed for dag_resume in both sync and async modes.
+    const resumeBase = readPayload(
+      await server.call("tools/call", {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: false,
+          nodes: [
+            {
+              id: "resume-slow",
+              kind: "shell",
+              argv: [process.execPath, "-e", "console.log('base')"],
+            },
+          ],
+        },
+      })
+    );
+    assert.equal(resumeBase.status, "completed");
+    const resumeStarted = Date.now();
+    const syncResume = readPayload(
+      await server.call(
+        "tools/call",
+        {
+          name: "dag_resume",
+          arguments: {
+            dagId: resumeBase.dagId,
+            async: false,
+            timeoutMs: 150,
+            patchNodes: [
+              {
+                id: "resume-slow",
+                forceRerun: true,
+                argv: [process.execPath, "-e", "setTimeout(() => {}, 5000)"],
+              },
+            ],
+          },
+        },
+        10_000
+      )
+    );
+    assert.equal(syncResume.status, "cancelled");
+    assert.ok(Date.now() - resumeStarted < 2500, "sync resume timeout was not applied");
+
+    const asyncResumeStarted = readPayload(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: {
+          dagId: resumeBase.dagId,
+          async: true,
+          timeoutMs: 150,
+          patchNodes: [
+            {
+              id: "resume-slow",
+              forceRerun: true,
+              argv: [process.execPath, "-e", "setTimeout(() => {}, 5000)"],
+            },
+          ],
+        },
+      })
+    );
+    assert.equal(asyncResumeStarted.status, "running");
+    const asyncResume = readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId: asyncResumeStarted.jobId, waitSeconds: 10 },
+      })
+    );
+    assert.equal(asyncResume.status, "completed");
+    assert.equal(asyncResume.result.status, "cancelled");
   } finally {
     await server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

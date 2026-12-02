@@ -825,6 +825,9 @@ function buildDagCallArgs(node, ctx, backend, { verdictMode = false } = {}) {
     ...(Array.isArray(node?.forbiddenPaths) ? { forbiddenPaths: [...node.forbiddenPaths] } : {}),
     ...(node?.ignoreCooldown === true ? { ignoreCooldown: true } : {}),
     ...(node?.allowSensitiveFiles === true ? { allowSensitiveFiles: true } : {}),
+    ...(Number.isFinite(Number(node?.timeoutMs)) && Number(node.timeoutMs) > 0
+      ? { timeoutMs: Math.floor(Number(node.timeoutMs)) }
+      : {}),
   };
   if (verdictMode) callArgs.verdictMode = true;
   if (backend === "codex") {
@@ -986,9 +989,126 @@ const dagExecutor = new DagExecutor({
   spillOutput: spillLargeOutput,
 });
 
+function assertExplicitPreferenceNotInvalid(args, toolName) {
+  if (
+    args &&
+    typeof args === "object" &&
+    Object.prototype.hasOwnProperty.call(args, "preference") &&
+    args.preference === null
+  ) {
+    throw new Error(
+      `Invalid preference for ${toolName}: null is not a preference. Omit \`preference\` for balanced or pass one of ${VALID_PREFERENCES.join(", ")}.`
+    );
+  }
+}
+
+function validateDagConcurrencyValue(value) {
+  if (value === undefined) return;
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new Error("`maxConcurrency` must be a positive integer.");
+  }
+  if (value > DAG_LIMITS.maxConcurrency) {
+    throw new Error(
+      `\`maxConcurrency\` is ${value} but the maximum is ${DAG_LIMITS.maxConcurrency}.`
+    );
+  }
+}
+
+function validateDagMutationShapes(args = {}) {
+  for (const field of ["patchNodes", "addNodes", "rewireDependencies", "skipNodes"]) {
+    if (args[field] !== undefined && !Array.isArray(args[field])) {
+      throw new Error(`\`${field}\` must be an array when provided.`);
+    }
+  }
+  for (const patch of args.patchNodes || []) {
+    if (!patch || typeof patch !== "object" || Array.isArray(patch) || typeof patch.id !== "string") {
+      throw new Error("`patchNodes` entries must be objects with a string `id`.");
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(patch, "command") &&
+      Object.prototype.hasOwnProperty.call(patch, "argv") &&
+      patch.command !== undefined &&
+      patch.argv !== undefined
+    ) {
+      throw new Error(
+        `Cannot patch both \`command\` and \`argv\` on node "${patch.id}"; use exactly one execution mode.`
+      );
+    }
+  }
+  for (const add of args.addNodes || []) {
+    if (!add || typeof add !== "object" || Array.isArray(add) || typeof add.id !== "string") {
+      throw new Error("`addNodes` entries must be node objects with a string `id`.");
+    }
+  }
+  for (const rewire of args.rewireDependencies || []) {
+    if (
+      !rewire ||
+      typeof rewire !== "object" ||
+      Array.isArray(rewire) ||
+      typeof rewire.nodeId !== "string" ||
+      !Array.isArray(rewire.dependsOn) ||
+      rewire.dependsOn.some((id) => typeof id !== "string" || !id.trim())
+    ) {
+      throw new Error(
+        "`rewireDependencies` entries must be objects with a string `nodeId` and a string `dependsOn` array."
+      );
+    }
+  }
+  if (
+    args.skipNodes !== undefined &&
+    args.skipNodes.some((id) => typeof id !== "string" || !id.trim())
+  ) {
+    throw new Error("`skipNodes` entries must be non-empty node id strings.");
+  }
+}
+
+function runDagWithTimeout(run, args, hooks, isAsync) {
+  const timeoutMs = resolveTimeoutMs(args, isAsync);
+  const controller = new AbortController();
+  let timer = null;
+  const outerSignal = hooks?.signal;
+  const abortFromOuter = () => {
+    try {
+      controller.abort(outerSignal?.reason || createAbortError("DAG execution cancelled"));
+    } catch {}
+  };
+  if (outerSignal) {
+    if (outerSignal.aborted) abortFromOuter();
+    else outerSignal.addEventListener("abort", abortFromOuter, { once: true });
+  }
+  timer = setTimeout(() => {
+    try {
+      controller.abort(createAbortError(`DAG execution timed out after ${timeoutMs}ms`));
+    } catch {}
+  }, timeoutMs);
+  return Promise.resolve()
+    .then(() => run({ ...(hooks || {}), signal: controller.signal, isAsync }))
+    .finally(() => {
+      if (timer) clearTimeout(timer);
+      if (outerSignal) outerSignal.removeEventListener("abort", abortFromOuter);
+    });
+}
+
+function buildDagResumeOptions(args = {}) {
+  return {
+    ...(args?.patchNodes !== undefined ? { patchNodes: args.patchNodes } : {}),
+    ...(args?.addNodes !== undefined ? { addNodes: args.addNodes } : {}),
+    ...(args?.rewireDependencies !== undefined
+      ? { rewireDependencies: args.rewireDependencies }
+      : {}),
+    ...(args?.skipNodes !== undefined ? { skipNodes: args.skipNodes } : {}),
+    ...(args?.retryFailed !== undefined ? { retryFailed: args.retryFailed } : {}),
+    ...(args?.failFast !== undefined ? { failFast: args.failFast } : {}),
+    ...(args?.maxConcurrency !== undefined ? { maxConcurrency: args.maxConcurrency } : {}),
+    ...(args?.preference !== undefined ? { preference: args.preference } : {}),
+  };
+}
+
 function prepareDagRunArgs(args = {}) {
   // Validate the whole spec (cycles, ids, depth, concurrency safety) before a
   // job starts, so bad plans never consume a job slot or a backend turn.
+  assertExplicitPreferenceNotInvalid(args, "dag_run");
+  validateDagConcurrencyValue(args?.maxConcurrency);
   const preference = normalizePreference(args?.preference, { strict: true });
   const defaultCwd = resolveCwd(args?.cwd);
   const spec = {
@@ -1008,38 +1128,41 @@ function prepareDagResumeArgs(args = {}) {
   if (typeof args?.dagId !== "string" || !args.dagId.trim()) {
     throw new Error("`dagId` (string) is required.");
   }
+  assertExplicitPreferenceNotInvalid(args, "dag_resume");
+  validateDagConcurrencyValue(args?.maxConcurrency);
+  validateDagMutationShapes(args);
   const preference =
     args?.preference === undefined
-      ? "balanced"
+      ? undefined
       : normalizePreference(args.preference, { strict: true });
   const checkpointFile = dagExecutor.checkpointPath(args.dagId);
   if (!fs.existsSync(checkpointFile)) {
     throw new Error(`DAG checkpoint not found: ${checkpointFile}`);
   }
-  const resumeOptions = {
-    ...(Array.isArray(args?.patchNodes) ? { patchNodes: args.patchNodes } : {}),
-    ...(Array.isArray(args?.addNodes) ? { addNodes: args.addNodes } : {}),
-    ...(Array.isArray(args?.rewireDependencies)
-      ? { rewireDependencies: args.rewireDependencies }
-      : {}),
-    ...(Array.isArray(args?.skipNodes) ? { skipNodes: args.skipNodes } : {}),
-    ...(args?.retryFailed !== undefined ? { retryFailed: args.retryFailed } : {}),
-    ...(args?.failFast !== undefined ? { failFast: args.failFast } : {}),
-    ...(args?.maxConcurrency !== undefined ? { maxConcurrency: args.maxConcurrency } : {}),
-    ...(args?.preference !== undefined ? { preference } : {}),
-  };
+  const resumeOptions = buildDagResumeOptions(args);
+  // Dry-run every mutation and revalidate the mutated graph now. This happens
+  // before jobManager.start(), so invalid async resumes fail synchronously.
+  dagExecutor.validateResume(args.dagId, resumeOptions);
   return { dagId: args.dagId, resumeOptions, preference };
 }
 
 async function handleDagRun(args = {}, onProgress = null) {
   const prepared = prepareDagRunArgs(args);
+  const isAsync = args?.async !== false;
   const run = (hooks = {}) =>
-    dagExecutor.run(prepared.spec, {
-      signal: hooks.signal,
-      onProgress: hooks.onProgress || onProgress,
-      failFast: prepared.spec.failFast,
-    });
-  if (args?.async !== false) {
+    runDagWithTimeout(
+      ({ signal, onProgress: progress, isAsync: hookIsAsync }) =>
+        dagExecutor.run(prepared.spec, {
+          signal,
+          onProgress: progress || onProgress,
+          isAsync: hookIsAsync === true || isAsync,
+          failFast: prepared.spec.failFast,
+        }),
+      args,
+      hooks,
+      isAsync
+    );
+  if (isAsync) {
     return jobManager.start("dag_run", args, run);
   }
   return run({ onProgress });
@@ -1047,15 +1170,39 @@ async function handleDagRun(args = {}, onProgress = null) {
 
 async function handleDagResume(args = {}, onProgress = null) {
   const prepared = prepareDagResumeArgs(args);
-  const run = (hooks = {}) =>
-    dagExecutor.resume(prepared.dagId, prepared.resumeOptions, {
-      signal: hooks.signal,
-      onProgress: hooks.onProgress || onProgress,
-    });
-  if (args?.async !== false) {
-    return jobManager.start("dag_resume", args, run);
+  const isAsync = args?.async !== false;
+  // Reserve before returning a jobId so a second concurrent async resume is
+  // rejected synchronously instead of queuing a doomed background job.
+  const leaseKey = dagExecutor.reserveDagLease(prepared.dagId);
+  let runStarted = false;
+  const run = async (hooks = {}) => {
+    runStarted = true;
+    try {
+      return await runDagWithTimeout(
+        ({ signal, onProgress: progress, isAsync: hookIsAsync }) =>
+          dagExecutor.resume(prepared.dagId, prepared.resumeOptions, {
+            signal,
+            onProgress: progress || onProgress,
+            isAsync: hookIsAsync === true || isAsync,
+            leaseKey,
+          }),
+        args,
+        hooks,
+        isAsync
+      );
+    } finally {
+      dagExecutor.releaseDagLease(leaseKey);
+    }
+  };
+  try {
+    if (isAsync) {
+      return jobManager.start("dag_resume", args, run);
+    }
+    return await run({ onProgress });
+  } catch (err) {
+    if (!runStarted) dagExecutor.releaseDagLease(leaseKey);
+    throw err;
   }
-  return run({ onProgress });
 }
 
 // ---------------------------------------------------------------------------
@@ -1453,6 +1600,7 @@ const jobManager = new JobManager(JOBS_DIR);
 
 async function checkStatus(args = {}) {
   // Fail fast on invalid routing inputs before probing three backend processes.
+  assertExplicitPreferenceNotInvalid(args, "orchestrator_status");
   const requestedPreference = normalizePreference(args?.preference, { strict: true });
   validateTaskType(args?.taskType);
   const result = {
@@ -1693,6 +1841,11 @@ const DAG_NODE_PROPERTIES = {
     type: "array",
     items: { type: "string" },
     description: "Shell argv array executed without a shell (shell nodes; alternative to command).",
+  },
+  readOnly: {
+    type: "boolean",
+    description:
+      "Shell nodes only: mark a local command (test/lint/build) as read-only so parallel shell nodes may share a cwd without a write-conflict error.",
   },
   cwd: { type: "string", description: "Optional repo-relative or absolute working directory override." },
   worktree: {
