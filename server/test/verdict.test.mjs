@@ -1,6 +1,8 @@
+// Verdict preparation/parsing, evidence auditing, and ACCEPTED/REJECTED
+// consistency guarantees.
+
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
@@ -12,9 +14,15 @@ import {
   prepareVerdictArgs,
   validateVerdictObject,
 } from "../lib/verdict.mjs";
+import { classifyBackendError, formatMcpErrorText, inferBackendFromTool } from "../lib/errors.mjs";
+import { compactDshToolCalls, compactToolCalls } from "../lib/output.mjs";
+import { resolveModelKey, TelemetryStore } from "../lib/telemetry.mjs";
+import { evaluatePathsAgainstScope, resolveScopeConfig } from "../lib/scope.mjs";
+
+import { makeTempDir } from "./helpers.mjs";
 
 function makeTempRepo() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "trihelm-v170-verdict-"));
+  const root = makeTempDir("trihelm-verdict-");
   const repoDir = path.join(root, "repo");
   fs.mkdirSync(path.join(repoDir, "src"), { recursive: true });
   fs.writeFileSync(
@@ -55,6 +63,120 @@ function parseVerdict(verdict, options) {
   return parseVerdictResponse(JSON.stringify(verdict), options);
 }
 
+test("verdict.mjs enforces fresh read-only context and parses structured verdicts", () => {
+  const codexPrep = prepareVerdictArgs("codex", { prompt: "Verify orders.js", verdictMode: true });
+  assert.equal(codexPrep.active, true);
+  assert.equal(codexPrep.sandboxMode, "read-only");
+  assert.deepEqual(codexPrep.outputSchema, VERDICT_OUTPUT_SCHEMA);
+  assert.match(codexPrep.prompt, /VERIFIER PROTOCOL/);
+
+  assert.throws(
+    () => prepareVerdictArgs("codex", { prompt: "x", verdictMode: true, threadId: "th-1" }),
+    /fresh verifier context/
+  );
+  assert.throws(
+    () =>
+      prepareVerdictArgs("codex", {
+        prompt: "x",
+        verdictMode: true,
+        sandboxMode: "workspace-write",
+      }),
+    /read-only verification/
+  );
+  assert.throws(
+    () => prepareVerdictArgs("dsh", { prompt: "x", verdictMode: true, sessionId: "s-1" }),
+    /fresh verifier context/
+  );
+  assert.throws(
+    () =>
+      prepareVerdictArgs("dsh", {
+        prompt: "x",
+        verdictMode: true,
+        permissionPolicy: "allow_all",
+      }),
+    /read-only verification/
+  );
+
+  const sample = {
+    verdict: "REJECTED",
+    summary: "Found 1 bug",
+    commands_run: [{ command: "npm test", exit_code: 1, output_tail: "FAIL" }],
+    findings: [
+      {
+        severity: "high",
+        file: "src/api/orders.js",
+        line_start: 1,
+        line_end: 1,
+        evidence: "Missing validation",
+        fix: "Validate amount > 0",
+      },
+    ],
+    unverified: ["not measured: load test"],
+  };
+
+  const fenced = `Here is the verdict:\n\`\`\`json\n${JSON.stringify(sample)}\n\`\`\``;
+  const parsed = parseVerdictResponse(fenced);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.verdict.verdict, "REJECTED");
+  assert.equal(parsed.verdict.findings[0].file, "src/api/orders.js");
+
+  const bad = parseVerdictResponse("looks good to me!");
+  assert.equal(bad.ok, false);
+  assert.match(bad.warning, /Failed to parse/);
+});
+
+test("verdict.mjs checks acceptance coverage in single pass and downgrades contradictory ACCEPTED with blocking findings", () => {
+  const prep = prepareVerdictArgs("codex", {
+    prompt: "Review diff",
+    verdictMode: true,
+  });
+  assert.match(prep.prompt, /acceptance coverage/i);
+
+  const contradictory = JSON.stringify({
+    verdict: "ACCEPTED",
+    summary: "Found a high-severity SQL injection bug.",
+    commands_run: [{ command: "npm test", exit_code: 0, output_tail: "ok" }],
+    findings: [
+      {
+        severity: "high",
+        file: "src/db.js",
+        line_start: 10,
+        line_end: 14,
+        evidence: "Unsanitized user input interpolated into SQL query",
+        fix: "Use parameterized queries",
+      },
+    ],
+    unverified: [],
+  });
+  const parsed = parseVerdictResponse(contradictory);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.verdict.verdict, "REJECTED");
+  assert.equal(parsed.verdict.originalVerdict, "ACCEPTED");
+  assert.match(parsed.consistencyWarning, /downgraded to REJECTED/i);
+
+  // Medium/low findings with ACCEPTED remain ACCEPTED without warning
+  const acceptable = JSON.stringify({
+    verdict: "ACCEPTED",
+    summary: "Minor style nit only.",
+    commands_run: [],
+    findings: [
+      {
+        severity: "low",
+        file: "src/app.js",
+        line_start: 1,
+        line_end: 1,
+        evidence: "Unused comment",
+        fix: "Optional cleanup",
+      },
+    ],
+    unverified: [],
+  });
+  const parsedOk = parseVerdictResponse(acceptable);
+  assert.equal(parsedOk.ok, true);
+  assert.equal(parsedOk.verdict.verdict, "ACCEPTED");
+  assert.equal(parsedOk.consistencyWarning, undefined);
+});
+
 test("VERDICT_OUTPUT_SCHEMA exposes confidence/trigger_path and stays strict-schema valid", () => {
   const itemSchema = VERDICT_OUTPUT_SCHEMA.properties.findings.items;
   assert.equal(itemSchema.additionalProperties, false);
@@ -80,7 +202,6 @@ test("VERDICT_OUTPUT_SCHEMA exposes confidence/trigger_path and stays strict-sch
   );
   assert.equal(VERDICT_OUTPUT_SCHEMA.additionalProperties, false);
 });
-
 test("verify-before-rework rules demand evidence and keep style nits non-blocking", () => {
   // prepareVerdictArgs embeds the rules; assert the protocol text keeps the
   // evidence requirements without importing private constants.
@@ -95,7 +216,6 @@ test("verify-before-rework rules demand evidence and keep style nits non-blockin
   assert.match(dshPrep.prompt, /trigger_path/);
   assert.match(dshPrep.prompt, /"confidence": "high \| medium \| low"/);
 });
-
 test("valid grounded finding with high confidence and trigger_path emits no evidenceWarnings", () => {
   const { root, repoDir } = makeTempRepo();
   try {
@@ -110,7 +230,6 @@ test("valid grounded finding with high confidence and trigger_path emits no evid
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("non-existent file emits evidenceWarnings while preserving ok and the original verdict", () => {
   const { root, repoDir } = makeTempRepo();
   try {
@@ -130,7 +249,6 @@ test("non-existent file emits evidenceWarnings while preserving ok and the origi
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("directory path instead of a file emits evidenceWarnings", () => {
   const { root, repoDir } = makeTempRepo();
   try {
@@ -143,7 +261,6 @@ test("directory path instead of a file emits evidenceWarnings", () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("path traversal is rejected with a warning instead of reading outside cwd", () => {
   const { root, repoDir } = makeTempRepo();
   try {
@@ -167,7 +284,6 @@ test("path traversal is rejected with a warning instead of reading outside cwd",
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("out-of-bounds, inverted, and non-positive line ranges emit evidenceWarnings", () => {
   const { root, repoDir } = makeTempRepo();
   try {
@@ -202,7 +318,6 @@ test("out-of-bounds, inverted, and non-positive line ranges emit evidenceWarning
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("blocking findings with low confidence warn that they are speculative", () => {
   const { root, repoDir } = makeTempRepo();
   try {
@@ -224,7 +339,6 @@ test("blocking findings with low confidence warn that they are speculative", () 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("blocking findings without trigger_path warn once the evidence protocol is in use", () => {
   const { root, repoDir } = makeTempRepo();
   try {
@@ -262,7 +376,6 @@ test("blocking findings without trigger_path warn once the evidence protocol is 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("downgraded ACCEPTED keeps consistencyWarning, evidenceWarnings, and findings intact", () => {
   const { root, repoDir } = makeTempRepo();
   try {
@@ -281,7 +394,6 @@ test("downgraded ACCEPTED keeps consistencyWarning, evidenceWarnings, and findin
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("backwards compatible 1-arg parseVerdictResponse works without cwd", () => {
   const payload = verdictWith([finding({ file: "src/orders.js" })]);
   const parsed = parseVerdictResponse(JSON.stringify(payload));
@@ -307,7 +419,6 @@ test("backwards compatible 1-arg parseVerdictResponse works without cwd", () => 
   assert.equal(legacyParsed.verdict.verdict, "REJECTED");
   assert.equal(legacyParsed.evidenceWarnings, undefined);
 });
-
 test("auditVerdictEvidence is exported and returns plain warning strings", () => {
   const warnings = auditVerdictEvidence([finding({ line_start: 9, line_end: 2 })]);
   assert.ok(Array.isArray(warnings));
@@ -316,11 +427,6 @@ test("auditVerdictEvidence is exported and returns plain warning strings", () =>
   assert.deepEqual(auditVerdictEvidence([], {}), []);
   assert.deepEqual(auditVerdictEvidence(undefined, {}), []);
 });
-
-// ---------------------------------------------------------------------------
-// v1.7.0 regression coverage: symlink containment, read budgets, strict mode
-// ---------------------------------------------------------------------------
-
 test("symlinked file and symlinked parent directory escaping cwd are rejected", () => {
   const { root, repoDir } = makeTempRepo();
   try {
@@ -352,7 +458,6 @@ test("symlinked file and symlinked parent directory escaping cwd are rejected", 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("per-file read budget emits a budget warning instead of trusting a partial line count", () => {
   const { root, repoDir } = makeTempRepo();
   try {
@@ -371,7 +476,6 @@ test("per-file read budget emits a budget warning instead of trusting a partial 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("per-verdict aggregate read budget stops reading additional files", () => {
   const { root, repoDir } = makeTempRepo();
   try {
@@ -398,7 +502,6 @@ test("per-verdict aggregate read budget stops reading additional files", () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("binary files emit a NUL warning and never fake source line counts", () => {
   const { root, repoDir } = makeTempRepo();
   try {
@@ -418,7 +521,6 @@ test("binary files emit a NUL warning and never fake source line counts", () => 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("invalid line ranges skip file contents but still enforce existence and containment", () => {
   const { root, repoDir } = makeTempRepo();
   try {
@@ -449,7 +551,6 @@ test("invalid line ranges skip file contents but still enforce existence and con
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("strictEvidence requires confidence and trigger_path on blocking findings", () => {
   const { root, repoDir } = makeTempRepo();
   try {
@@ -496,7 +597,6 @@ test("strictEvidence requires confidence and trigger_path on blocking findings",
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("invalid confidence values always warn, even outside strict mode", () => {
   const { root, repoDir } = makeTempRepo();
   try {
@@ -524,7 +624,6 @@ test("invalid confidence values always warn, even outside strict mode", () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("partial-read EIO faults still debit the aggregate audit budget", () => {
   const { root, repoDir } = makeTempRepo();
   const originalOpen = fs.openSync;
@@ -593,7 +692,6 @@ test("partial-read EIO faults still debit the aggregate audit budget", () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
 test("post-open canonical verification rejects a concurrent file or symlink swap", () => {
   const { root, repoDir } = makeTempRepo();
   const originalOpen = fs.openSync;
@@ -650,5 +748,185 @@ test("post-open canonical verification rejects a concurrent file or symlink swap
   } finally {
     fs.openSync = originalOpen;
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("verdict.mjs, errors.mjs, output.mjs, and telemetry.mjs support zcode_run semantics", () => {
+  // verdict: same fresh read-only contract as DSH, with JSON suffix
+  const prep = prepareVerdictArgs("zcode", { prompt: "Review the diff", verdictMode: true });
+  assert.equal(prep.active, true);
+  assert.equal(prep.permissionPolicy, "read_only");
+  assert.match(prep.prompt, /VERIFIER PROTOCOL/);
+  assert.match(prep.prompt, /verdict='ACCEPTED'/);
+  assert.throws(
+    () => prepareVerdictArgs("zcode", { prompt: "x", verdictMode: true, sessionId: "s1" }),
+    /fresh verifier context/
+  );
+  assert.throws(
+    () =>
+      prepareVerdictArgs("zcode", {
+        prompt: "x",
+        verdictMode: true,
+        permissionPolicy: "allow_all",
+      }),
+    /read-only verification/
+  );
+
+  // errors: backend inference, classification, and resumable metadata
+  assert.equal(inferBackendFromTool("zcode_run"), "zcode");
+  assert.equal(inferBackendFromTool("zcode_close"), "zcode");
+  const quota = classifyBackendError("insufficient quota for this account", "zcode_run");
+  assert.equal(quota.backend, "zcode");
+  assert.equal(quota.errorKind, "quota_exhausted");
+  const resumable = new Error("zcode app-server prompt timed out after 150000ms");
+  resumable.sessionId = "zc-sess-1";
+  resumable.workerId = "zcode-1";
+  const info = classifyBackendError(resumable, "zcode_run");
+  assert.equal(info.backend, "zcode");
+  assert.equal(info.sessionId, "zc-sess-1");
+  assert.match(formatMcpErrorText(info), /zc-sess-1/);
+
+  // scope: shared evaluation helper supports both argument orders
+  const evalScope = resolveScopeConfig({
+    allowedPaths: ["src/"],
+    forbiddenPaths: ["secret/"],
+  });
+  assert.equal(evaluatePathsAgainstScope(evalScope, ["src/a.js"]).allowed, true);
+  const scopeViolation = evaluatePathsAgainstScope(evalScope, ["secret/keys.txt"]);
+  assert.equal(scopeViolation.allowed, false);
+  assert.equal(scopeViolation.reason, "forbidden_path");
+  assert.equal(evaluatePathsAgainstScope(["src/a.js"], evalScope).allowed, true);
+
+  // output: compactToolCalls alias + backend-specific spill prefix
+  const jobsDir = makeTempDir("trihelm-zcode-tools-");
+  try {
+    assert.equal(compactToolCalls, compactDshToolCalls);
+    const calls = Array.from({ length: 16 }, (_, i) => ({
+      toolCallId: `t-${i}`,
+      title: `tool ${i}`,
+      kind: "read",
+      status: i === 2 ? "failed" : "completed",
+    }));
+    const compacted = compactToolCalls(calls, {
+      jobsDir,
+      prefix: "zcode-tool-calls",
+    });
+    assert.equal(compacted.toolCallsSummary.total, 16);
+    assert.equal(compacted.toolCallsSummary.failed, 1);
+    assert.ok(compacted.toolCallsLogFile);
+    assert.match(path.basename(compacted.toolCallsLogFile), /^zcode-tool-calls-/);
+  } finally {
+    fs.rmSync(jobsDir, { recursive: true, force: true });
+  }
+
+  // telemetry: provider/model cooldown keys are isolated per backend
+  const metricsDir = makeTempDir("trihelm-zcode-metrics-");
+  const savedModel = process.env.ZCODE_DEFAULT_MODEL;
+  const savedProvider = process.env.ZCODE_DEFAULT_PROVIDER;
+  try {
+    delete process.env.ZCODE_DEFAULT_MODEL;
+    delete process.env.ZCODE_DEFAULT_PROVIDER;
+    const store = new TelemetryStore(path.join(metricsDir, "metrics.json"));
+    const t0 = Date.now();
+    const rate = classifyBackendError("429 too many requests (rate limit exceeded)", "zcode_run");
+    store.recordCall({
+      tool: "zcode_run",
+      args: { provider: "prov-a", model: "glm-5" },
+      ok: false,
+      errorInfo: rate,
+      durationMs: 25,
+      now: t0,
+    });
+    assert.equal(
+      resolveModelKey("zcode_run", { provider: "prov-a", model: "glm-5" }),
+      "zcode:prov-a/glm-5"
+    );
+    assert.equal(
+      store.checkCooldown(
+        "zcode_run",
+        { provider: "prov-a", model: "glm-5" },
+        t0 + 1_000
+      ).blocked,
+      true
+    );
+    assert.equal(
+      store.checkCooldown(
+        "zcode_run",
+        { provider: "prov-b", model: "glm-5" },
+        t0 + 1_000
+      ).blocked,
+      false,
+      "different provider must not share the zcode cooldown key"
+    );
+    assert.equal(
+      store.checkCooldown(
+        "dsh_run",
+        { provider: "prov-a", model: "glm-5" },
+        t0 + 1_000
+      ).blocked,
+      false,
+      "DSH cooldowns must remain isolated from ZCode"
+    );
+
+    store.recordCall({
+      tool: "zcode_run",
+      args: { provider: "prov-a", model: "glm-5" },
+      ok: true,
+      now: t0 + 2_000,
+      result: { parsedVerdict: { verdict: "ACCEPTED" } },
+    });
+    assert.equal(
+      store.checkCooldown(
+        "zcode_run",
+        { provider: "prov-a", model: "glm-5" },
+        t0 + 2_000
+      ).blocked,
+      false,
+      "a successful ZCode run clears the cooldown"
+    );
+
+    // Recovery for a default dispatch whose response reports a different
+    // concrete provider/model must clear the dispatch-key cooldown as well.
+    store.recordCall({
+      tool: "zcode_run",
+      args: {},
+      ok: false,
+      errorInfo: classifyBackendError("429 rate limit exceeded", "zcode_run"),
+      now: t0 + 3_000,
+    });
+    assert.equal(store.checkCooldown("zcode_run", {}, t0 + 3_001).blocked, true);
+    store.recordCall({
+      tool: "zcode_run",
+      args: {},
+      ok: true,
+      now: t0 + 4_000,
+      result: { provider: "custom-router", model: "group/glm" },
+    });
+    assert.equal(
+      store.checkCooldown("zcode_run", {}, t0 + 4_001).blocked,
+      false,
+      "successful default dispatch clears zcode:default-zcode cooldown"
+    );
+    assert.equal(
+      store.checkCooldown(
+        "zcode_run",
+        { provider: "custom-router", model: "group/glm" },
+        t0 + 4_001
+      ).blocked,
+      false,
+      "successful result-reported model key is also cleared"
+    );
+
+    assert.equal(resolveModelKey("zcode_close", {}), "zcode:default-zcode");
+    process.env.ZCODE_DEFAULT_MODEL = "glm-env";
+    process.env.ZCODE_DEFAULT_PROVIDER = "prov-env";
+    assert.equal(resolveModelKey("zcode_run", {}), "zcode:prov-env/glm-env");
+    assert.equal(resolveModelKey("zcode_close", {}), "zcode:prov-env/glm-env");
+  } finally {
+    if (savedModel === undefined) delete process.env.ZCODE_DEFAULT_MODEL;
+    else process.env.ZCODE_DEFAULT_MODEL = savedModel;
+    if (savedProvider === undefined) delete process.env.ZCODE_DEFAULT_PROVIDER;
+    else process.env.ZCODE_DEFAULT_PROVIDER = savedProvider;
+    fs.rmSync(metricsDir, { recursive: true, force: true });
   }
 });

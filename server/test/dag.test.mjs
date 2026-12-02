@@ -1,7 +1,9 @@
+// DAG validation, scheduling, pause/resume, worktree safety, leases, and shell
+// execution.
+
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
@@ -16,14 +18,12 @@ import {
 } from "../lib/dag.mjs";
 import { worktreeCreateAsync } from "../lib/worktree.mjs";
 
+import { makeTempDir, delay } from "./helpers.mjs";
+
 const DAG_MODULE_URL = new URL("../lib/dag.mjs", import.meta.url).href;
 
-// ---------------------------------------------------------------------------
-// Fixtures
-// ---------------------------------------------------------------------------
-
-function makeTempRoot(prefix = "trihelm-v180-dag-") {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+function makeTempRoot(prefix = "trihelm-dag-") {
+  return makeTempDir(prefix);
 }
 
 function worker(id, overrides = {}) {
@@ -96,11 +96,16 @@ async function withTempRoot(fn, prefix) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// 1. Static validation
-// ---------------------------------------------------------------------------
+async function waitFor(predicate, { timeoutMs = 3000, intervalMs = 20 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return true;
+    await delay(intervalMs);
+  }
+  return false;
+}
 
-test("v1.8 DAG constants and validateDagSpec normalize defaults, topo order, and depth", () => {
+test("DAG constants and validateDagSpec normalize defaults, topo order, and depth", () => {
   assert.deepEqual(DAG_LIMITS, {
     maxNodes: 20,
     maxDepth: 8,
@@ -141,8 +146,7 @@ test("v1.8 DAG constants and validateDagSpec normalize defaults, topo order, and
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
-test("v1.8 validateDagSpec rejects cycles, excessive depth, node overflow, and unsafe ids", () => {
+test("validateDagSpec rejects cycles, excessive depth, node overflow, and unsafe ids", () => {
   assert.throws(
     () =>
       validateDagSpec({
@@ -189,8 +193,7 @@ test("v1.8 validateDagSpec rejects cycles, excessive depth, node overflow, and u
     /itself/i
   );
 });
-
-test("v1.8 validateDagSpec enforces per-kind required fields and retry bounds", () => {
+test("validateDagSpec enforces per-kind required fields and retry bounds", () => {
   assert.throws(
     () => validateDagSpec({ nodes: [{ id: "A", kind: "worker", prompt: "  " }] }),
     /prompt/i
@@ -224,8 +227,7 @@ test("v1.8 validateDagSpec enforces per-kind required fields and retry bounds", 
     /backend/i
   );
 });
-
-test("v1.8 parallel same-cwd write safety requires serialization, worktree isolation, or read-only", () => {
+test("parallel same-cwd write safety requires serialization, worktree isolation, or read-only", () => {
   const cwd = path.resolve("/tmp/trihelm-dag-safety");
   const twoWriters = (extraA = {}, extraB = {}, specExtra = {}) => ({
     ...specExtra,
@@ -267,12 +269,7 @@ test("v1.8 parallel same-cwd write safety requires serialization, worktree isola
   const validated = validateDagSpec(twoWriters({}, {}, { autoWorktree: true }));
   assert.deepEqual(validated.concurrentWriteNodeIds, ["A", "B"]);
 });
-
-// ---------------------------------------------------------------------------
-// 2. Interpolation and cross-family review selection
-// ---------------------------------------------------------------------------
-
-test("v1.8 interpolateNodeTemplate safely caps summaries and preserves unknowns", () => {
+test("interpolateNodeTemplate safely caps summaries and preserves unknowns", () => {
   const huge = "H".repeat(5000);
   const completed = {
     B: {
@@ -325,8 +322,7 @@ test("v1.8 interpolateNodeTemplate safely caps summaries and preserves unknowns"
   const map = new Map([["N", { status: "completed", summary: "from-map" }]]);
   assert.equal(interpolateNodeTemplate("{{nodes.N.summary}}", map), "from-map");
 });
-
-test("v1.8 cross-family review selection prefers a different model family", () => {
+test("cross-family review selection prefers a different model family", () => {
   const codex = selectCrossFamilyReviewBackend({ upstreamBackends: ["dsh"] });
   assert.equal(codex.backend, "codex");
   assert.equal(codex.model, "gpt-6.2-sol");
@@ -376,12 +372,7 @@ test("v1.8 cross-family review selection prefers a different model family", () =
     "codex"
   );
 });
-
-// ---------------------------------------------------------------------------
-// 3. Deterministic shell execution
-// ---------------------------------------------------------------------------
-
-test("v1.8 runShellNode executes argv directly and command strings through a shell", async () => {
+test("runShellNode executes argv directly and command strings through a shell", async () => {
   const root = makeTempRoot();
   try {
     const direct = await runShellNode({
@@ -411,8 +402,7 @@ test("v1.8 runShellNode executes argv directly and command strings through a she
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
-test("v1.8 runShellNode spills oversized output and enforces timeouts", async () => {
+test("runShellNode spills oversized output and enforces timeouts", async () => {
   const root = makeTempRoot();
   try {
     const spillFile = path.join(root, "shell-output.txt");
@@ -443,12 +433,7 @@ test("v1.8 runShellNode spills oversized output and enforces timeouts", async ()
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
-// ---------------------------------------------------------------------------
-// 4. Parallel DAG execution (diamond)
-// ---------------------------------------------------------------------------
-
-test("v1.8 diamond DAG runs B and C concurrently and interpolates completed results", async () => {
+test("diamond DAG runs B and C concurrently and interpolates completed results", async () => {
   await withTempRoot(async (root) => {
     const dagsDir = path.join(root, "dags");
     const worktreePath = path.join(root, "worktree-c");
@@ -538,12 +523,7 @@ test("v1.8 diamond DAG runs B and C concurrently and interpolates completed resu
     assert.equal(checkpoint.nodes.A.status, "completed");
   });
 });
-
-// ---------------------------------------------------------------------------
-// 5. Deterministic shell nodes inside the DAG
-// ---------------------------------------------------------------------------
-
-test("v1.8 shell node inherits an upstream worktree and spills oversized output", async () => {
+test("shell node inherits an upstream worktree and spills oversized output", async () => {
   await withTempRoot(async (root) => {
     const worktreePath = path.join(root, "wt-upstream");
     fs.mkdirSync(worktreePath, { recursive: true });
@@ -580,8 +560,7 @@ test("v1.8 shell node inherits an upstream worktree and spills oversized output"
     assert.ok(shellNode.outputTail.includes("X".repeat(100)));
   });
 });
-
-test("v1.8 non-zero shell exit fails the node and freezes downstream nodes", async () => {
+test("non-zero shell exit fails the node and freezes downstream nodes", async () => {
   await withTempRoot(async (root) => {
     const executor = new DagExecutor({ dagsDir: path.join(root, "dags") });
     const result = await executor.run({
@@ -608,12 +587,7 @@ test("v1.8 non-zero shell exit fails the node and freezes downstream nodes", asy
     assert.match(downstream.errorInfo.message, /FAIL/);
   });
 });
-
-// ---------------------------------------------------------------------------
-// 6. Auto cross-family review nodes
-// ---------------------------------------------------------------------------
-
-test("v1.8 auto review selects Codex Sol after DSH/ZCode workers", async () => {
+test("auto review selects Codex Sol after DSH/ZCode workers", async () => {
   await withTempRoot(async (root) => {
     let reviewBackend;
     let reviewModel;
@@ -650,8 +624,7 @@ test("v1.8 auto review selects Codex Sol after DSH/ZCode workers", async () => {
     assert.equal(result.nodes.find((node) => node.id === "R").backend, "codex");
   });
 });
-
-test("v1.8 auto review after Codex workers avoids the Codex family", async () => {
+test("auto review after Codex workers avoids the Codex family", async () => {
   await withTempRoot(async (root) => {
     let reviewBackend;
     const executor = new DagExecutor({
@@ -684,8 +657,7 @@ test("v1.8 auto review after Codex workers avoids the Codex family", async () =>
     assert.notEqual(reviewBackend, "codex");
   });
 });
-
-test("v1.8 REJECTED review fails, freezes dependents, and surfaces compact findings", async () => {
+test("REJECTED review fails, freezes dependents, and surfaces compact findings", async () => {
   await withTempRoot(async (root) => {
     const hugeEvidence = "E".repeat(5000);
     const executor = new DagExecutor({
@@ -741,12 +713,7 @@ test("v1.8 REJECTED review fails, freezes dependents, and surfaces compact findi
     assert.equal(result.summaryCounts.blocked, 1);
   });
 });
-
-// ---------------------------------------------------------------------------
-// 7. Quota / rate-limit / cooldown safety
-// ---------------------------------------------------------------------------
-
-test("v1.8 quota/rate-limit errors pause without retries or silent switching", async () => {
+test("quota/rate-limit errors pause without retries or silent switching", async () => {
   for (const kind of ["quota_exhausted", "rate_limited"]) {
     await withTempRoot(async (root) => {
       const calls = new Map();
@@ -809,8 +776,7 @@ test("v1.8 quota/rate-limit errors pause without retries or silent switching", a
     });
   }
 });
-
-test("v1.8 cooldownBlocked errors are treated as quota safety pauses with zero retries", async () => {
+test("cooldownBlocked errors are treated as quota safety pauses with zero retries", async () => {
   await withTempRoot(async (root) => {
     let calls = 0;
     const executor = new DagExecutor({
@@ -849,8 +815,7 @@ test("v1.8 cooldownBlocked errors are treated as quota safety pauses with zero r
     assert.equal(result.nodes[0].errorInfo.cooldownBlocked, true);
   });
 });
-
-test("v1.8 failFast stops new dispatch and aborts in-flight independent branches", async () => {
+test("failFast stops new dispatch and aborts in-flight independent branches", async () => {
   await withTempRoot(async (root) => {
     let independentFinished = false;
     const executor = new DagExecutor({
@@ -902,12 +867,7 @@ test("v1.8 failFast stops new dispatch and aborts in-flight independent branches
     assert.equal(result.nodes.find((node) => node.id === "C").status, "blocked");
   });
 });
-
-// ---------------------------------------------------------------------------
-// 8. Dynamic dag_resume re-planning
-// ---------------------------------------------------------------------------
-
-test("v1.8 patchNodes switches a paused backend without re-running completed nodes", async () => {
+test("patchNodes switches a paused backend without re-running completed nodes", async () => {
   await withTempRoot(async (root) => {
     const calls = new Map();
     const executor = new DagExecutor({
@@ -962,8 +922,7 @@ test("v1.8 patchNodes switches a paused backend without re-running completed nod
     assert.equal(checkpoint.nodes.B.backend, "zcode");
   });
 });
-
-test("v1.8 addNodes + rewireDependencies inserts a fix node after a rejected review", async () => {
+test("addNodes + rewireDependencies inserts a fix node after a rejected review", async () => {
   await withTempRoot(async (root) => {
     const workerCalls = [];
     let reviewCalls = 0;
@@ -1022,8 +981,7 @@ test("v1.8 addNodes + rewireDependencies inserts a fix node after a rejected rev
     assert.equal(resumed.summaryCounts.skipped, 1);
   });
 });
-
-test("v1.8 skipNodes bypasses a false-positive review and unlocks downstream nodes", async () => {
+test("skipNodes bypasses a false-positive review and unlocks downstream nodes", async () => {
   await withTempRoot(async (root) => {
     let reviewCalls = 0;
     const executor = new DagExecutor({
@@ -1063,12 +1021,7 @@ test("v1.8 skipNodes bypasses a false-positive review and unlocks downstream nod
     assert.equal(resumed.summaryCounts.skipped, 1);
   });
 });
-
-// ---------------------------------------------------------------------------
-// 9. Edge-reduced payloads
-// ---------------------------------------------------------------------------
-
-test("v1.8 edge-reduced payload spills huge worker/shell outputs and stays compact", async () => {
+test("edge-reduced payload spills huge worker/shell outputs and stays compact", async () => {
   await withTempRoot(async (root) => {
     const hugeWorkerOutput = `worker-${"W".repeat(120_000)}`;
     const executor = new DagExecutor({
@@ -1115,12 +1068,7 @@ test("v1.8 edge-reduced payload spills huge worker/shell outputs and stays compa
     assert.ok(serialized.length < 60_000, `DAG payload should stay compact (${serialized.length} chars)`);
   });
 });
-
-// ---------------------------------------------------------------------------
-// 10. Cancellation
-// ---------------------------------------------------------------------------
-
-test("v1.8 signal cancellation aborts active nodes and persists cancelled state", async () => {
+test("signal cancellation aborts active nodes and persists cancelled state", async () => {
   await withTempRoot(async (root) => {
     const executor = new DagExecutor({ dagsDir: path.join(root, "dags") });
     const controller = new AbortController();
@@ -1159,25 +1107,7 @@ test("v1.8 signal cancellation aborts active nodes and persists cancelled state"
     }
   });
 });
-
-// ---------------------------------------------------------------------------
-// 11. v1.8.0 review-fix regressions (shell interpolation, leases, pins, gates)
-// ---------------------------------------------------------------------------
-
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitFor(predicate, { timeoutMs = 3000, intervalMs = 20 } = {}) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return true;
-    await delay(intervalMs);
-  }
-  return false;
-}
-
-test("v1.8 rejects shell command and argv[0] interpolation but interpolates argv[1..]", async () => {
+test("rejects shell command and argv[0] interpolation but interpolates argv[1..]", async () => {
   assert.throws(
     () =>
       validateDagSpec({
@@ -1217,8 +1147,7 @@ test("v1.8 rejects shell command and argv[0] interpolation but interpolates argv
     assert.equal(shellCwd, root);
   });
 });
-
-test("v1.8 exclusive DAG lease rejects concurrent resume and leaves no fixed tmp files", async () => {
+test("exclusive DAG lease rejects concurrent resume and leaves no fixed tmp files", async () => {
   await withTempRoot(async (root) => {
     const dagsDir = path.join(root, "dags");
     let releaseGate;
@@ -1274,8 +1203,7 @@ test("v1.8 exclusive DAG lease rejects concurrent resume and leaves no fixed tmp
     assert.deepEqual(leftovers, []);
   });
 });
-
-test("v1.8 quota-paused auto node stays pinned to resolved backend/model on skipNodes resume", async () => {
+test("quota-paused auto node stays pinned to resolved backend/model on skipNodes resume", async () => {
   await withTempRoot(async (root) => {
     let recommendCalls = 0;
     const seen = [];
@@ -1316,8 +1244,7 @@ test("v1.8 quota-paused auto node stays pinned to resolved backend/model on skip
     assert.equal(resumed.nodes.find((node) => node.id === "A").model, "pinned-model");
   });
 });
-
-test("v1.8 review nodes require a parsed ACCEPTED verdict and surface parse warnings", async () => {
+test("review nodes require a parsed ACCEPTED verdict and surface parse warnings", async () => {
   await withTempRoot(async (root) => {
     const runReview = async (reviewResult) => {
       const executor = new DagExecutor({
@@ -1362,8 +1289,7 @@ test("v1.8 review nodes require a parsed ACCEPTED verdict and surface parse warn
     assert.equal(warned.nodes.find((node) => node.id === "D").status, "blocked");
   });
 });
-
-test("v1.8 any worker scope violations fail the node and block dependents", async () => {
+test("any worker scope violations fail the node and block dependents", async () => {
   await withTempRoot(async (root) => {
     const executor = new DagExecutor({
       dagsDir: path.join(root, "dags"),
@@ -1391,8 +1317,7 @@ test("v1.8 any worker scope violations fail the node and block dependents", asyn
     assert.equal(result.nodes.find((node) => node.id === "D").status, "blocked");
   });
 });
-
-test("v1.8 worker -> shell -> review propagates one effective workspace and rejects multi-worktree fan-in", async () => {
+test("worker -> shell -> review propagates one effective workspace and rejects multi-worktree fan-in", async () => {
   await withTempRoot(async (root) => {
     const worktreePath = path.join(root, "shared-worktree");
     fs.mkdirSync(worktreePath, { recursive: true });
@@ -1460,8 +1385,7 @@ test("v1.8 worker -> shell -> review propagates one effective workspace and reje
     );
   });
 });
-
-test("v1.8 canonical path aliases, parent/child overlap, writable shells, and worktree:false conflict parity", async () => {
+test("canonical path aliases, parent/child overlap, writable shells, and worktree:false conflict parity", async () => {
   const root = makeTempRoot();
   try {
     const real = path.join(root, "real");
@@ -1553,8 +1477,7 @@ test("v1.8 canonical path aliases, parent/child overlap, writable shells, and wo
     assert.equal(result.nodes.find((node) => node.id === "B").worktreePath, worktreeB);
   });
 });
-
-test("v1.8 skipping a bridge still waits for its non-skipped ancestor before running downstream", async () => {
+test("skipping a bridge still waits for its non-skipped ancestor before running downstream", async () => {
   await withTempRoot(async (root) => {
     const events = [];
     let aCalls = 0;
@@ -1611,8 +1534,7 @@ test("v1.8 skipping a bridge still waits for its non-skipped ancestor before run
     assert.equal(resumed.nodes.find((node) => node.id === "BRIDGE").status, "skipped");
   });
 });
-
-test("v1.8 abort waits for in-flight cleanup with a bounded grace and releases the lease", async () => {
+test("abort waits for in-flight cleanup with a bounded grace and releases the lease", async () => {
   await withTempRoot(async (root) => {
     let finished = false;
     const executor = new DagExecutor({
@@ -1713,8 +1635,7 @@ test("v1.8 abort waits for in-flight cleanup with a bounded grace and releases t
     assert.equal(checkpoint.createdWorktrees.length, 0);
   });
 });
-
-test("v1.8 shell abort kills the whole detached process group, including descendants", async () => {
+test("shell abort kills the whole detached process group, including descendants", async () => {
   if (process.platform === "win32") return;
   await withTempRoot(async (root) => {
     const pidFile = path.join(root, "grandchild.pid");
@@ -1758,8 +1679,7 @@ test("v1.8 shell abort kills the whole detached process group, including descend
     assert.equal(dead, true, `grandchild ${grandchildPid} survived process-group SIGKILL`);
   });
 });
-
-test("v1.8 patching cwd creates a fresh worktree and worktree:false clears stale node workspace", async () => {
+test("patching cwd creates a fresh worktree and worktree:false clears stale node workspace", async () => {
   await withTempRoot(async (root) => {
     const repoA = path.join(root, "repo-a");
     const repoB = path.join(root, "repo-b");
@@ -1833,8 +1753,7 @@ test("v1.8 patching cwd creates a fresh worktree and worktree:false clears stale
     assert.equal(resumed.createdWorktrees.length, 1, "historical entry is preserved");
   });
 });
-
-test("v1.8 review selector filters the full upstream author set and surfaces sameFamilyFallback", async () => {
+test("review selector filters the full upstream author set and surfaces sameFamilyFallback", async () => {
   assert.equal(
     selectCrossFamilyReviewBackend({ upstreamBackends: ["codex", "dsh"] }).backend,
     "zcode"
@@ -1903,8 +1822,7 @@ test("v1.8 review selector filters the full upstream author set and surfaces sam
     assert.equal(result.nodes.find((node) => node.id === "R").sameFamilyFallback, true);
   });
 });
-
-test("v1.8 command and argv are mutually exclusive for nodes and resume patches", async () => {
+test("command and argv are mutually exclusive for nodes and resume patches", async () => {
   assert.throws(
     () =>
       validateDagSpec({
@@ -1948,8 +1866,7 @@ test("v1.8 command and argv are mutually exclusive for nodes and resume patches"
     assert.equal(checkpoint.spec.nodes.find((node) => node.id === "S").argv, undefined);
   });
 });
-
-test("v1.8 shell output streams the complete capture to disk without silent loss", async () => {
+test("shell output streams the complete capture to disk without silent loss", async () => {
   await withTempRoot(async (root) => {
     const jobsDir = path.join(root, "jobs");
     const payload = "Q".repeat(2_000_000);
@@ -1986,8 +1903,7 @@ test("v1.8 shell output streams the complete capture to disk without silent loss
     assert.equal(partial.outputFile, undefined);
   });
 });
-
-test("v1.8 DAG executor forwards isAsync and validates node.timeoutMs", async () => {
+test("DAG executor forwards isAsync and validates node.timeoutMs", async () => {
   await withTempRoot(async (root) => {
     let observedIsAsync;
     const executor = new DagExecutor({
@@ -2022,12 +1938,7 @@ test("v1.8 DAG executor forwards isAsync and validates node.timeoutMs", async ()
     assert.equal(timed.nodes[0].exitCode, 124);
   });
 });
-
-// ---------------------------------------------------------------------------
-// 20. Final Pass-2 Codex Sol regressions
-// ---------------------------------------------------------------------------
-
-test("v1.8 effective workspaces resolve before conflicts, distinguish worktrees, inherit directories, and handle ..notes", () => {
+test("effective workspaces resolve before conflicts, distinguish worktrees, inherit directories, and handle ..notes", () => {
   const root = makeTempRoot("trihelm-v18-effective-workspace-");
   try {
     // The documented per-worktree shape must validate cleanly: two isolated
@@ -2084,8 +1995,7 @@ test("v1.8 effective workspaces resolve before conflicts, distinguish worktrees,
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
-test("v1.8 documented parallel worktree DAG with per-track test and review validates", () => {
+test("documented parallel worktree DAG with per-track test and review validates", () => {
   const root = makeTempRoot("trihelm-v18-skill-dag-");
   try {
     const validation = validateDagSpec(
@@ -2116,8 +2026,7 @@ test("v1.8 documented parallel worktree DAG with per-track test and review valid
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-
-test("v1.8 OS lockfile rejects a second process contending for the same DAG lease", async (t) => {
+test("OS lockfile rejects a second process contending for the same DAG lease", async (t) => {
   if (process.platform === "win32") {
     t.skip("POSIX process-liveness semantics only");
     return;
@@ -2214,8 +2123,7 @@ try {
     }
   });
 });
-
-test("v1.8 review scopeAudit violations fail the node and block dependents even when ACCEPTED", async () => {
+test("review scopeAudit violations fail the node and block dependents even when ACCEPTED", async () => {
   await withTempRoot(async (root) => {
     let reviewCalls = 0;
     const executor = new DagExecutor({
@@ -2251,8 +2159,7 @@ test("v1.8 review scopeAudit violations fail the node and block dependents even 
     assert.equal(reviewCalls, 1, "a scope-violating review must not be retried");
   });
 });
-
-test("v1.8 resolved backend/model pins survive paused_quota -> backend_error -> prompt-only resumes", async () => {
+test("resolved backend/model pins survive paused_quota -> backend_error -> prompt-only resumes", async () => {
   await withTempRoot(async (root) => {
     const seen = [];
     let phase = 0;
@@ -2316,8 +2223,7 @@ test("v1.8 resolved backend/model pins survive paused_quota -> backend_error -> 
     );
   });
 });
-
-test("v1.8 pinned review preserves sameFamilyFallback across repeated prompt-only resumes", async () => {
+test("pinned review preserves sameFamilyFallback across repeated prompt-only resumes", async () => {
   await withTempRoot(async (root) => {
     let reviewPhase = 0;
     const executor = new DagExecutor({
@@ -2390,8 +2296,7 @@ test("v1.8 pinned review preserves sameFamilyFallback across repeated prompt-onl
     assert.equal(third.nodes.find((node) => node.id === "R").sameFamilyFallback, true);
   });
 });
-
-test("v1.8 DagExecutor streams a full >1MB shell capture to disk via jobsDir", async () => {
+test("DagExecutor streams a full >1MB shell capture to disk via jobsDir", async () => {
   await withTempRoot(async (root) => {
     const payloadLength = 1_500_000;
     const executor = new DagExecutor({ dagsDir: path.join(root, "dags") });
@@ -2419,8 +2324,7 @@ test("v1.8 DagExecutor streams a full >1MB shell capture to disk via jobsDir", a
     assert.equal(node.droppedChars, undefined);
   });
 });
-
-test("v1.8 worktreeCreateAsync aborts a running git worktree add and kills it cleanly", async (t) => {
+test("worktreeCreateAsync aborts a running git worktree add and kills it cleanly", async (t) => {
   if (process.platform === "win32") {
     t.skip("POSIX process-group semantics only");
     return;

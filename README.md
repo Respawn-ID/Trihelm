@@ -195,7 +195,7 @@ trihelm/
     │   ├── errors.mjs          # Error & quota/rate-limit classifier
     │   ├── output.mjs          # Log compaction & oversized output spillover
     │   └── paths.mjs           # Cross-platform binary & config discovery
-    └── test/                   # 177 automated unit, integration, portability & E2E tests
+    └── test/                   # 215 automated unit, integration, portability & E2E tests
 ```
 
 Run the full test suite locally:

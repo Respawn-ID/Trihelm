@@ -1,67 +1,100 @@
+// DSH ACP pool and generic worker-pool lifecycle: concurrency, leases, FIFO
+// handoff, cancellation, EPIPE, and process teardown.
+
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import test from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
 
-import { DshAcpClient, DshAcpPool } from "../lib/dsh-pool.mjs";
-import * as zcodePoolModule from "../lib/zcode-pool.mjs";
-import * as zcodeProtocol from "../lib/zcode-protocol.mjs";
+import { DshAcpClient, DshAcpPool, isReadOnlyToolCall } from "../lib/dsh-pool.mjs";
 import { normalizeConcurrency, WorkerPool } from "../lib/worker-pool.mjs";
+import { resolveScopeConfig } from "../lib/scope.mjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SERVER_ENTRY = path.resolve(__dirname, "../index.mjs");
+import {
+  TEST_DIR,
+  createDshPool,
+  createStubPool,
+  delay,
+  makeTempDir,
+  runNodeScript,
+  writeMockDsh,
+  writePermissionGraceDsh,
+  writeSettledPermissionDsh,
+  writeSigtermTrappingDsh,
+  writeStubbornDsh,
+} from "./helpers.mjs";
 
-function makeTempDir(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
+const createDshPoolForTest = createDshPool;
 
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+test("dsh-pool.mjs runs concurrent workers in parallel, preserves session affinity, and blocks forbidden paths", async () => {
+  const tmpDir = makeTempDir("orch-mock-acp-");
+  const mockAcpScript = path.join(tmpDir, "mock-acp.mjs");
 
-function writeMockDsh(tmpDir, { initialDelay = 0, promptDelay = 0, name = "mock-dsh" } = {}) {
-  const file = path.join(tmpDir, `${name}.mjs`);
   fs.writeFileSync(
-    file,
-    `#!/usr/bin/env node
+    mockAcpScript,
+    `import fs from "node:fs";
 import readline from "node:readline";
-
+const pid = process.pid;
+const BARRIER_DIR = ${JSON.stringify(tmpDir)};
+let seq = 1;
+let barrierCount = 0;
+let barrierOverlap = false;
+let barrierWaiters = [];
+function releaseBarrier() {
+  const waiters = barrierWaiters;
+  barrierWaiters = [];
+  for (const waiter of waiters) waiter();
+}
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const pendingPerm = new Map();
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
 
 rl.on("line", (line) => {
   if (!line.trim()) return;
-  let msg;
-  try {
-    msg = JSON.parse(line);
-  } catch {
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === undefined) {
+    const fn = pendingPerm.get(msg.id);
+    if (fn) { pendingPerm.delete(msg.id); fn(msg.result); }
     return;
   }
-
   if (msg.method === "initialize") {
-    setTimeout(() => {
-      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "mock-dsh" } } });
-    }, ${initialDelay});
-    return;
-  }
-
-  if (msg.method === "session/new") {
-    send({
-      jsonrpc: "2.0",
-      id: msg.id,
-      result: { sessionId: "mock-session-" + Date.now(), configOptions: [] },
-    });
-    return;
-  }
-
-  if (msg.method === "session/prompt") {
-    const text = (msg.params && msg.params.prompt && msg.params.prompt[0] && msg.params.prompt[0].text) || "";
-    const sessionId = msg.params && msg.params.sessionId;
-    setTimeout(() => {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "mock-dsh", pid } } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-" + pid + "-" + (seq++), configOptions: [] } });
+  } else if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
+  } else if (msg.method === "session/prompt") {
+    const text = msg.params.prompt[0].text;
+    const sessionId = msg.params.sessionId;
+    if (text.includes("TRY_FORBIDDEN_WRITE")) {
+      const permId = 9000 + seq++;
+      pendingPerm.set(permId, (permResult) => {
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "perm=" + JSON.stringify(permResult) } } }
+        });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      });
+      send({
+        jsonrpc: "2.0",
+        id: permId,
+        method: "session/request_permission",
+        params: {
+          sessionId,
+          toolCall: { kind: "edit", title: "edit .env.local", rawInput: { file_path: ".env.local" } },
+          options: [{ optionId: "allow-1", kind: "allow_once" }, { optionId: "deny-1", kind: "reject_once" }]
+        }
+      });
+      return;
+    }
+    let responded = false;
+    const respond = () => {
+      if (responded) return;
+      responded = true;
       send({
         jsonrpc: "2.0",
         method: "session/update",
@@ -69,418 +102,210 @@ rl.on("line", (line) => {
           sessionId,
           update: {
             sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: "ECHO:" + text },
-          },
-        },
+            content: { type: "text", text: "pid=" + pid + " echo=" + text + " overlap=" + barrierOverlap }
+          }
+        }
       });
       send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
-    }, ${promptDelay});
-    return;
-  }
-
-  if (msg.method === "session/close") {
-    send({ jsonrpc: "2.0", id: msg.id, result: {} });
-    return;
-  }
-
-  if (String(msg.method || "").startsWith("debug/")) return;
-
-  send({ jsonrpc: "2.0", id: msg.id, result: {} });
-});
-`,
-    "utf8"
-  );
-  fs.chmodSync(file, 0o755);
-  return file;
-}
-
-function writeMockZcode(tmpDir, { capsDelay = 0, name = "mock-zcode" } = {}) {
-  const file = path.join(tmpDir, `${name}.mjs`);
-  fs.writeFileSync(
-    file,
-    `#!/usr/bin/env node
-import readline from "node:readline";
-
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
-
-rl.on("line", (line) => {
-  if (!line.trim()) return;
-  let msg;
-  try {
-    msg = JSON.parse(line);
-  } catch {
-    return;
-  }
-
-  if (msg.method === "runtime/capabilities") {
-    setTimeout(() => {
-      send({
-        id: msg.id,
-        result: {
-          protocolVersion: "mock-status-1",
-          builtinConfigEnv: process.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE || null,
-        },
-      });
-    }, ${capsDelay});
-    return;
-  }
-
-  send({ id: msg.id, result: {} });
-});
-`,
-    "utf8"
-  );
-  fs.chmodSync(file, 0o755);
-  return file;
-}
-
-function createStubPool(maxConcurrency) {
-  return new WorkerPool({
-    workerPrefix: "stub",
-    maxConcurrency,
-    idleTimeoutMs: 10_000,
-    boundSessionIdleTimeoutMs: 20_000,
-    log: () => {},
-    createClient: () => ({
-      isRunning: () => true,
-      dispose: () => {},
-      closeSession: async () => ({ closed: true }),
-      runPrompt: async () => ({}),
-    }),
-  });
-}
-
-function writeStubbornDsh(tmpDir, { name = "stubborn-dsh" } = {}) {
-  const file = path.join(tmpDir, `${name}.mjs`);
-  fs.writeFileSync(
-    file,
-    `#!/usr/bin/env node
-import readline from "node:readline";
-
-// Deliberately ignore SIGTERM so the client must detach a dirty process
-// instead of relying on the child to die promptly. The self-exit timer keeps
-// the stray process from lingering after the test completes.
-process.on("SIGTERM", () => {});
-setTimeout(() => process.exit(0), 700);
-
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
-const fallbackSessionId = "stubborn-session";
-
-rl.on("line", (line) => {
-  if (!line.trim()) return;
-  let msg;
-  try {
-    msg = JSON.parse(line);
-  } catch {
-    return;
-  }
-
-  if (msg.method === "initialize") {
-    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "stubborn-dsh" } } });
-    return;
-  }
-
-  if (msg.method === "session/new") {
-    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: fallbackSessionId, configOptions: [] } });
-    return;
-  }
-
-  if (msg.method === "session/cancel") {
-    return;
-  }
-
-  if (msg.method === "session/prompt") {
-    const text = (msg.params && msg.params.prompt && msg.params.prompt[0] && msg.params.prompt[0].text) || "";
-    const sessionId = (msg.params && msg.params.sessionId) || fallbackSessionId;
-    if (text.includes("FIRST_TIMEOUT")) {
-      setTimeout(() => {
-        send({
-          jsonrpc: "2.0",
-          method: "session/update",
-          params: {
-            sessionId,
-            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "STALE" } },
-          },
-        });
-      }, 90);
-      setTimeout(() => {
-        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
-      }, 170);
-    } else {
-      setTimeout(() => {
-        send({
-          jsonrpc: "2.0",
-          method: "session/update",
-          params: {
-            sessionId,
-            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "CURRENT" } },
-          },
-        });
-      }, 130);
-      setTimeout(() => {
-        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
-      }, 140);
+    };
+    if (text === "job-A" || text === "job-B") {
+      // Cross-process rendezvous: each worker writes its own marker. Only a
+      // truly concurrent dispatch lets both markers coexist before the 2s
+      // safety deadline, so serialized execution fails the overlap assertion
+      // instead of hanging the suite.
+      fs.writeFileSync(BARRIER_DIR + "/barrier-" + text, "x");
+      const bothArrived = () =>
+        fs.existsSync(BARRIER_DIR + "/barrier-job-A") &&
+        fs.existsSync(BARRIER_DIR + "/barrier-job-B");
+      const deadline = Date.now() + 2000;
+      const waitForPeer = () => {
+        if (bothArrived()) {
+          barrierOverlap = true;
+          respond();
+          return;
+        }
+        if (Date.now() > deadline) {
+          respond();
+          return;
+        }
+        setTimeout(waitForPeer, 10);
+      };
+      waitForPeer();
+      return;
     }
-    return;
-  }
-
-  if (msg.method === "session/close") {
-    send({ jsonrpc: "2.0", id: msg.id, result: {} });
-    return;
-  }
-
-  send({ jsonrpc: "2.0", id: msg.id, result: {} });
-});
-`,
-    "utf8"
-  );
-  fs.chmodSync(file, 0o755);
-  return file;
-}
-
-function writePermissionGraceDsh(tmpDir, resultFile, { name = "permission-grace-dsh" } = {}) {
-  const file = path.join(tmpDir, `${name}.mjs`);
-  fs.writeFileSync(
-    file,
-    `#!/usr/bin/env node
-import fs from "node:fs";
-import readline from "node:readline";
-
-const RESULT_FILE = ${JSON.stringify(resultFile)};
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
-const sessionId = "permission-grace-session";
-const permissionId = 9001;
-let promptId = null;
-
-rl.on("line", (line) => {
-  if (!line.trim()) return;
-  let msg;
-  try {
-    msg = JSON.parse(line);
-  } catch {
-    return;
-  }
-
-  if (msg.method === "initialize") {
-    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "permission-grace-dsh" } } });
-    return;
-  }
-
-  if (msg.method === "session/new") {
-    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId, configOptions: [] } });
-    return;
-  }
-
-  if (msg.method === "session/prompt") {
-    // Never answer: force the client to time out and enter its cancel grace.
-    promptId = msg.id;
-    return;
-  }
-
-  if (msg.method === "session/cancel") {
-    // The permission request races the cancel handshake exactly like a real
-    // ACP server that notices a pending edit after cancellation.
-    send({
-      jsonrpc: "2.0",
-      id: permissionId,
-      method: "session/request_permission",
-      params: {
-        sessionId,
-        toolCall: {
-          kind: "edit",
-          title: "edit notes.txt",
-          rawInput: { file_path: "notes.txt" },
-        },
-        options: [
-          { optionId: "allow-1", kind: "allow_once" },
-          { optionId: "deny-1", kind: "reject_once" },
-        ],
-      },
-    });
-    setTimeout(() => {
-      if (promptId !== null) {
-        send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled" } });
-      }
-    }, 25);
-    return;
-  }
-
-  if (msg.id === permissionId) {
-    fs.writeFileSync(RESULT_FILE, JSON.stringify(msg.result || null));
-    return;
-  }
-
-  if (msg.id !== undefined) {
-    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    respond();
   }
 });
 `,
     "utf8"
   );
-  fs.chmodSync(file, 0o755);
-  return file;
-}
 
-function writeSigtermTrappingDsh(tmpDir, { name = "sigterm-trap-dsh" } = {}) {
-  const file = path.join(tmpDir, `${name}.mjs`);
-  fs.writeFileSync(
-    file,
-    `#!/usr/bin/env node
-import readline from "node:readline";
-
-// Deliberately ignore SIGTERM; only the client's SIGKILL escalation can end
-// this process. The interval keeps the event loop alive even after the parent
-// tears down stdin, so a clean EOF can never mask a missing SIGKILL.
-process.on("SIGTERM", () => {});
-setInterval(() => {}, 1000);
-
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
-const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
-
-rl.on("line", (line) => {
-  if (!line.trim()) return;
-  let msg;
-  try {
-    msg = JSON.parse(line);
-  } catch {
-    return;
-  }
-
-  if (msg.method === "initialize") {
-    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "sigterm-trap-dsh" } } });
-    return;
-  }
-
-  if (msg.id !== undefined) {
-    send({ jsonrpc: "2.0", id: msg.id, result: {} });
-  }
-});
-`,
-    "utf8"
-  );
-  fs.chmodSync(file, 0o755);
-  return file;
-}
-
-function runNodeScript(script, timeoutMs = 8_000) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk;
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk;
-    });
-    const timer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {}
-      reject(new Error(`child node script timed out\n${stderr}`));
-    }, timeoutMs);
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.on("exit", (code, signal) => {
-      clearTimeout(timer);
-      resolve({ code, signal, stdout, stderr });
-    });
+  const pool = new DshAcpPool({
+    dshBin: process.execPath,
+    dshArgs: [mockAcpScript],
+    maxConcurrency: 2,
+    resolveCwd: (c) => c || tmpDir,
+    resolveTimeoutMs: () => 10_000,
+    truncate: (s) => s,
   });
-}
 
-function createDshPool(mockDsh, tmpDir, options = {}) {
-  return new DshAcpPool({
+  try {
+    // 1. Two concurrent calls should run in parallel on two separate workers
+    const t0 = Date.now();
+    const [r1, r2] = await Promise.all([
+      pool.runPrompt({ prompt: "job-A", cwd: tmpDir }),
+      pool.runPrompt({ prompt: "job-B", cwd: tmpDir }),
+    ]);
+    const elapsed = Date.now() - t0;
+    assert.notEqual(r1.workerId, r2.workerId);
+    // Both prompts must have been in flight before either replied; the mock
+    // only sets overlap=true when the second prompt arrives while the first is
+    // still pending. This is a strict concurrency assertion, not a timing flake.
+    assert.match(r1.response, /overlap=true/, "first concurrent turn was not overlapping");
+    assert.match(r2.response, /overlap=true/, "second concurrent turn was not overlapping");
+    assert.ok(elapsed < 1500, `Expected parallel execution (<1500ms), took ${elapsed}ms`);
+
+    // 2. Follow-up turn with sessionId routes back to the owning worker
+    const follow = await pool.runPrompt({ prompt: "followup", cwd: tmpDir, sessionId: r1.sessionId });
+    assert.equal(follow.workerId, r1.workerId);
+    assert.equal(follow.sessionId, r1.sessionId);
+
+    // 3. Even under allow_all, scopeConfig blocks forbidden .env.local edit
+    const scopeConfig = resolveScopeConfig({ allowedPaths: ["src/"] });
+    const blocked = await pool.runPrompt(
+      { prompt: "TRY_FORBIDDEN_WRITE", cwd: tmpDir, permissionPolicy: "allow_all" },
+      { scopeConfig }
+    );
+    assert.equal(blocked.deniedActions.length, 1);
+    assert.match(blocked.deniedActions[0].reason, /Blocked by scope policy/);
+    assert.match(blocked.response, /deny-1/);
+
+    // 4. Close session unbinds from pool stats
+    const closed = await pool.closeSession(r1.sessionId);
+    assert.equal(closed.closed, true);
+    assert.equal(pool.getPoolStats().activeWorkers, 2);
+
+    // Sanity check helper
+    assert.equal(isReadOnlyToolCall({ kind: "read", title: "view_file" }), true);
+    assert.equal(isReadOnlyToolCall({ kind: "edit", title: "edit_file" }), false);
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("DshAcpPool binds sessionId before prompt failure, returns resumable sessionId, and reaps stale bound workers", async () => {
+  const tmpDir = makeTempDir("trihelm-v141-pool-");
+  const mockDsh = path.join(tmpDir, "mock-dsh.mjs");
+  fs.writeFileSync(
+    mockDsh,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+let seq = 0;
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "mock-dsh" } } }) + "\\n");
+  } else if (msg.method === "session/new") {
+    seq += 1;
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-" + seq, configOptions: [] } }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    const text = msg.params?.prompt?.[0]?.text || "";
+    if (text.includes("FAIL_TURN")) {
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "simulated prompt failure" } }) + "\\n");
+      return;
+    }
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "RESUMED:" + msg.params.sessionId } } }
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+  }
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(mockDsh, 0o755);
+
+  const pool = new DshAcpPool({
     dshBin: mockDsh,
     dshArgs: [],
     maxConcurrency: 2,
     idleTimeoutMs: 10_000,
     boundSessionIdleTimeoutMs: 20_000,
-    resolveCwd: (cwd) => cwd || tmpDir,
-    resolveTimeoutMs: (args, isAsync) =>
-      Number(args?.timeoutMs) > 0 ? Number(args.timeoutMs) : isAsync ? 20_000 : 10_000,
+    resolveCwd: (c) => c || tmpDir,
+    resolveTimeoutMs: () => 10_000,
     truncate: (s) => s,
-    log: () => {},
-    ...options,
-  });
-}
-
-function startMcpServer(env) {
-  const child = spawn(process.execPath, [SERVER_ENTRY], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, ...env },
-  });
-  child.stderr.resume();
-
-  const pending = new Map();
-  let nextId = 1;
-  const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
-  rl.on("line", (line) => {
-    if (!line.trim()) return;
-    let msg;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      return;
-    }
-    if (msg.id === undefined || !pending.has(msg.id)) return;
-    const entry = pending.get(msg.id);
-    pending.delete(msg.id);
-    entry.resolve(msg);
   });
 
-  child.on("exit", () => {
-    for (const entry of pending.values()) {
-      entry.reject(new Error("MCP server exited before replying"));
-    }
-    pending.clear();
-  });
+  try {
+    let capturedSessionId = null;
+    await assert.rejects(
+      async () => {
+        await pool.runPrompt({ prompt: "FAIL_TURN", cwd: tmpDir });
+      },
+      (err) => {
+        assert.match(err.message, /simulated prompt failure/);
+        assert.equal(err.sessionId, "sess-1");
+        assert.equal(err.workerId, "dsh-1");
+        capturedSessionId = err.sessionId;
+        return true;
+      }
+    );
 
-  const call = (method, params = {}, timeoutMs = 15_000) => {
-    const id = nextId++;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new Error(`MCP call '${method}' timed out`));
-      }, timeoutMs);
-      pending.set(id, {
-        resolve: (msg) => {
-          clearTimeout(timer);
-          resolve(msg);
-        },
-        reject: (err) => {
-          clearTimeout(timer);
-          reject(err);
-        },
-      });
-      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    assert.equal(pool.getPoolStats().boundSessions, 1, "session should remain bound after prompt error");
+
+    // Resume on the same sessionId and verify it routes to the same live worker
+    const resumed = await pool.runPrompt({
+      prompt: "CONTINUE",
+      cwd: tmpDir,
+      sessionId: capturedSessionId,
     });
-  };
+    assert.equal(resumed.workerId, "dsh-1");
+    assert.equal(resumed.response, "RESUMED:sess-1");
 
-  const close = async () => {
-    try {
-      child.stdin.end();
-    } catch {}
-    const exited = new Promise((resolve) => child.once("exit", resolve));
-    try {
-      child.kill("SIGTERM");
-    } catch {}
-    const done = await Promise.race([exited.then(() => true), delay(1_500).then(() => false)]);
-    if (!done) {
-      try {
-        child.kill("SIGKILL");
-      } catch {}
-    }
-  };
+    // Simulate long idle past boundSessionIdleTimeoutMs -> stale bound session should be reaped
+    const futureNow = Date.now() + 25_000;
+    pool.reapIdleWorkers(futureNow);
+    assert.equal(pool.getPoolStats().boundSessions, 0, "stale bound session should be cleared after idle TTL");
+    assert.equal(pool.getPoolStats().runningWorkers, 0, "stale worker process should be disposed");
 
-  return { child, call, close };
-}
+    // Regression: unconfirmed expired sessionId rejected by worker must NOT be bound or reported resumable
+    const slot = pool.slots.values().next().value || pool.createSlot();
+    await slot.client.ensureStarted();
+    const origReq = slot.client.request.bind(slot.client);
+    slot.client.request = async (method, params, timeoutMs, signal) => {
+      if (method === "session/prompt" && params?.sessionId === "expired-999") {
+        throw new Error("dsh ACP error (-32001): unknown session 'expired-999'");
+      }
+      return origReq(method, params, timeoutMs, signal);
+    };
+    await assert.rejects(
+      async () => {
+        await pool.runPrompt({ prompt: "CONTINUE", cwd: tmpDir, sessionId: "expired-999" });
+      },
+      (err) => {
+        assert.match(err.message, /unknown session/i);
+        assert.equal(err.sessionId, undefined, "expired unknown session must not be advertised as resumable");
+        return true;
+      }
+    );
+    assert.equal(pool.getPoolStats().boundSessions, 0, "expired session must not stay bound");
+    slot.client.request = origReq;
+
+    // Regression: dispose() must immediately reject and clear pending RPCs
+    const pendingRpc = slot.client.request("session/close", { sessionId: "s-hang" }, 5000);
+    assert.equal(slot.client.pending.size, 1);
+    slot.client.dispose();
+    assert.equal(slot.client.pending.size, 0, "dispose() must clear pending RPCs immediately");
+    await assert.rejects(pendingRpc, /disposed/i);
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 
 test("normalizeConcurrency defaults, strict rejection, and runtime clamping/truncation", () => {
   // Defaults for absent runtime/installer values.
@@ -516,7 +341,6 @@ test("normalizeConcurrency defaults, strict rejection, and runtime clamping/trun
   assert.equal(normalizeConcurrency("NaN"), 3);
   assert.equal(normalizeConcurrency(2.5, { min: 1, max: 2 }), 2);
 });
-
 test("DshAcpClient handles synthetic stdin/stdout/readline EPIPE without crashing", async () => {
   const tmpDir = makeTempDir("trihelm-v16-dsh-epipe-");
   const mockDsh = writeMockDsh(tmpDir);
@@ -584,7 +408,6 @@ test("DshAcpClient handles synthetic stdin/stdout/readline EPIPE without crashin
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("DshAcpPool dispose rejects queued waiters immediately and does not revive slots", async () => {
   const tmpDir = makeTempDir("trihelm-v16-dsh-dispose-");
   const mockDsh = writeMockDsh(tmpDir, { promptDelay: 5_000, name: "mock-dsh-slow" });
@@ -624,7 +447,6 @@ test("DshAcpPool dispose rejects queued waiters immediately and does not revive 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("DshAcpPool serializes concurrent unbound resumes and preserves single-owner handoff", async () => {
   const tmpDir = makeTempDir("trihelm-v16-dsh-affinity-");
   const mockDsh = writeMockDsh(tmpDir, { promptDelay: 200, name: "mock-dsh-affinity" });
@@ -683,180 +505,6 @@ test("DshAcpPool serializes concurrent unbound resumes and preserves single-owne
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
-test("zcode-protocol.mjs exposes pure helpers and zcode-pool.mjs re-exports them", () => {
-  const pureFunctions = [
-    "isInvalidSessionError",
-    "extractSnapshotMode",
-    "extractSnapshotWorkspacePath",
-    "resolveZcodeModelOption",
-    "canonicalWorkspacePath",
-    "assertWorkspaceMatches",
-    "errorDetailText",
-    "toAssistantError",
-    "normalizeUsage",
-    "normalizeCompletionReason",
-    "pickTextPart",
-    "extractMessageArray",
-    "messageIdOf",
-    "evaluateZcodePermission",
-  ];
-  for (const name of pureFunctions) {
-    assert.equal(typeof zcodeProtocol[name], "function", `${name} must be a pure function`);
-    assert.equal(zcodePoolModule[name], zcodeProtocol[name], `${name} must be re-exported`);
-  }
-
-  assert.deepEqual(zcodeProtocol.ZCODE_READ_ONLY_ALLOWLIST, [
-    "Read",
-    "Glob",
-    "Grep",
-    "TodoRead",
-  ]);
-  assert.ok(zcodeProtocol.ZCODE_MUTATING_DENYLIST.includes("Bash"));
-  assert.equal(
-    zcodePoolModule.ZCODE_MUTATING_DENYLIST,
-    zcodeProtocol.ZCODE_MUTATING_DENYLIST
-  );
-  assert.equal(
-    zcodePoolModule.ZCODE_READ_ONLY_ALLOWLIST,
-    zcodeProtocol.ZCODE_READ_ONLY_ALLOWLIST
-  );
-
-  assert.equal(
-    zcodeProtocol.extractSnapshotMode({ settings: { mode: { current: "build" } } }),
-    "build"
-  );
-  assert.equal(
-    zcodeProtocol.extractSnapshotWorkspacePath({
-      session: { workspace: { workspacePath: "/tmp/workspace" } },
-    }),
-    "/tmp/workspace"
-  );
-  const invalid = Object.assign(new Error("unknown session 's-1'"), { code: -32004 });
-  assert.equal(zcodeProtocol.isInvalidSessionError(invalid), true);
-  const transient = Object.assign(new Error("runtime not ready"), {
-    code: -32004,
-    data: { code: "runtimeNotReady" },
-  });
-  assert.equal(zcodeProtocol.isInvalidSessionError(transient), false);
-
-  const resolved = zcodeProtocol.resolveZcodeModelOption(
-    [{ ref: { providerId: "group", modelId: "glm" }, label: "GLM" }],
-    "group",
-    "glm",
-    null,
-    null
-  );
-  assert.equal(resolved.value, "group/glm");
-  assert.equal(resolved.needsSwitch, true);
-
-  const allowed = zcodeProtocol.evaluateZcodePermission(
-    { sessionId: "s-1", toolName: "Read", input: {} },
-    {
-      sessionId: "s-1",
-      turnActive: true,
-      permissionPolicy: "read_only",
-      scopeConfig: null,
-      cwd: "/tmp",
-    }
-  );
-  assert.equal(allowed.allow, true);
-
-  const denied = zcodeProtocol.evaluateZcodePermission(
-    { sessionId: "s-1", toolName: "Write", input: {} },
-    {
-      sessionId: "s-1",
-      turnActive: true,
-      permissionPolicy: "read_only",
-      scopeConfig: null,
-      cwd: "/tmp",
-    }
-  );
-  assert.equal(denied.allow, false);
-  assert.match(denied.reason, /read_only/);
-  assert.equal(denied.deniedAction.toolName, "Write");
-
-  assert.equal(typeof zcodePoolModule.ZcodeAppServerClient, "function");
-  assert.equal(typeof zcodePoolModule.ZcodeAppServerPool, "function");
-});
-
-test("orchestrator_status probes DSH and ZCode concurrently and isolates failures", async () => {
-  const tmpDir = makeTempDir("trihelm-v16-status-");
-  const slowDsh = writeMockDsh(tmpDir, { initialDelay: 600, name: "slow-dsh" });
-  const slowZcode = writeMockZcode(tmpDir, { capsDelay: 600, name: "slow-zcode" });
-  const absentCodex = path.join(tmpDir, "no-codex-here");
-  const server = startMcpServer({
-    DSH_BIN: slowDsh,
-    ZCODE_BIN: slowZcode,
-    CODEX_BIN: absentCodex,
-    ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "",
-    ZCODE_DEFAULT_MODEL: "",
-    ZCODE_DEFAULT_PROVIDER: "",
-    JOBS_DIR: path.join(tmpDir, "jobs"),
-    METRICS_FILE: path.join(tmpDir, "metrics.json"),
-  });
-
-  let badServer = null;
-  try {
-    const init = await server.call("initialize", { protocolVersion: "2025-03-26" });
-    assert.equal(init.result.serverInfo.version, "1.8.0");
-
-    const listed = await server.call("tools/list", {});
-    assert.equal(listed.result.tools.length, 15);
-
-    const started = Date.now();
-    const statusRes = await server.call("tools/call", {
-      name: "orchestrator_status",
-      arguments: {},
-    });
-    const elapsed = Date.now() - started;
-    const status = JSON.parse(statusRes.result.content[0].text);
-
-    assert.equal(status.version, "1.8.0");
-    assert.equal(status.dsh.acpHandshake.ok, true);
-    assert.equal(status.zcode.appServerHandshake.ok, true);
-    assert.equal(status.zcode.appServerHandshake.capabilities.protocolVersion, "mock-status-1");
-    assert.ok(
-      elapsed < 1_100,
-      `DSH and ZCode handshakes must run concurrently (~600ms), took ${elapsed}ms`
-    );
-
-    // Independent failure isolation: a dying DSH handshake must not hide a
-    // healthy ZCode handshake (nor reject the whole status call).
-    const badDsh = path.join(tmpDir, "bad-dsh.sh");
-    fs.writeFileSync(badDsh, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
-    const fastZcode = writeMockZcode(tmpDir, { capsDelay: 150, name: "fast-zcode" });
-    badServer = startMcpServer({
-      DSH_BIN: badDsh,
-      ZCODE_BIN: fastZcode,
-      CODEX_BIN: absentCodex,
-      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "",
-      ZCODE_DEFAULT_MODEL: "",
-      ZCODE_DEFAULT_PROVIDER: "",
-      JOBS_DIR: path.join(tmpDir, "jobs-bad"),
-      METRICS_FILE: path.join(tmpDir, "metrics-bad.json"),
-    });
-
-    const failed = await badServer.call("tools/call", {
-      name: "orchestrator_status",
-      arguments: {},
-    });
-    const failedStatus = JSON.parse(failed.result.content[0].text);
-    assert.equal(failedStatus.version, "1.8.0");
-    assert.equal(failedStatus.dsh.acpHandshake.ok, false);
-    assert.ok(failedStatus.dsh.acpHandshake.error);
-    assert.equal(failedStatus.zcode.appServerHandshake.ok, true);
-  } finally {
-    if (badServer) await badServer.close();
-    await server.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-// ---------------------------------------------------------------------------
-// v1.6.0 Codex Sol review regressions
-// ---------------------------------------------------------------------------
-
 test("WorkerPool keeps a busy session lease through worker exit and never double-owns", async () => {
   const pool = createStubPool(2);
   try {
@@ -898,7 +546,6 @@ test("WorkerPool keeps a busy session lease through worker exit and never double
     pool.dispose();
   }
 });
-
 test("WorkerPool keeps same-session waiters strictly FIFO across owner exit", async () => {
   const pool = createStubPool(2);
   try {
@@ -939,7 +586,6 @@ test("WorkerPool keeps same-session waiters strictly FIFO across owner exit", as
     pool.dispose();
   }
 });
-
 test("DshAcpClient disposes a stubborn timed-out worker so late STALE chunks never leak", async () => {
   const tmpDir = makeTempDir("trihelm-v16-dsh-stale-");
   const mockDsh = writeStubbornDsh(tmpDir);
@@ -974,12 +620,11 @@ test("DshAcpClient disposes a stubborn timed-out worker so late STALE chunks nev
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("Immediate dispose after spawning a missing binary never emits an uncaught ENOENT error", async () => {
   const tmpDir = makeTempDir("trihelm-v16-missing-bin-");
   const missing = path.join(tmpDir, "definitely-not-a-real-binary");
-  const dshUrl = pathToFileURL(path.resolve(__dirname, "../lib/dsh-pool.mjs")).href;
-  const zcodeUrl = pathToFileURL(path.resolve(__dirname, "../lib/zcode-pool.mjs")).href;
+  const dshUrl = pathToFileURL(path.resolve(TEST_DIR, "../lib/dsh-pool.mjs")).href;
+  const zcodeUrl = pathToFileURL(path.resolve(TEST_DIR, "../lib/zcode-pool.mjs")).href;
   const script = `
 import { DshAcpClient } from ${JSON.stringify(dshUrl)};
 import { ZcodeAppServerClient } from ${JSON.stringify(zcodeUrl)};
@@ -1049,7 +694,6 @@ process.exitCode = dshRejected && zcodeRejected && uncaught === 0 && unhandled =
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("WorkerPool.closeSession rejects cleanly when dispose wins the waiter handoff", async () => {
   let closeCalls = 0;
   const pool = new WorkerPool({
@@ -1090,81 +734,6 @@ test("WorkerPool.closeSession rejects cleanly when dispose wins the waiter hando
     pool.dispose();
   }
 });
-
-test("ZcodeAppServerClient resolves bundle-compatible configs and strips incompatible ambient env", async () => {
-  const tmpDir = makeTempDir("trihelm-v16-zcode-bundle-");
-  try {
-    const mockZcode = writeMockZcode(tmpDir, { name: "mock-zcode-bundle" });
-    const appRoot = path.join(tmpDir, "ZCode.app");
-    const appConfig = path.join(
-      appRoot,
-      "Contents",
-      "Resources",
-      "config",
-      "provider",
-      "zcode-builtin.json"
-    );
-    fs.mkdirSync(path.dirname(appConfig), { recursive: true });
-    fs.writeFileSync(appConfig, "{}\n", "utf8");
-
-    // Unrelated binary: an inherited ZCode.app config must be deleted.
-    const unrelated = new zcodePoolModule.ZcodeAppServerClient({
-      zcodeBin: mockZcode,
-      resolveCwd: (cwd) => cwd || tmpDir,
-      resolveTimeoutMs: () => 5_000,
-      truncate: (s) => s,
-      log: () => {},
-      env: { ...process.env, ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: appConfig },
-    });
-    try {
-      const caps = await unrelated.ensureStarted();
-      assert.equal(caps.builtinConfigEnv, null);
-      assert.equal(unrelated.zcodeBuiltinConfig, null);
-    } finally {
-      unrelated.dispose();
-    }
-
-    // Compatible explicit override: a bundle binary inside the same app root
-    // keeps the explicit config (and forwards it to the child process).
-    const bundleBin = path.join(appRoot, "Contents", "Resources", "glm", "zcode.mjs");
-    fs.mkdirSync(path.dirname(bundleBin), { recursive: true });
-    fs.copyFileSync(mockZcode, bundleBin);
-    fs.chmodSync(bundleBin, 0o755);
-
-    const compatible = new zcodePoolModule.ZcodeAppServerClient({
-      zcodeBin: bundleBin,
-      zcodeBuiltinConfig: appConfig,
-      resolveCwd: (cwd) => cwd || tmpDir,
-      resolveTimeoutMs: () => 5_000,
-      truncate: (s) => s,
-      log: () => {},
-      env: {
-        ...process.env,
-        // A different ambient bundle config must lose to the compatible
-        // explicit override for this binary.
-        ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: path.join(
-          tmpDir,
-          "Other.app",
-          "Contents",
-          "Resources",
-          "config",
-          "provider",
-          "zcode-builtin.json"
-        ),
-      },
-    });
-    try {
-      const caps = await compatible.ensureStarted();
-      assert.equal(caps.builtinConfigEnv, appConfig);
-      assert.equal(compatible.zcodeBuiltinConfig, appConfig);
-    } finally {
-      compatible.dispose();
-    }
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
 test("normalizeConcurrency clamps defaults and rejects non-primitive types cleanly", () => {
   // Defaults are clamped through [min, max] exactly like explicit values.
   assert.equal(normalizeConcurrency(undefined, { min: 4, max: 6 }), 4);
@@ -1201,21 +770,15 @@ test("normalizeConcurrency clamps defaults and rejects non-primitive types clean
     );
   }
 });
-
 test("orchestrate-review skill uses configured concurrency for the busy-pool threshold", () => {
   const skillPath = path.resolve(
-    __dirname,
+    TEST_DIR,
     "../../skills/orchestrate-review/SKILL.md"
   );
   const skill = fs.readFileSync(skillPath, "utf8");
   assert.match(skill, /busyWorkers >= maxConcurrency/);
   assert.doesNotMatch(skill, /3 个 worker 全在忙/);
 });
-
-// ---------------------------------------------------------------------------
-// v1.6.0 Codex Sol Pass-2 regressions
-// ---------------------------------------------------------------------------
-
 test("WorkerPool keeps an independent active lease through bindSession, invalidateSession, and worker exit", async () => {
   let alive = true;
   let finishTurn;
@@ -1303,7 +866,6 @@ test("WorkerPool keeps an independent active lease through bindSession, invalida
     pool.dispose();
   }
 });
-
 test("WorkerPool hands a dead worker's queued same-session turn an unconfirmed session", async () => {
   let alive = true;
   let finishFirst;
@@ -1377,7 +939,6 @@ test("WorkerPool hands a dead worker's queued same-session turn an unconfirmed s
     pool.dispose();
   }
 });
-
 test("DshAcpClient denies session/request_permission during the cancel grace period", async () => {
   const tmpDir = makeTempDir("trihelm-v16-dsh-permission-grace-");
   const resultFile = path.join(tmpDir, "permission-result.json");
@@ -1427,7 +988,6 @@ test("DshAcpClient denies session/request_permission during the cancel grace per
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("DshAcpClient SIGKILLs a child that ignores SIGTERM after killGraceMs", async () => {
   const tmpDir = makeTempDir("trihelm-v16-dsh-sigkill-");
   const mockDsh = writeSigtermTrappingDsh(tmpDir);
@@ -1490,5 +1050,75 @@ test("DshAcpClient SIGKILLs a child that ignores SIGTERM after killGraceMs", asy
     }
     client.dispose();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("DSH backend-reported cancelled stopReason surfaces a typed AbortError", async () => {
+  const tmp = makeTempDir("trihelm-v17-dsh-cancel-");
+  try {
+    const mockDsh = writeMockDsh(tmp, { cancelMarker: "BACKEND_CANCEL" });
+    const pool = createDshPoolForTest(mockDsh, tmp);
+    try {
+      let caught = null;
+      try {
+        await pool.runPrompt({ prompt: "BACKEND_CANCEL", cwd: tmp, timeoutMs: 5_000 });
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught, "a cancelled stopReason must not resolve as a clean run");
+      assert.equal(caught.name, "AbortError");
+      assert.equal(caught.stopReason, "cancelled");
+      assert.ok(caught.sessionId, "sessionId must be preserved for resumability");
+      assert.ok(caught.workerId);
+
+      const follow = await pool.runPrompt({ prompt: "after cancel", cwd: tmp, timeoutMs: 5_000 });
+      assert.match(follow.response, /ECHO:after cancel/);
+    } finally {
+      pool.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+test("DSH denies a permission request arriving right after prompt settlement", async () => {
+  const tmp = makeTempDir("trihelm-v17-dsh-settled-permission-");
+  const resultFile = path.join(tmp, "permission-result.json");
+  try {
+    const mockDsh = writeSettledPermissionDsh(tmp, resultFile);
+    const pool = createDshPoolForTest(mockDsh, tmp);
+    try {
+      const result = await pool.runPrompt({
+        prompt: "SETTLED_PERMISSION",
+        cwd: tmp,
+        timeoutMs: 5_000,
+        permissionPolicy: "allow_all",
+      });
+      assert.equal(result.stopReason, "end_turn");
+
+      let parsed = null;
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(resultFile)) {
+          parsed = JSON.parse(fs.readFileSync(resultFile, "utf8"));
+          break;
+        }
+        await delay(20);
+      }
+
+      assert.ok(parsed, "the client must answer the post-settlement permission request");
+      assert.equal(parsed.outcome.outcome, "selected");
+      assert.equal(
+        parsed.outcome.optionId,
+        "deny-1",
+        "prompt settlement must revoke allow_all synchronously"
+      );
+      assert.notEqual(parsed.outcome.optionId, "allow-1");
+      assert.equal(result.deniedActions.length, 1);
+      assert.match(result.deniedActions[0].reason, /cancelled or timed out/i);
+    } finally {
+      pool.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -1,26 +1,20 @@
+// ZCode app-server pool, protocol helpers, permission mediation, session
+// correlation, and the mock ZCode fixture contract.
+
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 
-import { classifyBackendError, formatMcpErrorText, inferBackendFromTool } from "../lib/errors.mjs";
-import { compactDshToolCalls, compactToolCalls } from "../lib/output.mjs";
 import {
   resolveZcodeBin,
   resolveZcodeBuiltinConfig,
   resolveZcodeSpawnSpec,
 } from "../lib/paths.mjs";
-import {
-  evaluatePathsAgainstScope,
-  normalizeRelPath,
-  resolveScopeConfig,
-} from "../lib/scope.mjs";
-import { resolveModelKey, TelemetryStore } from "../lib/telemetry.mjs";
-import { prepareVerdictArgs } from "../lib/verdict.mjs";
+import { classifyBackendError } from "../lib/errors.mjs";
+import { resolveScopeConfig } from "../lib/scope.mjs";
 import {
   extractSnapshotMode,
   extractSnapshotWorkspacePath,
@@ -31,42 +25,188 @@ import {
   ZcodeAppServerClient,
   ZcodeAppServerPool,
 } from "../lib/zcode-pool.mjs";
+import * as zcodePoolModule from "../lib/zcode-pool.mjs";
+import * as zcodeProtocol from "../lib/zcode-protocol.mjs";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SERVER_ENTRY = path.resolve(__dirname, "../index.mjs");
-const MOCK_ZCODE = path.resolve(__dirname, "fixtures", "mock-zcode-app-server.mjs");
-const EXPECTED_VERSION = JSON.parse(
-  fs.readFileSync(path.resolve(__dirname, "../package.json"), "utf8")
-).version;
+import {
+  MOCK_ZCODE,
+  createZcodePool,
+  delay,
+  makeTempDir,
+  writeMockZcode,
+} from "./helpers.mjs";
 
-function makeTempDir(prefix) {
-  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
+const createPool = createZcodePool;
+const createZcodePoolForTest = createZcodePool;
 
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+test("zcode-protocol.mjs exposes pure helpers and zcode-pool.mjs re-exports them", () => {
+  const pureFunctions = [
+    "isInvalidSessionError",
+    "extractSnapshotMode",
+    "extractSnapshotWorkspacePath",
+    "resolveZcodeModelOption",
+    "canonicalWorkspacePath",
+    "assertWorkspaceMatches",
+    "errorDetailText",
+    "toAssistantError",
+    "normalizeUsage",
+    "normalizeCompletionReason",
+    "pickTextPart",
+    "extractMessageArray",
+    "messageIdOf",
+    "evaluateZcodePermission",
+  ];
+  for (const name of pureFunctions) {
+    assert.equal(typeof zcodeProtocol[name], "function", `${name} must be a pure function`);
+    assert.equal(zcodePoolModule[name], zcodeProtocol[name], `${name} must be re-exported`);
+  }
 
-function createPool(mockZcode, tmpDir, options = {}) {
-  const { env, ...rest } = options;
-  return new ZcodeAppServerPool({
-    zcodeBin: mockZcode,
-    maxConcurrency: 2,
-    idleTimeoutMs: 10_000,
-    boundSessionIdleTimeoutMs: 20_000,
-    resolveCwd: (cwd) => cwd || tmpDir,
-    resolveTimeoutMs: (args, isAsync) =>
-      Number(args?.timeoutMs) > 0 ? Number(args.timeoutMs) : isAsync ? 20_000 : 10_000,
-    truncate: (s) => s,
-    log: () => {},
-    env: {
-      ...process.env,
-      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "",
-      ...(env || {}),
-    },
-    ...rest,
+  assert.deepEqual(zcodeProtocol.ZCODE_READ_ONLY_ALLOWLIST, [
+    "Read",
+    "Glob",
+    "Grep",
+    "TodoRead",
+  ]);
+  assert.ok(zcodeProtocol.ZCODE_MUTATING_DENYLIST.includes("Bash"));
+  assert.equal(
+    zcodePoolModule.ZCODE_MUTATING_DENYLIST,
+    zcodeProtocol.ZCODE_MUTATING_DENYLIST
+  );
+  assert.equal(
+    zcodePoolModule.ZCODE_READ_ONLY_ALLOWLIST,
+    zcodeProtocol.ZCODE_READ_ONLY_ALLOWLIST
+  );
+
+  assert.equal(
+    zcodeProtocol.extractSnapshotMode({ settings: { mode: { current: "build" } } }),
+    "build"
+  );
+  assert.equal(
+    zcodeProtocol.extractSnapshotWorkspacePath({
+      session: { workspace: { workspacePath: "/tmp/workspace" } },
+    }),
+    "/tmp/workspace"
+  );
+  const invalid = Object.assign(new Error("unknown session 's-1'"), { code: -32004 });
+  assert.equal(zcodeProtocol.isInvalidSessionError(invalid), true);
+  const transient = Object.assign(new Error("runtime not ready"), {
+    code: -32004,
+    data: { code: "runtimeNotReady" },
   });
-}
+  assert.equal(zcodeProtocol.isInvalidSessionError(transient), false);
+
+  const resolved = zcodeProtocol.resolveZcodeModelOption(
+    [{ ref: { providerId: "group", modelId: "glm" }, label: "GLM" }],
+    "group",
+    "glm",
+    null,
+    null
+  );
+  assert.equal(resolved.value, "group/glm");
+  assert.equal(resolved.needsSwitch, true);
+
+  const allowed = zcodeProtocol.evaluateZcodePermission(
+    { sessionId: "s-1", toolName: "Read", input: {} },
+    {
+      sessionId: "s-1",
+      turnActive: true,
+      permissionPolicy: "read_only",
+      scopeConfig: null,
+      cwd: "/tmp",
+    }
+  );
+  assert.equal(allowed.allow, true);
+
+  const denied = zcodeProtocol.evaluateZcodePermission(
+    { sessionId: "s-1", toolName: "Write", input: {} },
+    {
+      sessionId: "s-1",
+      turnActive: true,
+      permissionPolicy: "read_only",
+      scopeConfig: null,
+      cwd: "/tmp",
+    }
+  );
+  assert.equal(denied.allow, false);
+  assert.match(denied.reason, /read_only/);
+  assert.equal(denied.deniedAction.toolName, "Write");
+
+  assert.equal(typeof zcodePoolModule.ZcodeAppServerClient, "function");
+  assert.equal(typeof zcodePoolModule.ZcodeAppServerPool, "function");
+});
+test("ZcodeAppServerClient resolves bundle-compatible configs and strips incompatible ambient env", async () => {
+  const tmpDir = makeTempDir("trihelm-v16-zcode-bundle-");
+  try {
+    const mockZcode = writeMockZcode(tmpDir, { name: "mock-zcode-bundle" });
+    const appRoot = path.join(tmpDir, "ZCode.app");
+    const appConfig = path.join(
+      appRoot,
+      "Contents",
+      "Resources",
+      "config",
+      "provider",
+      "zcode-builtin.json"
+    );
+    fs.mkdirSync(path.dirname(appConfig), { recursive: true });
+    fs.writeFileSync(appConfig, "{}\n", "utf8");
+
+    // Unrelated binary: an inherited ZCode.app config must be deleted.
+    const unrelated = new zcodePoolModule.ZcodeAppServerClient({
+      zcodeBin: mockZcode,
+      resolveCwd: (cwd) => cwd || tmpDir,
+      resolveTimeoutMs: () => 5_000,
+      truncate: (s) => s,
+      log: () => {},
+      env: { ...process.env, ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: appConfig },
+    });
+    try {
+      const caps = await unrelated.ensureStarted();
+      assert.equal(caps.builtinConfigEnv, null);
+      assert.equal(unrelated.zcodeBuiltinConfig, null);
+    } finally {
+      unrelated.dispose();
+    }
+
+    // Compatible explicit override: a bundle binary inside the same app root
+    // keeps the explicit config (and forwards it to the child process).
+    const bundleBin = path.join(appRoot, "Contents", "Resources", "glm", "zcode.mjs");
+    fs.mkdirSync(path.dirname(bundleBin), { recursive: true });
+    fs.copyFileSync(mockZcode, bundleBin);
+    fs.chmodSync(bundleBin, 0o755);
+
+    const compatible = new zcodePoolModule.ZcodeAppServerClient({
+      zcodeBin: bundleBin,
+      zcodeBuiltinConfig: appConfig,
+      resolveCwd: (cwd) => cwd || tmpDir,
+      resolveTimeoutMs: () => 5_000,
+      truncate: (s) => s,
+      log: () => {},
+      env: {
+        ...process.env,
+        // A different ambient bundle config must lose to the compatible
+        // explicit override for this binary.
+        ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: path.join(
+          tmpDir,
+          "Other.app",
+          "Contents",
+          "Resources",
+          "config",
+          "provider",
+          "zcode-builtin.json"
+        ),
+      },
+    });
+    try {
+      const caps = await compatible.ensureStarted();
+      assert.equal(caps.builtinConfigEnv, appConfig);
+      assert.equal(compatible.zcodeBuiltinConfig, appConfig);
+    } finally {
+      compatible.dispose();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 
 test("zcode-pool.mjs exposes ZCode path resolvers and app-server spawn specs", () => {
   const tmp = makeTempDir("trihelm-zcode-resolve-");
@@ -135,7 +275,6 @@ test("zcode-pool.mjs exposes ZCode path resolvers and app-server spawn specs", (
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
-
 test("resolveZcodeModelOption inherits defaults and matches exact, routing-prefixed, folded, and provider-specific models", () => {
   const available = [
     {
@@ -260,7 +399,6 @@ test("resolveZcodeModelOption inherits defaults and matches exact, routing-prefi
   assert.equal(providerOnly.needsSwitch, false);
   assert.match(providerOnly.note, /without a model/i);
 });
-
 test("ZcodeAppServerPool runs parallel workers, preserves session affinity, and forwards builtin config env", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-pool-parallel-");
   try {
@@ -310,7 +448,6 @@ test("ZcodeAppServerPool runs parallel workers, preserves session affinity, and 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZcodeAppServerPool applies resolved model switches and skips unsupported thought levels cleanly", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-switch-");
   const pool = createPool(MOCK_ZCODE, tmpDir);
@@ -352,7 +489,6 @@ test("ZcodeAppServerPool applies resolved model switches and skips unsupported t
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZcodeAppServerPool answers server callbacks and enforces read_only permissions without hanging", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-callbacks-");
   const pool = createPool(MOCK_ZCODE, tmpDir);
@@ -393,7 +529,6 @@ test("ZcodeAppServerPool answers server callbacks and enforces read_only permiss
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZcodeAppServerPool enforces allowedPaths/forbiddenPaths for allow_all permission callbacks", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-scope-");
   const pool = createPool(MOCK_ZCODE, tmpDir);
@@ -433,7 +568,6 @@ test("ZcodeAppServerPool enforces allowedPaths/forbiddenPaths for allow_all perm
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZcodeAppServerPool keeps resumable sessionId/workerId on prompt failure and timeout", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-resume-");
   const pool = createPool(MOCK_ZCODE, tmpDir);
@@ -486,7 +620,6 @@ test("ZcodeAppServerPool keeps resumable sessionId/workerId on prompt failure an
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZcodeAppServerPool clears invalid sessions defensively and dispose() rejects pending RPCs immediately", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-invalid-");
   const pool = createPool(MOCK_ZCODE, tmpDir);
@@ -524,7 +657,6 @@ test("ZcodeAppServerPool clears invalid sessions defensively and dispose() rejec
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZcodeAppServerPool reaps idle/stale workers and serializes closeSession behind a busy slot", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-reap-");
   const pool = createPool(MOCK_ZCODE, tmpDir);
@@ -567,347 +699,6 @@ test("ZcodeAppServerPool reaps idle/stale workers and serializes closeSession be
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
-test("verdict.mjs, errors.mjs, output.mjs, and telemetry.mjs support zcode_run semantics", () => {
-  // verdict: same fresh read-only contract as DSH, with JSON suffix
-  const prep = prepareVerdictArgs("zcode", { prompt: "Review the diff", verdictMode: true });
-  assert.equal(prep.active, true);
-  assert.equal(prep.permissionPolicy, "read_only");
-  assert.match(prep.prompt, /VERIFIER PROTOCOL/);
-  assert.match(prep.prompt, /verdict='ACCEPTED'/);
-  assert.throws(
-    () => prepareVerdictArgs("zcode", { prompt: "x", verdictMode: true, sessionId: "s1" }),
-    /fresh verifier context/
-  );
-  assert.throws(
-    () =>
-      prepareVerdictArgs("zcode", {
-        prompt: "x",
-        verdictMode: true,
-        permissionPolicy: "allow_all",
-      }),
-    /read-only verification/
-  );
-
-  // errors: backend inference, classification, and resumable metadata
-  assert.equal(inferBackendFromTool("zcode_run"), "zcode");
-  assert.equal(inferBackendFromTool("zcode_close"), "zcode");
-  const quota = classifyBackendError("insufficient quota for this account", "zcode_run");
-  assert.equal(quota.backend, "zcode");
-  assert.equal(quota.errorKind, "quota_exhausted");
-  const resumable = new Error("zcode app-server prompt timed out after 150000ms");
-  resumable.sessionId = "zc-sess-1";
-  resumable.workerId = "zcode-1";
-  const info = classifyBackendError(resumable, "zcode_run");
-  assert.equal(info.backend, "zcode");
-  assert.equal(info.sessionId, "zc-sess-1");
-  assert.match(formatMcpErrorText(info), /zc-sess-1/);
-
-  // scope: shared evaluation helper supports both argument orders
-  const evalScope = resolveScopeConfig({
-    allowedPaths: ["src/"],
-    forbiddenPaths: ["secret/"],
-  });
-  assert.equal(evaluatePathsAgainstScope(evalScope, ["src/a.js"]).allowed, true);
-  const scopeViolation = evaluatePathsAgainstScope(evalScope, ["secret/keys.txt"]);
-  assert.equal(scopeViolation.allowed, false);
-  assert.equal(scopeViolation.reason, "forbidden_path");
-  assert.equal(evaluatePathsAgainstScope(["src/a.js"], evalScope).allowed, true);
-
-  // output: compactToolCalls alias + backend-specific spill prefix
-  const jobsDir = makeTempDir("trihelm-zcode-tools-");
-  try {
-    assert.equal(compactToolCalls, compactDshToolCalls);
-    const calls = Array.from({ length: 16 }, (_, i) => ({
-      toolCallId: `t-${i}`,
-      title: `tool ${i}`,
-      kind: "read",
-      status: i === 2 ? "failed" : "completed",
-    }));
-    const compacted = compactToolCalls(calls, {
-      jobsDir,
-      prefix: "zcode-tool-calls",
-    });
-    assert.equal(compacted.toolCallsSummary.total, 16);
-    assert.equal(compacted.toolCallsSummary.failed, 1);
-    assert.ok(compacted.toolCallsLogFile);
-    assert.match(path.basename(compacted.toolCallsLogFile), /^zcode-tool-calls-/);
-  } finally {
-    fs.rmSync(jobsDir, { recursive: true, force: true });
-  }
-
-  // telemetry: provider/model cooldown keys are isolated per backend
-  const metricsDir = makeTempDir("trihelm-zcode-metrics-");
-  const savedModel = process.env.ZCODE_DEFAULT_MODEL;
-  const savedProvider = process.env.ZCODE_DEFAULT_PROVIDER;
-  try {
-    delete process.env.ZCODE_DEFAULT_MODEL;
-    delete process.env.ZCODE_DEFAULT_PROVIDER;
-    const store = new TelemetryStore(path.join(metricsDir, "metrics.json"));
-    const t0 = Date.now();
-    const rate = classifyBackendError("429 too many requests (rate limit exceeded)", "zcode_run");
-    store.recordCall({
-      tool: "zcode_run",
-      args: { provider: "prov-a", model: "glm-5" },
-      ok: false,
-      errorInfo: rate,
-      durationMs: 25,
-      now: t0,
-    });
-    assert.equal(
-      resolveModelKey("zcode_run", { provider: "prov-a", model: "glm-5" }),
-      "zcode:prov-a/glm-5"
-    );
-    assert.equal(
-      store.checkCooldown(
-        "zcode_run",
-        { provider: "prov-a", model: "glm-5" },
-        t0 + 1_000
-      ).blocked,
-      true
-    );
-    assert.equal(
-      store.checkCooldown(
-        "zcode_run",
-        { provider: "prov-b", model: "glm-5" },
-        t0 + 1_000
-      ).blocked,
-      false,
-      "different provider must not share the zcode cooldown key"
-    );
-    assert.equal(
-      store.checkCooldown(
-        "dsh_run",
-        { provider: "prov-a", model: "glm-5" },
-        t0 + 1_000
-      ).blocked,
-      false,
-      "DSH cooldowns must remain isolated from ZCode"
-    );
-
-    store.recordCall({
-      tool: "zcode_run",
-      args: { provider: "prov-a", model: "glm-5" },
-      ok: true,
-      now: t0 + 2_000,
-      result: { parsedVerdict: { verdict: "ACCEPTED" } },
-    });
-    assert.equal(
-      store.checkCooldown(
-        "zcode_run",
-        { provider: "prov-a", model: "glm-5" },
-        t0 + 2_000
-      ).blocked,
-      false,
-      "a successful ZCode run clears the cooldown"
-    );
-
-    // Recovery for a default dispatch whose response reports a different
-    // concrete provider/model must clear the dispatch-key cooldown as well.
-    store.recordCall({
-      tool: "zcode_run",
-      args: {},
-      ok: false,
-      errorInfo: classifyBackendError("429 rate limit exceeded", "zcode_run"),
-      now: t0 + 3_000,
-    });
-    assert.equal(store.checkCooldown("zcode_run", {}, t0 + 3_001).blocked, true);
-    store.recordCall({
-      tool: "zcode_run",
-      args: {},
-      ok: true,
-      now: t0 + 4_000,
-      result: { provider: "custom-router", model: "group/glm" },
-    });
-    assert.equal(
-      store.checkCooldown("zcode_run", {}, t0 + 4_001).blocked,
-      false,
-      "successful default dispatch clears zcode:default-zcode cooldown"
-    );
-    assert.equal(
-      store.checkCooldown(
-        "zcode_run",
-        { provider: "custom-router", model: "group/glm" },
-        t0 + 4_001
-      ).blocked,
-      false,
-      "successful result-reported model key is also cleared"
-    );
-
-    assert.equal(resolveModelKey("zcode_close", {}), "zcode:default-zcode");
-    process.env.ZCODE_DEFAULT_MODEL = "glm-env";
-    process.env.ZCODE_DEFAULT_PROVIDER = "prov-env";
-    assert.equal(resolveModelKey("zcode_run", {}), "zcode:prov-env/glm-env");
-    assert.equal(resolveModelKey("zcode_close", {}), "zcode:prov-env/glm-env");
-  } finally {
-    if (savedModel === undefined) delete process.env.ZCODE_DEFAULT_MODEL;
-    else process.env.ZCODE_DEFAULT_MODEL = savedModel;
-    if (savedProvider === undefined) delete process.env.ZCODE_DEFAULT_PROVIDER;
-    else process.env.ZCODE_DEFAULT_PROVIDER = savedProvider;
-    fs.rmSync(metricsDir, { recursive: true, force: true });
-  }
-});
-
-test("MCP stdio E2E: zcode_run verdict/toolCalls/spill, zcode status handshake, async jobs, and zcode_close", async () => {
-  const tmpDir = makeTempDir("trihelm-zcode-e2e-");
-  const jobsDir = path.join(tmpDir, "jobs");
-  const metricsFile = path.join(tmpDir, "metrics.json");
-  const binDir = path.join(tmpDir, "bin");
-  fs.mkdirSync(binDir, { recursive: true });
-  const mockZcode = path.join(binDir, "zcode-mock.mjs");
-  fs.copyFileSync(MOCK_ZCODE, mockZcode);
-  const builtinConfig = path.join(binDir, "provider", "zcode-builtin.json");
-  fs.mkdirSync(path.dirname(builtinConfig), { recursive: true });
-  fs.writeFileSync(builtinConfig, "{}\n", "utf8");
-
-  const server = spawn(process.execPath, [SERVER_ENTRY], {
-    stdio: ["pipe", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      ZCODE_BIN: mockZcode,
-      ZCODE_MAX_CONCURRENCY: "2",
-      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "",
-      JOBS_DIR: jobsDir,
-      METRICS_FILE: metricsFile,
-    },
-  });
-
-  const pending = new Map();
-  const notifications = [];
-  let nextId = 1;
-  const rl = readline.createInterface({ input: server.stdout, crlfDelay: Infinity });
-  rl.on("line", (line) => {
-    if (!line.trim()) return;
-    const msg = JSON.parse(line);
-    if (msg.id !== undefined && pending.has(msg.id)) {
-      const resolve = pending.get(msg.id);
-      pending.delete(msg.id);
-      resolve(msg);
-    } else if (msg.method) {
-      notifications.push(msg);
-    }
-  });
-
-  const call = (method, params) =>
-    new Promise((resolve) => {
-      const id = nextId++;
-      pending.set(id, resolve);
-      server.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-    });
-
-  try {
-    const init = await call("initialize", { protocolVersion: "2025-03-26" });
-    assert.equal(init.result.serverInfo.version, EXPECTED_VERSION);
-    assert.equal(EXPECTED_VERSION, "1.8.0");
-
-    const listed = await call("tools/list", {});
-    const toolNames = listed.result.tools.map((tool) => tool.name);
-    assert.equal(toolNames.length, 15);
-    for (const expected of [
-      "zcode_run",
-      "zcode_close",
-      "dsh_run",
-      "dsh_close",
-      "codex_run",
-      "orchestrator_status",
-    ]) {
-      assert.ok(toolNames.includes(expected), `Missing tool ${expected}`);
-    }
-
-    const statusRes = await call("tools/call", {
-      name: "orchestrator_status",
-      arguments: {},
-    });
-    const status = JSON.parse(statusRes.result.content[0].text);
-    assert.equal(status.version, "1.8.0");
-    assert.equal(status.zcode.bin, mockZcode);
-    assert.equal(status.zcode.exists, true);
-    assert.equal(status.zcode.builtinConfig, builtinConfig);
-    assert.equal(status.zcode.builtinConfigExists, true);
-    assert.equal(status.zcode.appServerHandshake.ok, true);
-    assert.equal(status.zcode.appServerHandshake.capabilities.builtinConfigEnv, builtinConfig);
-    assert.equal(status.zcode.appServerHandshake.capabilities.protocolVersion, "0.18.0");
-    assert.equal(status.zcode.pool.maxConcurrency, 2);
-
-    const runRes = await call("tools/call", {
-      name: "zcode_run",
-      arguments: {
-        prompt: "HUGE_BAD_VERDICT",
-        cwd: tmpDir,
-        verdictMode: true,
-        taskId: "task-zcode-verdict",
-        timeoutMs: 20_000,
-      },
-      _meta: { progressToken: "zcode-tok" },
-    });
-    assert.notEqual(runRes.result.isError, true);
-    const run = JSON.parse(runRes.result.content[0].text);
-    assert.equal(run.backend, "zcode-app-server");
-    assert.equal(run.verdictMode, true);
-    assert.equal(run.parsedVerdict.verdict, "REJECTED");
-    assert.equal(run.parsedVerdict.originalVerdict, "ACCEPTED");
-    assert.match(run.verdictConsistencyWarning, /downgraded to REJECTED/);
-    assert.equal(run.toolCallsSummary.total, 16);
-    assert.equal(run.toolCallsSummary.failed, 1);
-    assert.equal(run.toolCalls.length, 5);
-    assert.ok(run.toolCallsLogFile && fs.existsSync(run.toolCallsLogFile));
-    assert.equal(run.outputTruncated, true);
-    assert.ok(run.outputTotalChars > 130_000);
-    assert.ok(run.outputFile && fs.existsSync(run.outputFile));
-    assert.match(fs.readFileSync(run.outputFile, "utf8"), /TAIL_SENTINEL_130K/);
-    assert.match(run.response, /Edit/);
-    assert.match(run.response, /NotebookEdit/);
-    assert.equal(typeof run.sessionId, "string");
-    assert.equal(run.usage.input_tokens, 100);
-    assert.equal(run.usage.cached_input_tokens, 20);
-    assert.equal(run.usage.output_tokens, 50);
-    assert.equal(run.cost, 0.42);
-    assert.equal(run.model, "glm-5");
-    assert.equal(run.provider, "zcode");
-    assert.equal(run.taskSummary.taskId, "task-zcode-verdict");
-
-    // Verdict mode must reject a resumable sessionId
-    const badVerdict = await call("tools/call", {
-      name: "zcode_run",
-      arguments: {
-        prompt: "x",
-        cwd: tmpDir,
-        verdictMode: true,
-        sessionId: run.sessionId,
-      },
-    });
-    assert.equal(badVerdict.result.isError, true);
-    assert.match(badVerdict.result.content[0].text, /fresh verifier context/);
-
-    // Async path shares the same job manager
-    const asyncRes = await call("tools/call", {
-      name: "zcode_run",
-      arguments: { prompt: "ASYNC_ZCODE", cwd: tmpDir, async: true },
-    });
-    const asyncBody = JSON.parse(asyncRes.result.content[0].text);
-    assert.match(asyncBody.jobId, /^job-/);
-    const polled = await call("tools/call", {
-      name: "job_status",
-      arguments: { jobId: asyncBody.jobId, waitSeconds: 5 },
-    });
-    const polledBody = JSON.parse(polled.result.content[0].text);
-    assert.equal(polledBody.status, "completed");
-    assert.match(polledBody.result.response, /ECHO:ASYNC_ZCODE/);
-
-    const closeRes = await call("tools/call", {
-      name: "zcode_close",
-      arguments: { sessionId: run.sessionId },
-    });
-    const closed = JSON.parse(closeRes.result.content[0].text);
-    assert.equal(closed.closed, true);
-    assert.equal(closed.sessionId, run.sessionId);
-    assert.equal(typeof closed.workerId, "string");
-  } finally {
-    server.kill("SIGTERM");
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
 test("ZcodeAppServerPool uses build for mediated writes and yolo only for unscoped allowSensitiveFiles", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-mode-mediation-");
   const pool = createPool(MOCK_ZCODE, tmpDir);
@@ -946,7 +737,6 @@ test("ZcodeAppServerPool uses build for mediated writes and yolo only for unscop
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZcodeAppServerPool binds permission callbacks to the active turn and scopes reads", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-permission-binding-");
   const pool = createPool(MOCK_ZCODE, tmpDir);
@@ -975,49 +765,6 @@ test("ZcodeAppServerPool binds permission callbacks to the active turn and scope
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
-test("scope.mjs canonicalizes relative, absolute, and symlinked paths against cwd", () => {
-  const tmp = makeTempDir("trihelm-scope-canonical-");
-  try {
-    const workspace = path.join(tmp, "workspace");
-    const outside = path.join(tmp, "outside");
-    fs.mkdirSync(path.join(workspace, "src"), { recursive: true });
-    fs.mkdirSync(outside, { recursive: true });
-    fs.writeFileSync(path.join(workspace, "src", "a.js"), "export const a = 1;\n");
-    fs.symlinkSync(outside, path.join(workspace, "link-out"), "dir");
-    const workspaceLink = path.join(tmp, "workspace-link");
-    fs.symlinkSync(workspace, workspaceLink, "dir");
-
-    assert.equal(normalizeRelPath("src/a.js", workspace), "src/a.js");
-    assert.equal(
-      normalizeRelPath(path.join(workspace, "src", "a.js"), workspace),
-      "src/a.js"
-    );
-    assert.equal(
-      normalizeRelPath(path.join(workspace, "src", "new.js"), workspaceLink),
-      "src/new.js"
-    );
-    assert.match(normalizeRelPath("../outside/escaped.js", workspace), /^\.\.\//);
-
-    // New files below a symlinked parent must canonicalize to the real target,
-    // not remain lexically inside the workspace.
-    const symlinkedTarget = normalizeRelPath("link-out/new.js", workspace);
-    assert.match(symlinkedTarget, /^\.\.\//);
-
-    const scope = resolveScopeConfig({ allowedPaths: ["src/"] });
-    assert.equal(evaluatePathsAgainstScope(scope, ["src/a.js"], workspace).allowed, true);
-    assert.equal(evaluatePathsAgainstScope(scope, ["src/new.js"], workspace).allowed, true);
-    const escaped = evaluatePathsAgainstScope(scope, ["link-out/new.js"], workspace);
-    assert.equal(escaped.allowed, false);
-    assert.equal(escaped.reason, "outside_workspace");
-    const relativeEscape = evaluatePathsAgainstScope(scope, ["../outside/x.js"], workspace);
-    assert.equal(relativeEscape.allowed, false);
-    assert.equal(relativeEscape.reason, "outside_workspace");
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
-});
-
 test("ZCode snapshot parsing, workspace validation, and restrictive setMode failures are enforced", async () => {
   assert.equal(
     extractSnapshotMode({ settings: { mode: { current: "build" } } }),
@@ -1107,7 +854,6 @@ test("ZCode snapshot parsing, workspace validation, and restrictive setMode fail
     fs.rmSync(otherDir, { recursive: true, force: true });
   }
 });
-
 test("ZcodeAppServerPool serializes concurrent unbound session resumes on one worker", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-unbound-race-");
   const pool = createPool(MOCK_ZCODE, tmpDir);
@@ -1127,7 +873,6 @@ test("ZcodeAppServerPool serializes concurrent unbound session resumes on one wo
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZCode turn correlation rejects stale revisions/turnIds and tainted timeouts cannot leak SLOW_DONE", async () => {
   const client = new ZcodeAppServerClient({
     zcodeBin: MOCK_ZCODE,
@@ -1209,7 +954,6 @@ test("ZCode turn correlation rejects stale revisions/turnIds and tainted timeout
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZcodeAppServerPool dispose rejects queued waiters and does not revive slots", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-dispose-queue-");
   const pool = createPool(MOCK_ZCODE, tmpDir, { maxConcurrency: 1 });
@@ -1237,7 +981,6 @@ test("ZcodeAppServerPool dispose rejects queued waiters and does not revive slot
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZCode worker stdin write errors reject RPCs and late EPIPE never crashes the parent", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-epipe-");
   const pool = createPool(MOCK_ZCODE, tmpDir, { maxConcurrency: 1 });
@@ -1276,7 +1019,6 @@ test("ZCode worker stdin write errors reject RPCs and late EPIPE never crashes t
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZCode decodes real session/event envelopes, filters pre-turn history, and normalizes structured errors/tokens", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-events-");
   const pool = createPool(MOCK_ZCODE, tmpDir);
@@ -1323,7 +1065,6 @@ test("ZCode decodes real session/event envelopes, filters pre-turn history, and 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZCode switches back to the initial model on the same session", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-model-roundtrip-");
   const pool = createPool(MOCK_ZCODE, tmpDir);
@@ -1348,7 +1089,6 @@ test("ZCode switches back to the initial model on the same session", async () =>
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("isInvalidSessionError distinguishes transient runtimeNotReady from definitive missing sessions", () => {
   const transient = new Error("zcode app-server error (-32004): runtime not ready");
   transient.code = -32004;
@@ -1363,7 +1103,6 @@ test("isInvalidSessionError distinguishes transient runtimeNotReady from definit
   assert.equal(isInvalidSessionError(missing), true);
   assert.equal(isInvalidSessionError(new Error("session expired")), true);
 });
-
 test("ZcodeAppServerPool validates fractional concurrency and keeps slot counts integral", () => {
   const tmpDir = makeTempDir("trihelm-zcode-concurrency-");
   const pool = new ZcodeAppServerPool({
@@ -1382,7 +1121,6 @@ test("ZcodeAppServerPool validates fractional concurrency and keeps slot counts 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("mock ZCode fixture rejects jsonrpc fields and validates callback response shapes", async () => {
   const child = spawn(process.execPath, [MOCK_ZCODE], {
     stdio: ["pipe", "pipe", "pipe"],
@@ -1520,7 +1258,6 @@ test("mock ZCode fixture rejects jsonrpc fields and validates callback response 
     child.kill("SIGTERM");
   }
 });
-
 test("a cleanly confirmed session/stop preserves the worker and its session affinity", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-clean-stop-");
   const pool = createPool(MOCK_ZCODE, tmpDir);
@@ -1550,7 +1287,6 @@ test("a cleanly confirmed session/stop preserves the worker and its session affi
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZCode synthetic stdout/readline EPIPE errors are handled without crashing", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-synthetic-epipe-");
   const pool = createPool(MOCK_ZCODE, tmpDir, { maxConcurrency: 1 });
@@ -1576,7 +1312,6 @@ test("ZCode synthetic stdout/readline EPIPE errors are handled without crashing"
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZCode buffers pre-ack state.updated and never resolves runPrompt before session/send is accepted", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-preack-buffer-");
   const pool = createPool(MOCK_ZCODE, tmpDir, { maxConcurrency: 1 });
@@ -1593,7 +1328,6 @@ test("ZCode buffers pre-ack state.updated and never resolves runPrompt before se
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZCode waiter handoff restores session ownership before resolving a third acquireSlot", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-waiter-owner-");
   const pool = createPool(MOCK_ZCODE, tmpDir, { maxConcurrency: 2 });
@@ -1632,7 +1366,6 @@ test("ZCode waiter handoff restores session ownership before resolving a third a
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZCode reloads a cached allow_all session with the read_only allowlist on session/resume", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-policy-reload-");
   const pool = createPool(MOCK_ZCODE, tmpDir, { maxConcurrency: 1 });
@@ -1666,7 +1399,6 @@ test("ZCode reloads a cached allow_all session with the read_only allowlist on s
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
-
 test("ZCode reads back session mode when setMode omits it before a restrictive turn", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-mode-readback-");
   const pool = createPool(MOCK_ZCODE, tmpDir, { maxConcurrency: 1 });
@@ -1711,21 +1443,28 @@ test("ZCode reads back session mode when setMode omits it before a restrictive t
   }
 });
 
-test("scope.mjs resolves dangling symlinks and flags outside-workspace escapes", () => {
-  const tmp = makeTempDir("trihelm-scope-dangling-");
+test("ZCode backend-reported prompt_stopped surfaces a typed AbortError", async () => {
+  const tmp = makeTempDir("trihelm-v17-zcode-stop-");
   try {
-    const workspace = path.join(tmp, "workspace");
-    fs.mkdirSync(workspace, { recursive: true });
-    const danglingTarget = path.join(tmp, "outside", "not-created");
-    fs.symlinkSync(danglingTarget, path.join(workspace, "dangling-out"), "dir");
+    const pool = createZcodePoolForTest(MOCK_ZCODE, tmp);
+    try {
+      let caught = null;
+      try {
+        await pool.runPrompt({ prompt: "BACKEND_STOP_TURN", cwd: tmp, timeoutMs: 5_000 });
+      } catch (err) {
+        caught = err;
+      }
+      assert.ok(caught, "prompt_stopped must not hang until timeout");
+      assert.equal(caught.name, "AbortError");
+      assert.equal(caught.stopReason, "prompt_stopped");
+      assert.ok(caught.sessionId, "sessionId must be preserved for resumability");
+      assert.ok(caught.workerId);
 
-    const rel = normalizeRelPath("dangling-out/new.js", workspace);
-    assert.match(rel, /^\.\.\//);
-
-    const scope = resolveScopeConfig({ allowedPaths: ["src/"] });
-    const result = evaluatePathsAgainstScope(scope, ["dangling-out/new.js"], workspace);
-    assert.equal(result.allowed, false);
-    assert.equal(result.reason, "outside_workspace");
+      const follow = await pool.runPrompt({ prompt: "AFTER_BACKEND_STOP", cwd: tmp });
+      assert.match(follow.response, /ECHO:AFTER_BACKEND_STOP/);
+    } finally {
+      pool.dispose();
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

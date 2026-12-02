@@ -1,0 +1,1880 @@
+// MCP stdio end-to-end coverage: tool surface, async jobs, wait-job, telemetry,
+// routing preferences, DAG sync/async/resume, and ZCode runs.
+
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+import test from "node:test";
+
+import { VALID_TASK_TYPES } from "../lib/telemetry.mjs";
+import {
+  EXPECTED_VERSION,
+  MOCK_ZCODE,
+  SERVER_ENTRY,
+  WAIT_JOB_ENTRY,
+  baseEnv,
+  delay,
+  assertToolList,
+  expectMcpError,
+  initGitRepo,
+  localDateKey,
+  makeTempDir,
+  makeTempGitRepo,
+  readJson,
+  readLog,
+  readMetrics,
+  readPayload,
+  runWaitJob as runWaitJobCli,
+  startMcpServer,
+  writeMockCodex,
+  writeMockDsh,
+  writeMockZcode,
+} from "./helpers.mjs";
+
+const WAIT_JOB_SCRIPT = WAIT_JOB_ENTRY;
+
+function initRepo(dir) {
+  return initGitRepo(dir, { "README.md": "# v1.8 DAG E2E\n" });
+}
+
+test("MCP stdio server exposes the tool surface, validates verdictMode, and forwards notifications/progress", async () => {
+  const { root, repoDir } = makeTempGitRepo({ prefix: "trihelm-mcp-e2e-", files: { "README.md": "# Demo\n", "src/api/orders.js": "export const v = 1;\n" } });
+  const mockDshBin = path.join(root, "mock-dsh.sh");
+  const jobsDir = path.join(root, "jobs");
+
+  fs.writeFileSync(
+    mockDshBin,
+    `#!/bin/sh
+exec "${process.execPath}" -e '
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(o){ process.stdout.write(JSON.stringify(o) + "\\n"); }
+rl.on("line", (l) => {
+  if (!l.trim()) return;
+  const m = JSON.parse(l);
+  if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentInfo: { name: "mock" } } });
+  else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-progress", configOptions: [] } });
+  else if (m.method === "session/prompt") {
+    const sid = m.params.sessionId;
+    const text = (m.params.prompt && m.params.prompt[0] && m.params.prompt[0].text) || "";
+    if (text.includes("SIMULATE_QUOTA_EXHAUSTED")) {
+      send({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "HTTP 429: insufficient_quota - You exceeded your current quota" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "grep_search", kind: "search", status: "running" } } });
+    setTimeout(() => {
+      const verdict = JSON.stringify({ verdict: "ACCEPTED", summary: "All good", commands_run: [], findings: [], unverified: [] });
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: verdict } } } });
+      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }, 120);
+  }
+});
+'
+`,
+    { mode: 0o755 }
+  );
+
+  const server = startMcpServer({ ...process.env, DSH_BIN: mockDshBin, JOBS_DIR: jobsDir });
+  const rpc = server.call;
+  const notifications = server.notifications;
+
+  try {
+    const init = await rpc("initialize", { protocolVersion: "2025-03-26" });
+    assert.equal(init.result.serverInfo.version, EXPECTED_VERSION);
+
+    const listed = await rpc("tools/list", {});
+    assertToolList(listed, ["worktree_create", "worktree_list", "worktree_cleanup", "codex_run", "dsh_run"]);
+
+    // Reject verdictMode with sessionId
+    const badVerdict = await rpc("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "check", cwd: repoDir, verdictMode: true, sessionId: "old-sess" },
+    });
+    assert.equal(badVerdict.result.isError, true);
+    assert.match(badVerdict.result.content[0].text, /fresh verifier context/);
+
+    // Progress notification + parsedVerdict via sync dsh_run
+    const okVerdict = await rpc("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "verify repo", cwd: repoDir, verdictMode: true },
+      _meta: { progressToken: "tok-42" },
+    });
+    assert.notEqual(okVerdict.result.isError, true);
+    const body = JSON.parse(okVerdict.result.content[0].text);
+    assert.equal(body.verdictMode, true);
+    assert.equal(body.parsedVerdict.verdict, "ACCEPTED");
+
+    const progNotices = notifications.filter(
+      (n) => n.method === "notifications/progress" && n.params?.progressToken === "tok-42"
+    );
+    assert.ok(progNotices.length >= 1, "Expected at least one notifications/progress message");
+    assert.equal(progNotices[0].params.progress, 1);
+
+    // Async jobId high entropy check (16 hex chars)
+    const asyncStart = await rpc("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "async verify", cwd: repoDir, verdictMode: true, async: true },
+    });
+    const asyncBody = JSON.parse(asyncStart.result.content[0].text);
+    assert.match(asyncBody.jobId, /^job-[a-z0-9]+-[0-9a-f]{16}$/);
+
+    const polled = await rpc("tools/call", {
+      name: "job_status",
+      arguments: { jobId: asyncBody.jobId, waitSeconds: 5 },
+      _meta: { progressToken: "tok-poll" },
+    });
+    const polledBody = JSON.parse(polled.result.content[0].text);
+    assert.equal(polledBody.status, "completed");
+    assert.equal(polledBody.result.parsedVerdict.verdict, "ACCEPTED");
+
+    // Quota exhaustion detection: sync isError includes structured reportBeforeFallback hint
+    const syncQuota = await rpc("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "SIMULATE_QUOTA_EXHAUSTED", cwd: repoDir },
+    });
+    assert.equal(syncQuota.result.isError, true);
+    assert.match(syncQuota.result.content[0].text, /"errorKind": "quota_exhausted"/);
+    assert.match(syncQuota.result.content[0].text, /"reportBeforeFallback": true/);
+
+    // Quota exhaustion detection: async job_status exposes structured errorInfo
+    const asyncQuotaStart = await rpc("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "SIMULATE_QUOTA_EXHAUSTED", cwd: repoDir, async: true, ignoreCooldown: true },
+    });
+    const asyncQuotaId = JSON.parse(asyncQuotaStart.result.content[0].text).jobId;
+    const asyncQuotaPolled = await rpc("tools/call", {
+      name: "job_status",
+      arguments: { jobId: asyncQuotaId, waitSeconds: 5 },
+    });
+    const asyncQuotaBody = JSON.parse(asyncQuotaPolled.result.content[0].text);
+    assert.equal(asyncQuotaBody.status, "failed");
+    assert.equal(asyncQuotaBody.errorInfo.errorKind, "quota_exhausted");
+    assert.equal(asyncQuotaBody.errorInfo.retryable, false);
+    assert.equal(asyncQuotaBody.errorInfo.reportBeforeFallback, true);
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("wait-job.mjs wakes immediately on async MCP job completion, supports --any/--all, and MCP exposes telemetry & spilled output", async () => {
+  const { root, repoDir } = makeTempGitRepo({ prefix: "trihelm-wait-e2e-" });
+  const mockDshBin = path.join(root, "mock-dsh.sh");
+  const jobsDir = path.join(root, "jobs");
+  const metricsFile = path.join(root, "metrics.json");
+
+  fs.writeFileSync(
+    mockDshBin,
+    `#!/bin/sh
+exec "${process.execPath}" -e '
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(o){ process.stdout.write(JSON.stringify(o) + "\\n"); }
+rl.on("line", (l) => {
+  if (!l.trim()) return;
+  const m = JSON.parse(l);
+  if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentInfo: { name: "mock-v13" } } });
+  else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-" + Date.now() + "-" + Math.random(), configOptions: [] } });
+  else if (m.method === "session/set_config_option") send({ jsonrpc: "2.0", id: m.id, result: { configOptions: [{ id: m.params.configId, currentValue: m.params.value }] } });
+  else if (m.method === "session/prompt") {
+    const sid = m.params.sessionId;
+    const text = (m.params.prompt && m.params.prompt[0] && m.params.prompt[0].text) || "";
+    const delay = text.includes("SLOW") ? 600 : 180;
+    const reply = text.includes("HUGE") ? ("START_" + "X".repeat(5000) + "_END") : ("OK:" + text);
+    setTimeout(() => {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } } } });
+      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }, delay);
+  }
+});
+'
+`,
+    { mode: 0o755 }
+  );
+
+  const server = startMcpServer({
+      ...process.env,
+      DSH_BIN: mockDshBin,
+      JOBS_DIR: jobsDir,
+      METRICS_FILE: metricsFile,
+      MAX_INLINE_RESPONSE_CHARS: "2000",
+    });
+  const rpc = server.call;
+  const notifications = server.notifications;
+
+  function runWaitJob(cliArgs) {
+    return new Promise((resolve, reject) => {
+      const p = spawn(process.execPath, [WAIT_JOB_ENTRY, ...cliArgs], {
+        env: { ...process.env, JOBS_DIR: jobsDir },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      p.stdout.on("data", (d) => (stdout += d.toString()));
+      p.stderr.on("data", (d) => (stderr += d.toString()));
+      p.on("error", reject);
+      p.on("close", (code) => resolve({ code, stdout, stderr }));
+    });
+  }
+
+  try {
+    const init = await rpc("initialize", { protocolVersion: "2025-03-26" });
+    assert.equal(init.result.serverInfo.version, EXPECTED_VERSION);
+
+    // Start two concurrent async jobs: fast HUGE + slow normal
+    const j1Res = await rpc("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "HUGE_PAYLOAD", cwd: repoDir, async: true, model: "auto/deepseek-v4.1-flash" },
+    });
+    const j1 = JSON.parse(j1Res.result.content[0].text);
+    assert.ok(j1.waitCommand && j1.waitCommand.includes("wait-job.mjs"));
+
+    const j2Res = await rpc("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "SLOW_TASK", cwd: repoDir, async: true, model: "auto/deepseek-v4.1-flash" },
+    });
+    const j2 = JSON.parse(j2Res.result.content[0].text);
+
+    // --any wakes as soon as j1 finishes
+    const anyWait = await runWaitJob(["--any", j1.jobId, j2.jobId]);
+    assert.equal(anyWait.code, 0, anyWait.stderr);
+    const anyOut = JSON.parse(anyWait.stdout);
+    assert.equal(anyOut.event, "completed");
+    assert.equal(anyOut.jobs.some((j) => j.status === "completed"), true);
+
+    // --all waits for both to finish
+    const allWait = await runWaitJob(["--all", j1.jobId, j2.jobId]);
+    assert.equal(allWait.code, 0, allWait.stderr);
+    const allOut = JSON.parse(allWait.stdout);
+    assert.equal(allOut.event, "completed");
+    assert.equal(allOut.jobs.every((j) => j.status === "completed"), true);
+
+    // Verify spilled output file on j1
+    const j1StatusRes = await rpc("tools/call", {
+      name: "job_status",
+      arguments: { jobId: j1.jobId, waitSeconds: 0 },
+    });
+    const j1Status = JSON.parse(j1StatusRes.result.content[0].text);
+    assert.equal(j1Status.result.outputTruncated, true);
+    assert.ok(j1Status.result.outputFile && fs.existsSync(j1Status.result.outputFile));
+    assert.match(fs.readFileSync(j1Status.result.outputFile, "utf8"), /^START_X+_END$/);
+
+    // Verify orchestrator_status exposes telemetry counts
+    const statusRes = await rpc("tools/call", {
+      name: "orchestrator_status",
+      arguments: {},
+    });
+    const status = JSON.parse(statusRes.result.content[0].text);
+    assert.equal(status.version, EXPECTED_VERSION);
+    assert.equal(status.telemetry.totalCallsToday, 2);
+    assert.equal(status.telemetry.todayByModel["dsh:auto/deepseek-v4.1-flash"].succeeded, 2);
+
+    // Verify codex_run validates missing input image paths before dispatching
+    const badImg = await rpc("tools/call", {
+      name: "codex_run",
+      arguments: { prompt: "edit image", cwd: repoDir, images: ["nonexistent-ref.png"] },
+    });
+    assert.equal(badImg.result.isError, true);
+    assert.match(badImg.result.content[0].text, /Input image file does not exist/);
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP E2E enforces cooldown pre-check with ignoreCooldown escape hatch, acceptance prompt, and verdict loop warning", async () => {
+  const { root, repoDir } = makeTempGitRepo({ prefix: "trihelm-cooldown-e2e-" });
+  const mockDshBin = path.join(root, "mock-dsh-v14.sh");
+  const jobsDir = path.join(root, "jobs");
+  const metricsFile = path.join(root, "metrics.json");
+
+  fs.writeFileSync(
+    mockDshBin,
+    `#!/bin/sh
+exec "${process.execPath}" -e '
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(o){ process.stdout.write(JSON.stringify(o) + "\\n"); }
+rl.on("line", (l) => {
+  if (!l.trim()) return;
+  const m = JSON.parse(l);
+  if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentInfo: { name: "mock-v14" } } });
+  else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-" + Date.now() + "-" + Math.random(), configOptions: [] } });
+  else if (m.method === "session/set_config_option") send({ jsonrpc: "2.0", id: m.id, result: { configOptions: [{ id: m.params.configId, currentValue: m.params.value }] } });
+  else if (m.method === "session/prompt") {
+    const sid = m.params.sessionId;
+    const text = (m.params.prompt && m.params.prompt[0] && m.params.prompt[0].text) || "";
+    if (text.includes("TRIGGER_QUOTA")) {
+      send({ jsonrpc: "2.0", id: m.id, error: { code: -32000, message: "HTTP 429 quota exceeded" } });
+      return;
+    }
+    let reply = "ECHO:" + text;
+    if (text.includes("REJECT_ME")) {
+      reply = JSON.stringify({
+        verdict: "REJECTED",
+        summary: "Still failing acceptance check",
+        commands_run: [],
+        findings: [{ severity: "high", file: "src/multi.js", line_start: 1, line_end: 3, evidence: "bug", fix: "fix it" }],
+        unverified: []
+      });
+    }
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } } } });
+    send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+  }
+});
+'
+`,
+    { mode: 0o755 }
+  );
+
+  const server = startMcpServer({
+      ...process.env,
+      DSH_BIN: mockDshBin,
+      JOBS_DIR: jobsDir,
+      METRICS_FILE: metricsFile,
+    });
+  const rpc = server.call;
+  const notifications = server.notifications;
+
+  try {
+    await rpc("initialize", { protocolVersion: "2025-03-26" });
+
+    // 1. Quota error puts model into cooldown
+    const quotaErr = await rpc("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "TRIGGER_QUOTA", cwd: repoDir, model: "deepseek-flash" },
+    });
+    assert.equal(quotaErr.result.isError, true);
+    assert.match(quotaErr.result.content[0].text, /quota_exhausted/);
+
+    // 2. Immediate follow-up on same model is blocked pre-dispatch without hitting backend
+    const blocked = await rpc("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "NORMAL_CALL", cwd: repoDir, model: "deepseek-flash" },
+    });
+    assert.equal(blocked.result.isError, true);
+    assert.match(blocked.result.content[0].text, /"cooldownBlocked": true/);
+
+    // 3. Passing ignoreCooldown: true bypasses cooldown, succeeds, and clears cooldown
+    const bypassed = await rpc("tools/call", {
+      name: "dsh_run",
+      arguments: {
+        prompt: "CHECK_ACCEPTANCE",
+        cwd: repoDir,
+        model: "deepseek-flash",
+        taskId: "demo-task-1",
+        acceptance: "All unit tests pass",
+        ignoreCooldown: true,
+      },
+    });
+    assert.notEqual(bypassed.result.isError, true);
+    const bypassedPayload = JSON.parse(bypassed.result.content[0].text);
+    assert.match(bypassedPayload.response, /Acceptance criteria: All unit tests pass/);
+    assert.equal(bypassedPayload.taskSummary.taskId, "demo-task-1");
+    assert.equal(bypassedPayload.taskSummary.attempt, 1);
+
+    // 4. Two consecutive verdictMode REJECTED responses on same taskId trigger loopWarning
+    const v1 = await rpc("tools/call", {
+      name: "dsh_run",
+      arguments: {
+        prompt: "REJECT_ME round 1",
+        cwd: repoDir,
+        model: "deepseek-flash",
+        verdictMode: true,
+        taskId: "review-loop-task",
+      },
+    });
+    const v1Payload = JSON.parse(v1.result.content[0].text);
+    assert.equal(v1Payload.parsedVerdict.verdict, "REJECTED");
+    assert.equal(v1Payload.loopWarning, undefined);
+
+    const v2 = await rpc("tools/call", {
+      name: "dsh_run",
+      arguments: {
+        prompt: "REJECT_ME round 2",
+        cwd: repoDir,
+        model: "deepseek-flash",
+        verdictMode: true,
+        taskId: "review-loop-task",
+      },
+    });
+    const v2Payload = JSON.parse(v2.result.content[0].text);
+    assert.equal(v2Payload.parsedVerdict.verdict, "REJECTED");
+    assert.equal(v2Payload.loopWarning?.loopDetected, true);
+    assert.equal(v2Payload.loopWarning?.reason, "verdict_rejected");
+    assert.equal(v2Payload.loopWarning?.consecutiveFailures, 2);
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("wait-job.mjs surfaces taskId, taskSummary, verdictConsistencyWarning, and loopWarning", () => {
+  const jobsDir = makeTempDir("trihelm-v141-wait-");
+  try {
+    const jobId = "job-v141-summary";
+    fs.writeFileSync(
+      path.join(jobsDir, `${jobId}.json`),
+      JSON.stringify({
+        jobId,
+        tool: "codex_run",
+        status: "completed",
+        startedAt: Date.now() - 2500,
+        finishedAt: Date.now(),
+        meta: { taskId: "task-auth-fix", model: "gpt-6.2-sol" },
+        result: {
+          parsedVerdict: { verdict: "REJECTED" },
+          verdictConsistencyWarning: "Verifier returned ACCEPTED despite 1 blocking finding(s); downgraded to REJECTED.",
+          taskSummary: { taskId: "task-auth-fix", attempt: 3, reworkAttempts: 1, verdictRejections: 2 },
+          loopWarning: { loopDetected: true, reason: "verdict_rejected", consecutiveFailures: 2 },
+        },
+      }),
+      "utf8"
+    );
+
+    const out = execFileSync(
+      process.execPath,
+      [WAIT_JOB_ENTRY, "--jobs-dir", jobsDir, jobId],
+      { encoding: "utf8" }
+    );
+    const parsed = JSON.parse(out);
+    assert.equal(parsed.event, "completed");
+    assert.equal(parsed.jobs[0].taskId, "task-auth-fix");
+    assert.equal(parsed.jobs[0].verdict, "REJECTED");
+    assert.equal(parsed.jobs[0].taskSummary.verdictRejections, 2);
+    assert.equal(parsed.jobs[0].loopWarning.loopDetected, true);
+    assert.match(parsed.jobs[0].verdictConsistencyWarning, /downgraded to REJECTED/);
+  } finally {
+    fs.rmSync(jobsDir, { recursive: true, force: true });
+  }
+});
+test("MCP end-to-end: dsh_run compacts large toolCalls, spills full >120k response without pre-truncation, and downgrades contradictory verdict", async () => {
+  const tmpDir = makeTempDir("trihelm-v141-e2e-");
+  const jobsDir = path.join(tmpDir, "jobs");
+  const metricsFile = path.join(tmpDir, "metrics.json");
+  const mockDsh = path.join(tmpDir, "mock-dsh-e2e.mjs");
+
+  fs.writeFileSync(
+    mockDsh,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+let seq = 0;
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "mock-dsh-e2e" } } }) + "\\n");
+  } else if (msg.method === "session/new") {
+    seq += 1;
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "e2e-" + seq, configOptions: [] } }) + "\\n");
+  } else if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    const text = msg.params?.prompt?.[0]?.text || "";
+    if (text.includes("HUGE_TOOLS")) {
+      for (let i = 0; i < 16; i += 1) {
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: sid,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "t-" + i,
+              title: "tool " + i,
+              kind: "read",
+              status: i === 3 ? "failed" : "completed"
+            }
+          }
+        }) + "\\n");
+      }
+      const huge = "A".repeat(130000) + "\\nTAIL_SENTINEL_130K";
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: huge } } }
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+      return;
+    }
+    if (text.includes("BAD_VERDICT")) {
+      const verdictJson = JSON.stringify({
+        verdict: "ACCEPTED",
+        summary: "Contradictory verdict",
+        commands_run: [],
+        findings: [{ severity: "critical", file: "a.js", line_start: 1, line_end: 2, evidence: "bug", fix: "fix" }],
+        unverified: []
+      });
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: verdictJson } } }
+      }) + "\\n");
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) + "\\n");
+      return;
+    }
+  }
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(mockDsh, 0o755);
+
+  const server = startMcpServer({
+      ...process.env,
+      DSH_BIN: mockDsh,
+      JOBS_DIR: jobsDir,
+      METRICS_FILE: metricsFile,
+    });
+  const call = server.call;
+  const notifications = server.notifications;
+
+  try {
+    await call("initialize", { protocolVersion: "2025-03-26" });
+
+    const r1 = await call("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "HUGE_TOOLS", cwd: tmpDir },
+    });
+    assert.equal(r1.result.isError, undefined);
+    const p1 = JSON.parse(r1.result.content[0].text);
+    assert.equal(p1.toolCallsSummary.total, 16);
+    assert.equal(p1.toolCallsSummary.failed, 1);
+    assert.equal(p1.toolCalls.length, 5); // 1 failed + 4 recent non-failed
+    assert.ok(p1.toolCallsLogFile && fs.existsSync(p1.toolCallsLogFile));
+    assert.equal(p1.outputTruncated, true);
+    assert.ok(p1.outputTotalChars > 130_000, "full >120k output should reach spillLargeOutput intact");
+    assert.ok(fs.readFileSync(p1.outputFile, "utf8").includes("TAIL_SENTINEL_130K"));
+
+    const r2 = await call("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "BAD_VERDICT", cwd: tmpDir, verdictMode: true, taskId: "t-contradict" },
+    });
+    const p2 = JSON.parse(r2.result.content[0].text);
+    assert.equal(p2.parsedVerdict.verdict, "REJECTED");
+    assert.equal(p2.parsedVerdict.originalVerdict, "ACCEPTED");
+    assert.match(p2.verdictConsistencyWarning, /downgraded to REJECTED/);
+    assert.equal(p2.taskSummary.verdictRejections, 1);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("orchestrator_status probes DSH and ZCode concurrently and isolates failures", async () => {
+  const tmpDir = makeTempDir("trihelm-v16-status-");
+  const slowDsh = writeMockDsh(tmpDir, { initialDelay: 600, name: "slow-dsh" });
+  const slowZcode = writeMockZcode(tmpDir, { capsDelay: 600, name: "slow-zcode" });
+  const absentCodex = path.join(tmpDir, "no-codex-here");
+  const server = startMcpServer({
+    DSH_BIN: slowDsh,
+    ZCODE_BIN: slowZcode,
+    CODEX_BIN: absentCodex,
+    ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "",
+    ZCODE_DEFAULT_MODEL: "",
+    ZCODE_DEFAULT_PROVIDER: "",
+    JOBS_DIR: path.join(tmpDir, "jobs"),
+    METRICS_FILE: path.join(tmpDir, "metrics.json"),
+  });
+
+  let badServer = null;
+  try {
+    const init = await server.call("initialize", { protocolVersion: "2025-03-26" });
+    assert.equal(init.result.serverInfo.version, EXPECTED_VERSION);
+
+    const listed = await server.call("tools/list", {});
+    assertToolList(listed);
+
+    const started = Date.now();
+    const statusRes = await server.call("tools/call", {
+      name: "orchestrator_status",
+      arguments: {},
+    });
+    const elapsed = Date.now() - started;
+    const status = JSON.parse(statusRes.result.content[0].text);
+
+    assert.equal(status.version, EXPECTED_VERSION);
+    assert.equal(status.dsh.acpHandshake.ok, true);
+    assert.equal(status.zcode.appServerHandshake.ok, true);
+    assert.equal(status.zcode.appServerHandshake.capabilities.protocolVersion, "mock-status-1");
+    assert.ok(
+      elapsed < 1_100,
+      `DSH and ZCode handshakes must run concurrently (~600ms), took ${elapsed}ms`
+    );
+
+    // Independent failure isolation: a dying DSH handshake must not hide a
+    // healthy ZCode handshake (nor reject the whole status call).
+    const badDsh = path.join(tmpDir, "bad-dsh.sh");
+    fs.writeFileSync(badDsh, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const fastZcode = writeMockZcode(tmpDir, { capsDelay: 150, name: "fast-zcode" });
+    badServer = startMcpServer({
+      DSH_BIN: badDsh,
+      ZCODE_BIN: fastZcode,
+      CODEX_BIN: absentCodex,
+      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "",
+      ZCODE_DEFAULT_MODEL: "",
+      ZCODE_DEFAULT_PROVIDER: "",
+      JOBS_DIR: path.join(tmpDir, "jobs-bad"),
+      METRICS_FILE: path.join(tmpDir, "metrics-bad.json"),
+    });
+
+    const failed = await badServer.call("tools/call", {
+      name: "orchestrator_status",
+      arguments: {},
+    });
+    const failedStatus = JSON.parse(failed.result.content[0].text);
+    assert.equal(failedStatus.version, EXPECTED_VERSION);
+    assert.equal(failedStatus.dsh.acpHandshake.ok, false);
+    assert.ok(failedStatus.dsh.acpHandshake.error);
+    assert.equal(failedStatus.zcode.appServerHandshake.ok, true);
+  } finally {
+    if (badServer) await badServer.close();
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP E2E: status returns routing overview and dsh_run/zcode_run persist taskType", async () => {
+  const tmpDir = makeTempDir("trihelm-v17-mcp-");
+  const jobsDir = path.join(tmpDir, "jobs");
+  const metricsFile = path.join(tmpDir, "metrics.json");
+  const mockDsh = writeMockDsh(tmpDir);
+  const mockZcode = path.join(tmpDir, "zcode-mock.mjs");
+  fs.copyFileSync(MOCK_ZCODE, mockZcode);
+  fs.chmodSync(mockZcode, 0o755);
+  const absentCodex = path.join(tmpDir, "no-codex-here");
+
+  const server = startMcpServer({
+    DSH_BIN: mockDsh,
+    DSH_MAX_CONCURRENCY: "2",
+    ZCODE_BIN: mockZcode,
+    ZCODE_MAX_CONCURRENCY: "2",
+    CODEX_BIN: absentCodex,
+    ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "",
+    ZCODE_DEFAULT_MODEL: "",
+    ZCODE_DEFAULT_PROVIDER: "",
+    JOBS_DIR: jobsDir,
+    METRICS_FILE: metricsFile,
+  });
+
+  try {
+    const init = await server.call("initialize", { protocolVersion: "2025-03-26" });
+    assert.equal(init.result.serverInfo.version, EXPECTED_VERSION);
+
+    const listed = await server.call("tools/list", {});
+    const tools = Object.fromEntries(listed.result.tools.map((tool) => [tool.name, tool]));
+    assert.deepEqual(tools.orchestrator_status.inputSchema.properties.taskType.enum, VALID_TASK_TYPES);
+    assert.deepEqual(tools.dsh_run.inputSchema.properties.taskType.enum, VALID_TASK_TYPES);
+    assert.deepEqual(tools.zcode_run.inputSchema.properties.taskType.enum, VALID_TASK_TYPES);
+    assert.deepEqual(tools.codex_run.inputSchema.properties.taskType.enum, VALID_TASK_TYPES);
+    assert.deepEqual(tools.codex_review.inputSchema.properties.taskType.enum, VALID_TASK_TYPES);
+    assert.equal(tools.codex_review.inputSchema.properties.taskType.type, "string");
+    assert.equal(tools.orchestrator_status.inputSchema.properties.taskType.type, "string");
+
+    const statusRes = await server.call("tools/call", {
+      name: "orchestrator_status",
+      arguments: { taskType: "feature" },
+    });
+    assert.notEqual(statusRes.result.isError, true);
+    const status = JSON.parse(statusRes.result.content[0].text);
+    assert.equal(status.version, EXPECTED_VERSION);
+    assert.equal(status.routing.algorithm, "thompson_sampling_beta_decay");
+    assert.equal(status.routing.halfLifeDays, 14);
+    assert.equal(status.routing.activeRecommendation.taskType, "feature");
+    assert.deepEqual(Object.keys(status.routing.byTaskType), [
+      "feature",
+      "bugfix",
+      "test",
+      "refactor",
+      "large_context",
+      "general",
+    ]);
+
+    const dshRes = await server.call("tools/call", {
+      name: "dsh_run",
+      arguments: {
+        prompt: "implement the feature",
+        cwd: tmpDir,
+        taskType: "feature",
+        taskId: "mcp-dsh-task",
+        timeoutMs: 20_000,
+      },
+    });
+    assert.notEqual(dshRes.result.isError, true);
+    const dshPayload = JSON.parse(dshRes.result.content[0].text);
+    assert.equal(dshPayload.taskSummary.taskId, "mcp-dsh-task");
+
+    const zcodeRes = await server.call("tools/call", {
+      name: "zcode_run",
+      arguments: {
+        prompt: "fix the bug",
+        cwd: tmpDir,
+        taskType: "bugfix",
+        taskId: "mcp-zcode-task",
+        timeoutMs: 20_000,
+      },
+    });
+    assert.notEqual(zcodeRes.result.isError, true);
+    const zcodePayload = JSON.parse(zcodeRes.result.content[0].text);
+    assert.equal(zcodePayload.taskSummary.taskId, "mcp-zcode-task");
+
+    const metrics = readMetrics(metricsFile);
+    assert.equal(metrics.version, 4);
+    assert.equal(metrics.routingStats.feature.dsh.samples, 1);
+    assert.ok(metrics.routingStats.feature.dsh.alpha >= 1);
+    assert.equal(metrics.routingStats.bugfix.zcode.samples, 1);
+    assert.ok(metrics.routingStats.bugfix.zcode.alpha >= 1);
+    assert.equal(metrics.tasks["mcp-dsh-task"].authorPoolId, "dsh");
+    assert.equal(metrics.tasks["mcp-dsh-task"].authorTaskType, "feature");
+    assert.equal(metrics.tasks["mcp-zcode-task"].authorPoolId, "zcode");
+    assert.equal(metrics.tasks["mcp-zcode-task"].authorTaskType, "bugfix");
+
+    const focusedRes = await server.call("tools/call", {
+      name: "orchestrator_status",
+      arguments: { taskType: "large_context" },
+    });
+    const focused = JSON.parse(focusedRes.result.content[0].text);
+    assert.equal(focused.routing.activeRecommendation.taskType, "large_context");
+    assert.equal(focused.telemetry.routingStats.feature.dsh.samples, 1);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+test("MCP strict taskType validation rejects invalid strings/numbers and accepts review advisory", async () => {
+  const tmpDir = makeTempDir("trihelm-v17-tasktype-");
+  const jobsDir = path.join(tmpDir, "jobs");
+  const metricsFile = path.join(tmpDir, "metrics.json");
+  const mockDsh = writeMockDsh(tmpDir);
+  const absent = path.join(tmpDir, "absent-backend");
+
+  const server = startMcpServer({
+    DSH_BIN: mockDsh,
+    DSH_MAX_CONCURRENCY: "1",
+    ZCODE_BIN: absent,
+    CODEX_BIN: absent,
+    JOBS_DIR: jobsDir,
+    METRICS_FILE: metricsFile,
+  });
+
+  try {
+    const init = await server.call("initialize", { protocolVersion: "2025-03-26" });
+    assert.equal(init.result.serverInfo.version, EXPECTED_VERSION);
+
+    const invalidNumber = await server.call("tools/call", {
+      name: "orchestrator_status",
+      arguments: { taskType: 42 },
+    });
+    assert.equal(invalidNumber.result.isError, true);
+    assert.match(invalidNumber.result.content[0].text, /Invalid taskType/);
+
+    const invalidString = await server.call("tools/call", {
+      name: "orchestrator_status",
+      arguments: { taskType: "not_a_task_type" },
+    });
+    assert.equal(invalidString.result.isError, true);
+    assert.match(invalidString.result.content[0].text, /Valid values:/);
+
+    const invalidDsh = await server.call("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "do work", cwd: tmpDir, taskType: 7 },
+    });
+    assert.equal(invalidDsh.result.isError, true);
+    assert.match(invalidDsh.result.content[0].text, /Invalid taskType/);
+
+    const invalidReview = await server.call("tools/call", {
+      name: "codex_review",
+      arguments: { cwd: tmpDir, taskType: "bogus" },
+    });
+    assert.equal(invalidReview.result.isError, true);
+    assert.match(invalidReview.result.content[0].text, /Invalid taskType/);
+
+    const normalized = await server.call("tools/call", {
+      name: "orchestrator_status",
+      arguments: { taskType: "  FEATURE " },
+    });
+    assert.notEqual(normalized.result.isError, true);
+    const status = JSON.parse(normalized.result.content[0].text);
+    assert.equal(status.routing.activeRecommendation.taskType, "feature");
+
+    const review = await server.call("tools/call", {
+      name: "orchestrator_status",
+      arguments: { taskType: "review" },
+    });
+    assert.notEqual(review.result.isError, true);
+    const reviewStatus = JSON.parse(review.result.content[0].text);
+    assert.equal(reviewStatus.routing.activeRecommendation.mode, "not_applicable");
+    assert.equal(reviewStatus.routing.activeRecommendation.adaptive, false);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio: initialize reports the package version, 15 tools, and strict multi-objective preference routing", async () => {
+  const tmpDir = makeTempDir("trihelm-v18-e2e-status-");
+  const repoDir = path.join(tmpDir, "repo");
+  const logFile = path.join(tmpDir, "dsh-prompts.log");
+  initRepo(repoDir);
+  const mockDsh = writeMockDsh(tmpDir, { logFile, promptDelay: 5, quotaMarker: "QUOTA_EXHAUSTED", slowMarker: "SLOW_TIMEOUT" });
+  const absentCodex = path.join(tmpDir, "no-codex");
+  const server = startMcpServer(baseEnv(tmpDir, {
+    dshBin: mockDsh,
+    zcodeBin: MOCK_ZCODE,
+    codexBin: absentCodex,
+  }));
+
+  try {
+    const init = await server.call("initialize", { protocolVersion: "2025-03-26" });
+    assert.equal(init.result.serverInfo.version, EXPECTED_VERSION);
+
+    const listed = await server.call("tools/list", {});
+    const tools = assertToolList(listed, [
+      "orchestrator_status",
+      "codex_run",
+      "codex_review",
+      "dsh_run",
+      "zcode_run",
+      "worktree_create",
+      "job_status",
+      "dag_run",
+      "dag_resume",
+    ]);
+    assert.equal(tools.dag_run.inputSchema.properties.async.type, "boolean");
+    assert.deepEqual(tools.dag_run.inputSchema.properties.preference.enum, [
+      "balanced",
+      "quality",
+      "fast",
+      "economy",
+    ]);
+    assert.deepEqual(tools.orchestrator_status.inputSchema.properties.preference.enum, [
+      "balanced",
+      "quality",
+      "fast",
+      "economy",
+    ]);
+
+    const status = readPayload(
+      await server.call("tools/call", {
+        name: "orchestrator_status",
+        arguments: { taskType: "feature", preference: "fast" },
+      })
+    );
+    assert.equal(status.version, EXPECTED_VERSION);
+    assert.equal(status.routing.preference, "fast");
+    assert.equal(status.routing.scoringModel, "quality_modulated_multi_objective");
+    assert.equal(status.routing.activeRecommendation.taskType, "feature");
+    assert.equal(status.routing.activeRecommendation.preference, "fast");
+    assert.equal(status.routing.byTaskType.feature.preference, "fast");
+    assert.ok(Array.isArray(status.routing.activeRecommendation.candidates));
+    assert.ok(status.routing.activeRecommendation.candidates.length >= 2);
+    for (const candidate of status.routing.activeRecommendation.candidates) {
+      assert.equal(candidate.preference, "fast");
+      assert.equal(typeof candidate.breakdown.quality, "number");
+      assert.equal(typeof candidate.breakdown.speed, "number");
+      assert.equal(typeof candidate.breakdown.cost, "number");
+      assert.equal(typeof candidate.metrics.expectedSuccessRate, "number");
+      assert.equal(typeof candidate.metrics.costWeight, "number");
+      assert.equal(typeof candidate.metrics.budgetPressure, "number");
+    }
+
+    const badString = await server.call("tools/call", {
+      name: "orchestrator_status",
+      arguments: { taskType: "feature", preference: "turbo" },
+    });
+    assert.equal(badString.result.isError, true);
+    assert.match(badString.result.content[0].text, /Invalid preference/i);
+
+    const badNumber = await server.call("tools/call", {
+      name: "orchestrator_status",
+      arguments: { taskType: "feature", preference: 42 },
+    });
+    assert.equal(badNumber.result.isError, true);
+    assert.match(badNumber.result.content[0].text, /Invalid preference/i);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+test("MCP stdio: dag_run executes parallel dsh/zcode workers, a zero-LLM shell, and a cross-family review with clean telemetry", async () => {
+  const tmpDir = makeTempDir("trihelm-v18-e2e-dag-");
+  const repoDir = path.join(tmpDir, "repo");
+  const logFile = path.join(tmpDir, "dsh-prompts.log");
+  initRepo(repoDir);
+  const mockDsh = writeMockDsh(tmpDir, { logFile, promptDelay: 5, quotaMarker: "QUOTA_EXHAUSTED", slowMarker: "SLOW_TIMEOUT" });
+  const mockCodex = writeMockCodex(tmpDir);
+  const server = startMcpServer(baseEnv(tmpDir, {
+    dshBin: mockDsh,
+    zcodeBin: MOCK_ZCODE,
+    codexBin: mockCodex,
+  }));
+
+  try {
+    const response = await server.call(
+      "tools/call",
+      {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: false,
+          preference: "fast",
+          autoWorktree: true,
+          maxConcurrency: 2,
+          timeoutMs: 60_000,
+          nodes: [
+            {
+              id: "dsh-track",
+              kind: "worker",
+              backend: "dsh",
+              permissionPolicy: "allow_all",
+              taskType: "feature",
+              taskId: "v18-e2e:dsh-track",
+              prompt: "IMPLEMENT_DSH_TRACK",
+            },
+            {
+              id: "zcode-track",
+              kind: "worker",
+              backend: "zcode",
+              permissionPolicy: "allow_all",
+              taskType: "feature",
+              taskId: "v18-e2e:zcode-track",
+              prompt: "IMPLEMENT_ZCODE_TRACK",
+            },
+            {
+              id: "verify",
+              kind: "shell",
+              dependsOn: ["dsh-track", "zcode-track"],
+              // Explicit integration checkout: both worker tracks ran in
+              // isolated worktrees, so a cwd-less fan-in is intentionally rejected.
+              cwd: repoDir,
+              argv: [process.execPath, "-e", "console.log('DETERMINISTIC_SHELL_OK')"],
+            },
+            {
+              id: "review",
+              kind: "review",
+              backend: "auto",
+              dependsOn: ["verify"],
+              prompt: "Review the combined tracks. verify={{nodes.verify.summary}}",
+            },
+          ],
+        },
+      },
+      60_000
+    );
+    const result = readPayload(response);
+
+    assert.equal(result.status, "completed");
+    assert.equal(result.preference, "fast");
+    assert.match(result.dagId, /^dag-/);
+    assert.ok(fs.existsSync(result.checkpointFile));
+    assert.deepEqual(result.summaryCounts, {
+      completed: 4,
+      failed: 0,
+      paused_quota: 0,
+      blocked: 0,
+      skipped: 0,
+      cancelled: 0,
+    });
+    assert.equal(result.createdWorktrees.length, 2);
+    const worktreeNodes = new Set(result.createdWorktrees.map((entry) => entry.nodeId));
+    assert.deepEqual(worktreeNodes, new Set(["dsh-track", "zcode-track"]));
+    for (const entry of result.createdWorktrees) {
+      assert.ok(fs.existsSync(entry.worktreePath), `Missing worktree ${entry.worktreePath}`);
+      assert.match(entry.branch, /^orch\//);
+    }
+
+    const nodes = Object.fromEntries(result.nodes.map((node) => [node.id, node]));
+    assert.equal(nodes["dsh-track"].status, "completed");
+    assert.equal(nodes["dsh-track"].backend, "dsh");
+    assert.equal(nodes["zcode-track"].status, "completed");
+    assert.equal(nodes["zcode-track"].backend, "zcode");
+    assert.equal(nodes.verify.status, "completed");
+    assert.match(nodes.verify.summary, /DETERMINISTIC_SHELL_OK/);
+    assert.equal(nodes.review.status, "completed");
+    assert.equal(nodes.review.backend, "codex");
+    assert.equal(nodes.review.verdict, "ACCEPTED");
+
+    // Each parent DAG call is a coordinator, not a backend turn: only the three
+    // child backend turns may land in daily telemetry.
+    const metrics = readMetrics(tmpDir);
+    const daily = metrics.daily[localDateKey()];
+    assert.ok(daily, "expected today's telemetry bucket");
+    const dailyKeys = Object.keys(daily);
+    assert.ok(dailyKeys.some((key) => key.startsWith("dsh:")), "expected dsh telemetry");
+    assert.ok(dailyKeys.some((key) => key.startsWith("zcode:")), "expected zcode telemetry");
+    assert.ok(dailyKeys.some((key) => key.startsWith("codex:")), "expected codex review telemetry");
+    assert.ok(!dailyKeys.some((key) => /dag_run|dag_resume/.test(key)));
+    assert.ok(!dailyKeys.some((key) => key.startsWith("orchestrator:dag")));
+    const dshCalls = dailyKeys
+      .filter((key) => key.startsWith("dsh:"))
+      .reduce((sum, key) => sum + (daily[key].calls || 0), 0);
+    const zcodeCalls = dailyKeys
+      .filter((key) => key.startsWith("zcode:"))
+      .reduce((sum, key) => sum + (daily[key].calls || 0), 0);
+    assert.equal(dshCalls, 1);
+    assert.equal(zcodeCalls, 1);
+
+    const featureStats = metrics.routingStats.feature;
+    assert.ok(featureStats.dsh.samples >= 1, "DSH worker must feed routingStats.feature");
+    assert.ok(featureStats.zcode.samples >= 1, "ZCode worker must feed routingStats.feature");
+
+    const prompts = readLog(logFile);
+    assert.equal(prompts.filter((line) => line.includes("IMPLEMENT_DSH_TRACK")).length, 1);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+test("MCP stdio: per-worktree test and review tracks keep isolated effective workspaces", async () => {
+  const tmpDir = makeTempDir("trihelm-v18-e2e-track-review-");
+  const repoDir = path.join(tmpDir, "repo");
+  const logFile = path.join(tmpDir, "dsh-prompts.log");
+  initRepo(repoDir);
+  const mockDsh = writeMockDsh(tmpDir, { logFile, promptDelay: 5, quotaMarker: "QUOTA_EXHAUSTED", slowMarker: "SLOW_TIMEOUT" });
+  const mockCodex = writeMockCodex(tmpDir);
+  const server = startMcpServer(
+    baseEnv(tmpDir, {
+      dshBin: mockDsh,
+      zcodeBin: MOCK_ZCODE,
+      codexBin: mockCodex,
+    })
+  );
+
+  try {
+    const response = await server.call(
+      "tools/call",
+      {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: false,
+          preference: "fast",
+          autoWorktree: true,
+          maxConcurrency: 2,
+          timeoutMs: 60_000,
+          nodes: [
+            {
+              id: "api",
+              kind: "worker",
+              backend: "dsh",
+              permissionPolicy: "allow_all",
+              taskType: "feature",
+              prompt: "IMPLEMENT_API_TRACK",
+            },
+            {
+              id: "api-test",
+              kind: "shell",
+              dependsOn: ["api"],
+              argv: [process.execPath, "-e", "console.log('API_TEST_OK')"],
+            },
+            {
+              id: "api-review",
+              kind: "review",
+              backend: "codex",
+              dependsOn: ["api-test"],
+              prompt: "Review the API track only.",
+            },
+            {
+              id: "ui",
+              kind: "worker",
+              backend: "zcode",
+              permissionPolicy: "allow_all",
+              taskType: "feature",
+              prompt: "IMPLEMENT_UI_TRACK",
+            },
+            {
+              id: "ui-test",
+              kind: "shell",
+              dependsOn: ["ui"],
+              argv: [process.execPath, "-e", "console.log('UI_TEST_OK')"],
+            },
+            {
+              id: "ui-review",
+              kind: "review",
+              backend: "codex",
+              dependsOn: ["ui-test"],
+              prompt: "Review the UI track only.",
+            },
+          ],
+        },
+      },
+      60_000
+    );
+    const result = readPayload(response);
+    assert.equal(result.status, "completed");
+    assert.deepEqual(result.summaryCounts, {
+      completed: 6,
+      failed: 0,
+      paused_quota: 0,
+      blocked: 0,
+      skipped: 0,
+      cancelled: 0,
+    });
+    assert.equal(result.createdWorktrees.length, 2);
+
+    const worktrees = new Map(
+      result.createdWorktrees.map((entry) => [entry.nodeId, entry.worktreePath])
+    );
+    const nodes = Object.fromEntries(result.nodes.map((node) => [node.id, node]));
+    for (const track of ["api", "ui"]) {
+      const worktreePath = worktrees.get(track);
+      assert.ok(worktreePath && fs.existsSync(worktreePath), `missing ${track} worktree`);
+      assert.equal(nodes[`${track}-test`].effectiveWorkspace, worktreePath);
+      assert.equal(nodes[`${track}-review`].effectiveWorkspace, worktreePath);
+      assert.equal(nodes[`${track}-review`].status, "completed");
+      assert.equal(nodes[`${track}-review`].verdict, "ACCEPTED");
+    }
+    assert.match(nodes["api-test"].summary, /API_TEST_OK/);
+    assert.match(nodes["ui-test"].summary, /UI_TEST_OK/);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+test("MCP stdio: async dag_run returns jobId/waitCommand and wakes through wait-job.mjs", async () => {
+  const tmpDir = makeTempDir("trihelm-v18-e2e-async-");
+  const repoDir = path.join(tmpDir, "repo");
+  const logFile = path.join(tmpDir, "dsh-prompts.log");
+  initRepo(repoDir);
+  const mockDsh = writeMockDsh(tmpDir, { logFile, promptDelay: 5, quotaMarker: "QUOTA_EXHAUSTED", slowMarker: "SLOW_TIMEOUT" });
+  const absentCodex = path.join(tmpDir, "no-codex");
+  const server = startMcpServer(baseEnv(tmpDir, {
+    dshBin: mockDsh,
+    zcodeBin: MOCK_ZCODE,
+    codexBin: absentCodex,
+  }));
+
+  try {
+    const started = readPayload(
+      await server.call("tools/call", {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: true,
+          timeoutMs: 60_000,
+          nodes: [
+            {
+              id: "async-worker",
+              kind: "worker",
+              backend: "dsh",
+              taskType: "bugfix",
+              prompt: "ASYNC_DAG_WORKER",
+            },
+            {
+              id: "async-shell",
+              kind: "shell",
+              dependsOn: ["async-worker"],
+              argv: [process.execPath, "-e", "console.log('ASYNC_DAG_SHELL_OK')"],
+            },
+          ],
+        },
+      })
+    );
+    assert.equal(started.status, "running");
+    assert.match(started.jobId, /^job-/);
+    assert.match(started.waitCommand, /wait-job\.mjs/);
+    assert.ok(started.waitCommand.includes(started.jobId));
+
+    const waiter = spawn(
+      process.execPath,
+      [WAIT_JOB_SCRIPT, "--timeout-ms", "30000", started.jobId],
+      {
+        env: { ...process.env, JOBS_DIR: path.join(tmpDir, "jobs") },
+        stdio: ["ignore", "pipe", "pipe"],
+      }
+    );
+    let waiterOut = "";
+    waiter.stdout.on("data", (chunk) => {
+      waiterOut += chunk.toString();
+    });
+    waiter.stderr.resume();
+    const exitCode = await new Promise((resolve) => waiter.once("exit", resolve));
+    assert.equal(exitCode, 0, `wait-job failed: ${waiterOut}`);
+    const wake = JSON.parse(waiterOut);
+    assert.equal(wake.event, "completed");
+    assert.equal(wake.jobs[0].jobId, started.jobId);
+    assert.equal(wake.jobs[0].status, "completed");
+
+    const status = readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId: started.jobId, waitSeconds: 10 },
+      })
+    );
+    assert.equal(status.status, "completed");
+    assert.equal(status.result.status, "completed");
+    assert.equal(status.result.summaryCounts.completed, 2);
+    const asyncNodes = Object.fromEntries(status.result.nodes.map((node) => [node.id, node]));
+    assert.match(asyncNodes["async-shell"].summary, /ASYNC_DAG_SHELL_OK/);
+
+    const daily = readMetrics(tmpDir).daily[localDateKey()];
+    assert.ok(!Object.keys(daily).some((key) => /dag_run|dag_resume/.test(key)));
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+test("MCP stdio: dag_run pauses on quota and dag_resume patchNodes switches backend without re-running completed nodes", async () => {
+  const tmpDir = makeTempDir("trihelm-v18-e2e-patch-");
+  const repoDir = path.join(tmpDir, "repo");
+  const logFile = path.join(tmpDir, "dsh-prompts.log");
+  initRepo(repoDir);
+  const mockDsh = writeMockDsh(tmpDir, { logFile, promptDelay: 5, quotaMarker: "QUOTA_EXHAUSTED", slowMarker: "SLOW_TIMEOUT" });
+  const absentCodex = path.join(tmpDir, "no-codex");
+  const server = startMcpServer(baseEnv(tmpDir, {
+    dshBin: mockDsh,
+    zcodeBin: MOCK_ZCODE,
+    codexBin: absentCodex,
+  }));
+
+  try {
+    const paused = readPayload(
+      await server.call(
+        "tools/call",
+        {
+          name: "dag_run",
+          arguments: {
+            cwd: repoDir,
+            async: false,
+            timeoutMs: 60_000,
+            nodes: [
+              {
+                id: "quota-worker",
+                kind: "worker",
+                backend: "dsh",
+                taskType: "bugfix",
+                prompt: "QUOTA_EXHAUSTED",
+              },
+              {
+                id: "after-quota",
+                kind: "shell",
+                dependsOn: ["quota-worker"],
+                argv: [process.execPath, "-e", "console.log('AFTER_QUOTA_OK')"],
+              },
+            ],
+          },
+        },
+        60_000
+      )
+    );
+    assert.equal(paused.status, "paused_quota");
+    assert.equal(paused.reportBeforeFallback, true);
+    assert.deepEqual(paused.pausedQuotaNodeIds, ["quota-worker"]);
+    const pausedNodes = Object.fromEntries(paused.nodes.map((node) => [node.id, node]));
+    assert.equal(pausedNodes["quota-worker"].status, "paused_quota");
+    assert.equal(pausedNodes["quota-worker"].reportBeforeFallback, true);
+    assert.match(pausedNodes["quota-worker"].errorInfo.errorKind, /quota/);
+    assert.equal(pausedNodes["after-quota"].status, "blocked");
+    assert.match(paused.resumeHint, /report to the user before switching/i);
+    assert.equal(readLog(logFile).length, 1);
+
+    const resumed = readPayload(
+      await server.call(
+        "tools/call",
+        {
+          name: "dag_resume",
+          arguments: {
+            dagId: paused.dagId,
+            async: false,
+            timeoutMs: 60_000,
+            patchNodes: [
+              {
+                id: "quota-worker",
+                backend: "zcode",
+                prompt: "RECOVERED_AFTER_QUOTA",
+              },
+            ],
+          },
+        },
+        60_000
+      )
+    );
+    assert.equal(resumed.status, "completed");
+    assert.deepEqual(resumed.summaryCounts, {
+      completed: 2,
+      failed: 0,
+      paused_quota: 0,
+      blocked: 0,
+      skipped: 0,
+      cancelled: 0,
+    });
+    const resumedNodes = Object.fromEntries(resumed.nodes.map((node) => [node.id, node]));
+    assert.equal(resumedNodes["quota-worker"].status, "completed");
+    assert.equal(resumedNodes["quota-worker"].backend, "zcode");
+    assert.match(resumedNodes["quota-worker"].summary, /RECOVERED_AFTER_QUOTA/);
+    assert.match(resumedNodes["after-quota"].summary, /AFTER_QUOTA_OK/);
+    // The paused DSH node was patched, never silently retried on dsh.
+    assert.equal(readLog(logFile).length, 1);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+test("MCP stdio: dag_resume skipNodes bypasses a failed shell and never re-runs completed worker nodes", async () => {
+  const tmpDir = makeTempDir("trihelm-v18-e2e-skip-");
+  const repoDir = path.join(tmpDir, "repo");
+  const logFile = path.join(tmpDir, "dsh-prompts.log");
+  initRepo(repoDir);
+  const mockDsh = writeMockDsh(tmpDir, { logFile, promptDelay: 5, quotaMarker: "QUOTA_EXHAUSTED", slowMarker: "SLOW_TIMEOUT" });
+  const absentCodex = path.join(tmpDir, "no-codex");
+  const server = startMcpServer(baseEnv(tmpDir, {
+    dshBin: mockDsh,
+    zcodeBin: MOCK_ZCODE,
+    codexBin: absentCodex,
+  }));
+
+  try {
+    const failed = readPayload(
+      await server.call(
+        "tools/call",
+        {
+          name: "dag_run",
+          arguments: {
+            cwd: repoDir,
+            async: false,
+            timeoutMs: 60_000,
+            nodes: [
+              {
+                id: "skip-worker",
+                kind: "worker",
+                backend: "dsh",
+                taskType: "test",
+                prompt: "SKIP_WORKER_OK",
+              },
+              {
+                id: "failing-shell",
+                kind: "shell",
+                dependsOn: ["skip-worker"],
+                argv: [process.execPath, "-e", "process.exit(1)"],
+              },
+              {
+                id: "downstream",
+                kind: "shell",
+                dependsOn: ["failing-shell"],
+                argv: [process.execPath, "-e", "console.log('DOWNSTREAM_OK')"],
+              },
+            ],
+          },
+        },
+        60_000
+      )
+    );
+    assert.equal(failed.status, "failed");
+    const failedNodes = Object.fromEntries(failed.nodes.map((node) => [node.id, node]));
+    assert.equal(failedNodes["skip-worker"].status, "completed");
+    assert.equal(failedNodes["failing-shell"].status, "failed");
+    assert.equal(failedNodes.downstream.status, "blocked");
+    assert.equal(readLog(logFile).length, 1);
+
+    const resumed = readPayload(
+      await server.call(
+        "tools/call",
+        {
+          name: "dag_resume",
+          arguments: {
+            dagId: failed.dagId,
+            async: false,
+            timeoutMs: 60_000,
+            skipNodes: ["failing-shell"],
+          },
+        },
+        60_000
+      )
+    );
+    assert.equal(resumed.status, "completed");
+    assert.equal(resumed.summaryCounts.completed, 2);
+    assert.equal(resumed.summaryCounts.skipped, 1);
+    const resumedNodes = Object.fromEntries(resumed.nodes.map((node) => [node.id, node]));
+    assert.equal(resumedNodes["skip-worker"].status, "completed");
+    assert.equal(resumedNodes["skip-worker"].attempts, 1);
+    assert.equal(resumedNodes["failing-shell"].status, "skipped");
+    assert.match(resumedNodes.downstream.summary, /DOWNSTREAM_OK/);
+    // The completed worker was not re-run during the resume.
+    assert.equal(readLog(logFile).length, 1);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+test("MCP stdio rejects null preference, over-limit concurrency, and malformed resume mutations before queuing", async () => {
+  const tmpDir = makeTempDir("trihelm-v18-e2e-strict-");
+  const repoDir = path.join(tmpDir, "repo");
+  initRepo(repoDir);
+  const absent = path.join(tmpDir, "absent");
+  const server = startMcpServer(baseEnv(tmpDir, {
+    dshBin: absent,
+    zcodeBin: absent,
+    codexBin: absent,
+  }));
+  const jobsDir = path.join(tmpDir, "jobs");
+
+  try {
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "orchestrator_status",
+        arguments: { preference: null },
+      }),
+      /Invalid preference/i
+    );
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          maxConcurrency: 5,
+          nodes: [
+            { id: "S", kind: "shell", argv: [process.execPath, "-e", "console.log('x')"] },
+          ],
+        },
+      }),
+      /maximum is 4|maxConcurrency/i
+    );
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          preference: null,
+          nodes: [
+            { id: "S", kind: "shell", argv: [process.execPath, "-e", "console.log('x')"] },
+          ],
+        },
+      }),
+      /Invalid preference/i
+    );
+
+    const completed = readPayload(
+      await server.call("tools/call", {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: false,
+          nodes: [
+            { id: "S", kind: "shell", argv: [process.execPath, "-e", "console.log('VALID')"] },
+          ],
+        },
+      })
+    );
+    assert.equal(completed.status, "completed");
+
+    const jobsBefore = fs.existsSync(jobsDir)
+      ? fs.readdirSync(jobsDir).filter((name) => name.startsWith("job-") && name.endsWith(".json"))
+          .length
+      : 0;
+
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: { dagId: completed.dagId, preference: null },
+      }),
+      /Invalid preference/i
+    );
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: { dagId: completed.dagId, async: true, patchNodes: "not-an-array" },
+      }),
+      /patchNodes.*array/i
+    );
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: {
+          dagId: completed.dagId,
+          async: true,
+          patchNodes: [
+            {
+              id: "S",
+              forceRerun: true,
+              command: "echo both",
+              argv: ["echo", "both"],
+            },
+          ],
+        },
+      }),
+      /both .*command.*argv|exactly one execution mode/i
+    );
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: {
+          dagId: completed.dagId,
+          async: true,
+          rewireDependencies: [{ nodeId: "S", dependsOn: ["S"] }],
+        },
+      }),
+      /itself|cycle/i
+    );
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: { dagId: completed.dagId, async: true, skipNodes: [42] },
+      }),
+      /skipNodes/i
+    );
+
+    const jobsAfter = fs.existsSync(jobsDir)
+      ? fs.readdirSync(jobsDir).filter((name) => name.startsWith("job-") && name.endsWith(".json"))
+          .length
+      : 0;
+    assert.equal(jobsAfter, jobsBefore, "invalid async resumes must fail before job creation");
+
+    // A concurrent async resume must be rejected before a second job is
+    // created, not queued and failed later inside the job runner.
+    const runningResume = readPayload(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: {
+          dagId: completed.dagId,
+          async: true,
+          timeoutMs: 10_000,
+          patchNodes: [
+            {
+              id: "S",
+              forceRerun: true,
+              argv: [process.execPath, "-e", "setTimeout(() => {}, 5000)"],
+            },
+          ],
+        },
+      })
+    );
+    assert.equal(runningResume.status, "running");
+    expectMcpError(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: { dagId: completed.dagId, async: true },
+      }),
+      /DAG .* is already running/
+    );
+    const cancelledJob = readPayload(
+      await server.call("tools/call", {
+        name: "job_cancel",
+        arguments: { jobId: runningResume.jobId },
+      })
+    );
+    assert.equal(cancelledJob.cancelled, true);
+    const cancelledStatus = readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId: runningResume.jobId, waitSeconds: 10 },
+      })
+    );
+    assert.equal(cancelledStatus.status, "cancelled");
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+test("MCP stdio enforces graph timeout in sync and async dag_run and forwards node.timeoutMs", async () => {
+  const tmpDir = makeTempDir("trihelm-v18-e2e-timeout-");
+  const repoDir = path.join(tmpDir, "repo");
+  const logFile = path.join(tmpDir, "dsh-prompts.log");
+  initRepo(repoDir);
+  const mockDsh = writeMockDsh(tmpDir, { logFile, promptDelay: 5, quotaMarker: "QUOTA_EXHAUSTED", slowMarker: "SLOW_TIMEOUT" });
+  const absentCodex = path.join(tmpDir, "no-codex");
+  const server = startMcpServer(baseEnv(tmpDir, {
+    dshBin: mockDsh,
+    zcodeBin: MOCK_ZCODE,
+    codexBin: absentCodex,
+  }));
+
+  try {
+    // 1) Sync graph timeout aborts the active shell and returns a cancelled result.
+    const syncStarted = Date.now();
+    const syncTimedOut = readPayload(
+      await server.call(
+        "tools/call",
+        {
+          name: "dag_run",
+          arguments: {
+            cwd: repoDir,
+            async: false,
+            timeoutMs: 150,
+            nodes: [
+              {
+                id: "slow-shell",
+                kind: "shell",
+                argv: [process.execPath, "-e", "setTimeout(() => {}, 5000)"],
+              },
+            ],
+          },
+        },
+        10_000
+      )
+    );
+    assert.equal(syncTimedOut.status, "cancelled");
+    assert.ok(Date.now() - syncStarted < 2500, "sync DAG timeout was not applied promptly");
+
+    // 2) Async graph timeout is armed too and surfaces through the job result.
+    const asyncStarted = Date.now();
+    const started = readPayload(
+      await server.call("tools/call", {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: true,
+          timeoutMs: 150,
+          nodes: [
+            {
+              id: "slow-async-shell",
+              kind: "shell",
+              argv: [process.execPath, "-e", "setTimeout(() => {}, 5000)"],
+            },
+          ],
+        },
+      })
+    );
+    assert.equal(started.status, "running");
+    const asyncStatus = readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId: started.jobId, waitSeconds: 10 },
+      })
+    );
+    assert.equal(asyncStatus.status, "completed");
+    assert.equal(asyncStatus.result.status, "cancelled");
+    assert.ok(Date.now() - asyncStarted < 3000, "async DAG timeout was not applied");
+
+    // 3) node.timeoutMs must reach the backend runner. The mock DSH sleeps
+    // 1500ms for SLOW_TIMEOUT, so a forwarded 120ms timeout fails fast.
+    const nodeStarted = Date.now();
+    const nodeTimedOut = readPayload(
+      await server.call(
+        "tools/call",
+        {
+          name: "dag_run",
+          arguments: {
+            cwd: repoDir,
+            async: false,
+            timeoutMs: 10_000,
+            nodes: [
+              {
+                id: "slow-worker",
+                kind: "worker",
+                backend: "dsh",
+                permissionPolicy: "read_only",
+                prompt: "SLOW_TIMEOUT",
+                timeoutMs: 120,
+              },
+            ],
+          },
+        },
+        10_000
+      )
+    );
+    assert.equal(nodeTimedOut.status, "failed");
+    const slowWorker = nodeTimedOut.nodes.find((node) => node.id === "slow-worker");
+    assert.equal(slowWorker.status, "failed");
+    assert.ok(Date.now() - nodeStarted < 1200, "node.timeoutMs was not forwarded");
+    assert.match(
+      `${slowWorker.errorInfo?.errorKind || ""} ${slowWorker.errorTail || ""}`,
+      /timeout|timed out/i
+    );
+
+    // 4) Graph timeout is armed for dag_resume in both sync and async modes.
+    const resumeBase = readPayload(
+      await server.call("tools/call", {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: false,
+          nodes: [
+            {
+              id: "resume-slow",
+              kind: "shell",
+              argv: [process.execPath, "-e", "console.log('base')"],
+            },
+          ],
+        },
+      })
+    );
+    assert.equal(resumeBase.status, "completed");
+    const resumeStarted = Date.now();
+    const syncResume = readPayload(
+      await server.call(
+        "tools/call",
+        {
+          name: "dag_resume",
+          arguments: {
+            dagId: resumeBase.dagId,
+            async: false,
+            timeoutMs: 150,
+            patchNodes: [
+              {
+                id: "resume-slow",
+                forceRerun: true,
+                argv: [process.execPath, "-e", "setTimeout(() => {}, 5000)"],
+              },
+            ],
+          },
+        },
+        10_000
+      )
+    );
+    assert.equal(syncResume.status, "cancelled");
+    assert.ok(Date.now() - resumeStarted < 2500, "sync resume timeout was not applied");
+
+    const asyncResumeStarted = readPayload(
+      await server.call("tools/call", {
+        name: "dag_resume",
+        arguments: {
+          dagId: resumeBase.dagId,
+          async: true,
+          timeoutMs: 150,
+          patchNodes: [
+            {
+              id: "resume-slow",
+              forceRerun: true,
+              argv: [process.execPath, "-e", "setTimeout(() => {}, 5000)"],
+            },
+          ],
+        },
+      })
+    );
+    assert.equal(asyncResumeStarted.status, "running");
+    const asyncResume = readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId: asyncResumeStarted.jobId, waitSeconds: 10 },
+      })
+    );
+    assert.equal(asyncResume.status, "completed");
+    assert.equal(asyncResume.result.status, "cancelled");
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio E2E: zcode_run verdict/toolCalls/spill, zcode status handshake, async jobs, and zcode_close", async () => {
+  const tmpDir = makeTempDir("trihelm-zcode-e2e-");
+  const jobsDir = path.join(tmpDir, "jobs");
+  const metricsFile = path.join(tmpDir, "metrics.json");
+  const binDir = path.join(tmpDir, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const mockZcode = path.join(binDir, "zcode-mock.mjs");
+  fs.copyFileSync(MOCK_ZCODE, mockZcode);
+  const builtinConfig = path.join(binDir, "provider", "zcode-builtin.json");
+  fs.mkdirSync(path.dirname(builtinConfig), { recursive: true });
+  fs.writeFileSync(builtinConfig, "{}\n", "utf8");
+
+  const server = startMcpServer({
+      ...process.env,
+      ZCODE_BIN: mockZcode,
+      ZCODE_MAX_CONCURRENCY: "2",
+      ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "",
+      JOBS_DIR: jobsDir,
+      METRICS_FILE: metricsFile,
+    });
+  const call = server.call;
+  const notifications = server.notifications;
+
+  try {
+    const init = await call("initialize", { protocolVersion: "2025-03-26" });
+    assert.equal(init.result.serverInfo.version, EXPECTED_VERSION);
+    assert.match(EXPECTED_VERSION, /^\d+\.\d+\.\d+/);
+
+    const listed = await call("tools/list", {});
+    assertToolList(listed, [
+      "zcode_run",
+      "zcode_close",
+      "dsh_run",
+      "dsh_close",
+      "codex_run",
+      "orchestrator_status",
+    ]);
+
+    const statusRes = await call("tools/call", {
+      name: "orchestrator_status",
+      arguments: {},
+    });
+    const status = JSON.parse(statusRes.result.content[0].text);
+    assert.equal(status.version, EXPECTED_VERSION);
+    assert.equal(status.zcode.bin, mockZcode);
+    assert.equal(status.zcode.exists, true);
+    assert.equal(status.zcode.builtinConfig, builtinConfig);
+    assert.equal(status.zcode.builtinConfigExists, true);
+    assert.equal(status.zcode.appServerHandshake.ok, true);
+    assert.equal(status.zcode.appServerHandshake.capabilities.builtinConfigEnv, builtinConfig);
+    assert.equal(status.zcode.appServerHandshake.capabilities.protocolVersion, "0.18.0");
+    assert.equal(status.zcode.pool.maxConcurrency, 2);
+
+    const runRes = await call("tools/call", {
+      name: "zcode_run",
+      arguments: {
+        prompt: "HUGE_BAD_VERDICT",
+        cwd: tmpDir,
+        verdictMode: true,
+        taskId: "task-zcode-verdict",
+        timeoutMs: 20_000,
+      },
+      _meta: { progressToken: "zcode-tok" },
+    });
+    assert.notEqual(runRes.result.isError, true);
+    const run = JSON.parse(runRes.result.content[0].text);
+    assert.equal(run.backend, "zcode-app-server");
+    assert.equal(run.verdictMode, true);
+    assert.equal(run.parsedVerdict.verdict, "REJECTED");
+    assert.equal(run.parsedVerdict.originalVerdict, "ACCEPTED");
+    assert.match(run.verdictConsistencyWarning, /downgraded to REJECTED/);
+    assert.equal(run.toolCallsSummary.total, 16);
+    assert.equal(run.toolCallsSummary.failed, 1);
+    assert.equal(run.toolCalls.length, 5);
+    assert.ok(run.toolCallsLogFile && fs.existsSync(run.toolCallsLogFile));
+    assert.equal(run.outputTruncated, true);
+    assert.ok(run.outputTotalChars > 130_000);
+    assert.ok(run.outputFile && fs.existsSync(run.outputFile));
+    assert.match(fs.readFileSync(run.outputFile, "utf8"), /TAIL_SENTINEL_130K/);
+    assert.match(run.response, /Edit/);
+    assert.match(run.response, /NotebookEdit/);
+    assert.equal(typeof run.sessionId, "string");
+    assert.equal(run.usage.input_tokens, 100);
+    assert.equal(run.usage.cached_input_tokens, 20);
+    assert.equal(run.usage.output_tokens, 50);
+    assert.equal(run.cost, 0.42);
+    assert.equal(run.model, "glm-5");
+    assert.equal(run.provider, "zcode");
+    assert.equal(run.taskSummary.taskId, "task-zcode-verdict");
+
+    // Verdict mode must reject a resumable sessionId
+    const badVerdict = await call("tools/call", {
+      name: "zcode_run",
+      arguments: {
+        prompt: "x",
+        cwd: tmpDir,
+        verdictMode: true,
+        sessionId: run.sessionId,
+      },
+    });
+    assert.equal(badVerdict.result.isError, true);
+    assert.match(badVerdict.result.content[0].text, /fresh verifier context/);
+
+    // Async path shares the same job manager
+    const asyncRes = await call("tools/call", {
+      name: "zcode_run",
+      arguments: { prompt: "ASYNC_ZCODE", cwd: tmpDir, async: true },
+    });
+    const asyncBody = JSON.parse(asyncRes.result.content[0].text);
+    assert.match(asyncBody.jobId, /^job-/);
+    const polled = await call("tools/call", {
+      name: "job_status",
+      arguments: { jobId: asyncBody.jobId, waitSeconds: 5 },
+    });
+    const polledBody = JSON.parse(polled.result.content[0].text);
+    assert.equal(polledBody.status, "completed");
+    assert.match(polledBody.result.response, /ECHO:ASYNC_ZCODE/);
+
+    const closeRes = await call("tools/call", {
+      name: "zcode_close",
+      arguments: { sessionId: run.sessionId },
+    });
+    const closed = JSON.parse(closeRes.result.content[0].text);
+    assert.equal(closed.closed, true);
+    assert.equal(closed.sessionId, run.sessionId);
+    assert.equal(typeof closed.workerId, "string");
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
