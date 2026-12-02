@@ -51,14 +51,17 @@ node install.mjs
 | 场景 | 自动交给谁 | 说明 |
 | :--- | :--- | :--- |
 | **问答 / 读代码 / 文档配置微调 / 30 行内单文件小改** | **Antigravity 主控（Gemini 4 Neon）** | 严格限定小改动直接完成，不再顺手把多文件需求或大段测试留在主控里自己硬写 |
-| **常规功能开发 / 修 Bug / 写单元测试（≥ 2 个文件或 > 30 行）** | **DeepSeek Harness + ZCode 双主力（`dsh_run` / `zcode_run`）** | 两个都是默认主力，可以任选一个，也可以拆开并行：DSH 走 3 路 ACP 并发池，ZCode 走 3 路 `app-server` 并发池（1M 上下文 GLM 模型，优先走 GLM 路由组如 `group/glm` 或本机默认模型）。简单修 Bug、样板代码和单测用 `low` 提速，默认 `high` 处理多文件复杂功能，整仓大改再用 `max`；拆成 2～4 条独立轨道时，直接分到两个池子里跑。 |
+| **常规功能开发 / 修 Bug / 写单元测试（≥ 2 个文件或 > 30 行）** | **DeepSeek Harness + ZCode 双主力（`dsh_run` / `zcode_run`）** | 两个都是默认主力，可以任选一个，也可以拆开并行：DSH 走 3 路 ACP 并发池，ZCode 走 3 路 `app-server` 并发池（1M 上下文 GLM 模型，优先走 GLM 路由组如 `group/glm` 或本机默认模型）。简单修 Bug、样板代码和单测用 `low` 提速，默认 `high` 处理多文件复杂功能，整仓大改再用 `max`；拆成 2～4 条独立轨道时，直接分到两个池子里跑。只有一个任务时按任务形态选：文件多、跨模块读得多或整仓大改优先 **ZCode**（1M 上下文 GLM）；常规多文件改动、修 Bug 和单测挑当前空闲且健康的池子，两边都空闲就默认 DSH，你更想用 GLM 或上下文偏大就走 ZCode。 |
 | **初版前端美学设计 / 复杂多文件重构** | **Antigravity 内建 Claude Opus 5.5** | 遇到初版视觉设计会先一句话问你要不要切 Opus 5.5（审美更好）；如果 Opus 没额度就由 Gemini 4 Neon 接手，视觉定型后的常规增补交给 DSH 或 ZCode 省额度 |
 | **日常代码复查 / 跨文件排错 / 生图修图** | **Codex Sol（`gpt-6.2-sol`）** | 日常主力；生图/修图/透明背景抠图优先走 **ChatGPT 内置 `image_gen`**（无需额外 `OPENAI_API_KEY`），支持传本地参考图 `images`；DSH / ZCode 都忙或没额度时也能兜底编码 |
 | **极难算法 / 深层并发死锁 / 连卡 2 次** | **Codex Astra（`gpt-6.2-astra`）** | 严格控频，只在真正攻不下的硬骨头上单次只读诊断，不浪费在日常小活上；落地和后续复查交回 DSH / ZCode / Sol |
 
 重要改动需要换模型复查时，尽量找不同模型：DSH 写的代码交给 **ZCode** 或 **Codex Sol**；ZCode 写的代码交给 **DSH** 或 **Codex Sol**；Neon / Opus 写的代码交给 **Codex Sol**、**DSH** 或 **ZCode**。哪边没额度就换另一边：DSH 空了先推荐 **ZCode 和 Codex Sol**，ZCode 空了先推荐 **DSH 和 Codex Sol**。换之前一定先说明情况、等你确认，绝不悄悄切走。
 
-### 核心工程保障（`v1.5.0`）
+### 核心工程保障（`v1.6.0`）
+- **DSH 和 ZCode 共用一套并发池底座（`server/lib/worker-pool.mjs`）**：两边现在用同一套并发池实现，stdio 管道断开时不会把进程带崩，同一会话的续接会排队执行，等待中的任务交接不会丢失，结束时能干净退出并释放资源。
+- **状态检查并行执行（`orchestrator_status`）**：Codex CLI、DSH ACP 和 ZCode app-server 的连通检查会同时进行，启动排查更快。
+- **L1A 单任务分流更明确**：大上下文 / 整仓任务优先 ZCode（1M 上下文 GLM 路由组如 `group/glm`）；常规多文件改动挑空闲且健康的池子；2～4 条独立轨道同时分到两个池子并行。
 - **零计时器事件唤醒（`server/wait-job.mjs`）**：长任务走异步后台，跑完后 100ms 内自动唤醒 Antigravity，并在唤醒摘要中直接带上 `taskId`、返工统计、复查一致性提示和连续报错刹车标记，等待期间不消耗 token、不设轮询计时器。
 - **ZCode 并发池与 1M 上下文**：`zcode_run` 走本机 `zcode app-server --stdio`，默认 3 路并发；默认沿用本机 ZCode 已选好的模型，支持 1M 上下文的整仓任务，收尾用 `zcode_close` 释放会话。简单活、样板代码和单测用 `low`，复杂多文件用 `high`，整仓大改再用 `max`。
 - **派发前冷却拦截与透明额度保护**：按错误类型分时长冷却（临时限流 3 分钟、额度耗尽 30 分钟、登录失效仅提示不锁死），冷却期内自动提前拦截提醒（可传 `ignoreCooldown: true` 强行重试）；任何外派出错第一时间一句话通知，遇到额度空 **0 次重试、绝不静默偷切其他通道**。

@@ -10,11 +10,13 @@ description: >-
   and fresh-context structured Verdict cross-verification.
 ---
 
-# 主控自主路由、多模型协作与验收规范（Trihelm v1.5）
+# 主控自主路由、多模型协作与验收规范（Trihelm v1.6.0）
 
 Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派单、Worktree 隔离与串行合并、失败升级、确定性检查与独立复查）**，统筹本机 **DeepSeek Harness（`dsh` 3 槽并发池）**、**ZCode（`zcode_run`，`zcode app-server --stdio` 3 槽并发池，优先使用 GLM 路由组如 `group/glm` / 1M 上下文 GLM 模型）**、**Codex CLI（`GPT-6.2 Astra` / `GPT-6.2 Sol`）** 以及 **Antigravity 本体模型（Gemini 4 Neon / 内建 Claude Opus 5.5）**。
 
 > **自主触发原则**：无需等用户点名具体后端，收到任务后直接按下方路由决策树自主分派，并在外派前用**一句话简报路由理由**；若用户明确指定模型或要求“你自己直接写”，立即服从用户覆盖。
+
+> **v1.6.0 内部统一**：DSH 与 ZCode 现在共用 `server/lib/worker-pool.mjs` 这一套并发池底座——stdio 管道断开时不会把进程带崩、同一会话的续接会排队执行、等待中的任务交接不会丢失、结束时能干净退出并释放资源。`orchestrator_status` 会同时检查 Codex CLI、DSH ACP 和 ZCode app-server 的连通状态，启动排查更快。
 
 ---
 
@@ -29,6 +31,14 @@ Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派
 | **L1C · Codex 日常高频主力** | `codex_review` / `codex_run` | **GPT-6.2 Sol**（日常默认 `medium`；复杂排障/高危验收 `high`） | **Codex 侧默认首选**：日常 PR/Diff 独立交叉复查（高检出、低误报）、常规跨文件 Bug 排查、常规设计复核、轻量/中等常规编码及 DSH/ZCode 兜底 | 日常遇到疑难先让 Sol (`high`) 或 Neon 攻关；确实解不动再升 Astra |
 | **图像生成/编辑（优先）** | `codex_run`（内置 `$imagegen` / `image_gen`） | **ChatGPT 图像模型**（经 **GPT-6.2 Sol**, `low`/`medium` 调度，无需 `OPENAI_API_KEY`） | **所有位图生成与编辑首选**（照片、插画、UI 概念图、产品图、透明背景抠图、风格迁移），优先于 Antigravity 内建 `image-generator` | 绝不为此消耗 Astra 额度；传参考图/待修图用 `images: [...]`；项目素材通过 `workspace-write` + `allowedPaths` 落盘到工作区（或由主控从 `~/.codex/generated_images/` 复制）；仅当 ChatGPT 图像通道出错/配额空（先一句话汇报）或用户点名时再降级至内建 `image-generator` |
 | **L2 · 低频重型外脑（严格控频）** | `codex_run`（`async: true`） | **GPT-6.2 Astra**（`high` / `xhigh` / `max` / `ultra`） | **低频高门槛触发**：仅限前沿科研/数学/极难算法、Neon + Sol (`high`) 仍无法定位的跨服务并发/性能死锁、或连续失败 ≥ 2 次后的升级 | **严控调用频次**：日常审查/常规排障一律先用 Sol；确需调用时把精简上下文攒齐一次 `read-only` 问透，落地与复核交回 DSH/ZCode/Sol，禁止零碎反复调 Astra 或做大段重写 |
+
+### L1A 单任务分流规则（DSH vs ZCode，照此判断即可）
+
+同一时刻只有一个编码/测试任务时，按任务形态选池子，不要凭习惯随手点一个。派单前先看 `orchestrator_status` 里的池状态：
+
+1. **大上下文 / 整仓任务**（涉及文件多、跨模块阅读量大，或需要 1M 上下文做汇总、统一重构）→ 优先 **`zcode_run`**，走 1M 上下文 GLM 路由组（如 `group/glm`）或本机已配置的 ZCode 默认模型。
+2. **常规多文件改动 / 修 Bug / 补单测** → 挑当前**空闲且健康**的那个 L1A 池；正在冷却、或 3 个 worker 全在忙的池直接跳过。两边都空闲时，常规聚焦改动**默认 `dsh_run`**；用户偏好 GLM 或上下文偏大时改走 **`zcode_run`**。
+3. **2～4 条独立轨道** → 每条轨道单独 `worktree_create`，然后**同时**分给 `dsh_run` 和 `zcode_run` 并行跑，不要把所有活堆在同一个池子里。
 
 ---
 
