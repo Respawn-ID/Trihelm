@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+
 export const VERDICT_OUTPUT_SCHEMA = {
   type: "object",
   required: ["verdict", "summary", "commands_run", "findings", "unverified"],
@@ -169,7 +172,67 @@ export function validateVerdictObject(obj) {
   return { ok: true, verdict: obj };
 }
 
-export function parseVerdictResponse(text) {
+/**
+ * Validate finding evidence anchors against the real working tree. Warnings are
+ * intentionally advisory: a parsed verdict is still returned so callers can
+ * surface hallucinated paths/line ranges without discarding a reviewer's
+ * otherwise usable output.
+ */
+export function collectVerdictEvidenceWarnings(verdict, { cwd } = {}) {
+  if (!cwd || typeof cwd !== "string") return [];
+  const root = path.resolve(cwd);
+  const findings = Array.isArray(verdict?.findings) ? verdict.findings : [];
+  const warnings = [];
+  for (let i = 0; i < findings.length; i += 1) {
+    const finding = findings[i];
+    if (!finding || typeof finding !== "object") continue;
+    const label = `finding ${i + 1}`;
+    const file = typeof finding.file === "string" ? finding.file.trim() : "";
+    if (!file) {
+      warnings.push(`${label}: missing file path.`);
+      continue;
+    }
+    const absolute = path.isAbsolute(file) ? path.resolve(file) : path.resolve(root, file);
+    const relative = path.relative(root, absolute);
+    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+      warnings.push(`${label}: cited path escapes the working directory (${file}).`);
+      continue;
+    }
+    let stat = null;
+    try {
+      stat = fs.statSync(absolute);
+    } catch {
+      warnings.push(`${label}: cited file does not exist (${file}).`);
+      continue;
+    }
+    if (!stat.isFile()) {
+      warnings.push(`${label}: cited path is not a file (${file}).`);
+      continue;
+    }
+    let lineCount = 0;
+    try {
+      const content = fs.readFileSync(absolute, "utf8");
+      lineCount = content.length === 0 ? 1 : content.split(/\r?\n/).length;
+    } catch {
+      warnings.push(`${label}: cited file could not be read (${file}).`);
+      continue;
+    }
+    const start = Number(finding.line_start);
+    const end = Number(finding.line_end);
+    if (Number.isFinite(start) && start > 0 && start > lineCount) {
+      warnings.push(`${label}: line_start ${start} exceeds file length ${lineCount} (${file}).`);
+    }
+    if (Number.isFinite(end) && end > 0 && end > lineCount) {
+      warnings.push(`${label}: line_end ${end} exceeds file length ${lineCount} (${file}).`);
+    }
+    if (Number.isFinite(start) && Number.isFinite(end) && start > 0 && end > 0 && end < start) {
+      warnings.push(`${label}: line_end ${end} is before line_start ${start} (${file}).`);
+    }
+  }
+  return warnings;
+}
+
+export function parseVerdictResponse(text, options = {}) {
   if (typeof text !== "string" || !text.trim()) {
     return { ok: false, warning: "Empty response text." };
   }
@@ -193,7 +256,12 @@ export function parseVerdictResponse(text) {
     try {
       const parsed = JSON.parse(raw);
       const checked = validateVerdictObject(parsed);
-      if (checked.ok) return checked;
+      if (checked.ok) {
+        const evidenceWarnings = collectVerdictEvidenceWarnings(checked.verdict, options);
+        return evidenceWarnings.length > 0
+          ? { ...checked, evidenceWarnings }
+          : checked;
+      }
       lastErr = checked.warning;
     } catch (err) {
       lastErr = err.message;

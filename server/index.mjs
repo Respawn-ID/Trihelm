@@ -27,15 +27,16 @@ import {
   resolveZcodeBuiltinConfig,
 } from "./lib/paths.mjs";
 import { auditScopeAfterRun, captureGitSnapshot, resolveScopeConfig } from "./lib/scope.mjs";
-import { TelemetryStore } from "./lib/telemetry.mjs";
+import { TelemetryStore, VALID_TASK_TYPES } from "./lib/telemetry.mjs";
 import { parseVerdictResponse, prepareVerdictArgs } from "./lib/verdict.mjs";
+import { buildRoutingOverview } from "./lib/router.mjs";
 import { normalizeConcurrency } from "./lib/worker-pool.mjs";
 import { worktreeCleanup, worktreeCreate, worktreeList } from "./lib/worktree.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WAIT_JOB_SCRIPT = path.join(__dirname, "wait-job.mjs");
 
-const SERVER_VERSION = "1.6.0";
+const SERVER_VERSION = "1.7.0";
 const CODEX_BIN = resolveCodexBin();
 const DSH_BIN = resolveDshBin();
 const DSH_MAX_CONCURRENCY = normalizeConcurrency(process.env.DSH_MAX_CONCURRENCY);
@@ -357,11 +358,14 @@ async function runCodex(args, { signal, onProgress, isAsync = false } = {}) {
     };
 
     if (verdictPrep.active) {
-      const parsed = parseVerdictResponse(finalResponse);
+      const parsed = parseVerdictResponse(finalResponse, { cwd });
       if (parsed.ok) {
         payload.parsedVerdict = parsed.verdict;
         if (parsed.consistencyWarning) {
           payload.verdictConsistencyWarning = parsed.consistencyWarning;
+        }
+        if (parsed.evidenceWarnings?.length > 0) {
+          payload.verdictEvidenceWarnings = parsed.evidenceWarnings;
         }
       } else {
         payload.verdictParseWarning = parsed.warning;
@@ -679,11 +683,14 @@ async function runPooledBackend({
     backend === "zcode" ? payload.response || "" : payload.response;
   if (verdictPrep.active) {
     payload.verdictMode = true;
-    const parsed = parseVerdictResponse(rawResponse);
+    const parsed = parseVerdictResponse(rawResponse, { cwd });
     if (parsed.ok) {
       payload.parsedVerdict = parsed.verdict;
       if (parsed.consistencyWarning) {
         payload.verdictConsistencyWarning = parsed.consistencyWarning;
+      }
+      if (parsed.evidenceWarnings?.length > 0) {
+        payload.verdictEvidenceWarnings = parsed.evidenceWarnings;
       }
     } else {
       payload.verdictParseWarning = parsed.warning;
@@ -1114,7 +1121,7 @@ class JobManager {
 
 const jobManager = new JobManager(JOBS_DIR);
 
-async function checkStatus() {
+async function checkStatus(args = {}) {
   const result = {
     version: SERVER_VERSION,
     codex: {
@@ -1196,6 +1203,33 @@ async function checkStatus() {
     : Promise.resolve();
 
   await Promise.all([codexCheck, dshCheck, zcodeCheck]);
+
+  const dshPoolStats = dshPool.getPoolStats();
+  const zcodePoolStats = zcodePool.getPoolStats();
+  result.dsh.pool = dshPoolStats;
+  result.zcode.pool = zcodePoolStats;
+
+  const requestedTaskType =
+    typeof args?.taskType === "string" && args.taskType.trim()
+      ? args.taskType.trim().toLowerCase()
+      : null;
+  result.routing = buildRoutingOverview({
+    routingStats: telemetry.getRoutingStatsSnapshot(),
+    poolStates: {
+      dsh: {
+        available: result.dsh.exists && result.dsh.acpHandshake?.ok !== false,
+        busyWorkers: dshPoolStats.busyWorkers,
+        maxConcurrency: dshPoolStats.maxConcurrency,
+      },
+      zcode: {
+        available: result.zcode.exists && result.zcode.appServerHandshake?.ok !== false,
+        busyWorkers: zcodePoolStats.busyWorkers,
+        maxConcurrency: zcodePoolStats.maxConcurrency,
+      },
+    },
+    activeCooldowns: result.telemetry.activeCooldowns,
+    taskType: requestedTaskType,
+  });
 
   return result;
 }
@@ -1279,6 +1313,12 @@ const TASK_CONTROL_PROPERTIES = {
     description:
       "Optional stable task identifier to group retries/rework attempts, track rework metrics, and detect repeated failure loops.",
   },
+  taskType: {
+    type: "string",
+    enum: VALID_TASK_TYPES,
+    description:
+      "Optional task category for adaptive worker-pool routing telemetry (feature, bugfix, test, refactor, large_context, review, general).",
+  },
   acceptance: {
     type: "string",
     description:
@@ -1302,6 +1342,12 @@ const TOOLS = [
         includePoolDetails: {
           type: "boolean",
           description: "Include detailed DSH ACP pool stats (default true).",
+        },
+        taskType: {
+          type: "string",
+          enum: VALID_TASK_TYPES,
+          description:
+            "Optional task category to include a focused `routing.activeRecommendation` for that task type.",
         },
       },
       additionalProperties: false,
@@ -1381,6 +1427,7 @@ const TOOLS = [
         },
         prompt: { type: "string", description: "Optional custom review focus / instructions." },
         taskId: TASK_CONTROL_PROPERTIES.taskId,
+        taskType: TASK_CONTROL_PROPERTIES.taskType,
         ignoreCooldown: TASK_CONTROL_PROPERTIES.ignoreCooldown,
         async: {
           type: "boolean",
@@ -1411,7 +1458,7 @@ const TOOLS = [
         },
         provider: {
           type: "string",
-          description: "Optional DSH model provider override (e.g. 'magpie', 'magpie-responses', 'deepseek-official').",
+          description: "Optional DSH model provider override (e.g. 'deepseek-official', 'custom-router').",
         },
         model: {
           type: "string",
@@ -1718,7 +1765,7 @@ async function handleMcpRequest(msg) {
       let payload;
 
       if (name === "orchestrator_status") {
-        payload = await checkStatus();
+        payload = await checkStatus(toolArgs);
       } else if (name === "codex_run") {
         payload = await dispatchBackendTool({
           toolName: name,

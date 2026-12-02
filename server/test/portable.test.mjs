@@ -229,3 +229,35 @@ test("dsh-pool.mjs resolveDshModelOption adapts across official model names and 
   assert.equal(unknown.needsSwitch, false);
   assert.equal(unknown.value, '["deepseek-account","deepseek-flash"]');
 });
+
+test("shipped runtime sources contain no private provider or personal environment names", () => {
+  // Private/work-only routing groups must never leak into the portable
+  // distribution. `magpie` is the historical internal provider alias.
+  const FORBIDDEN_PRIVATE_NAMES = [/magpie/i];
+  const roots = [
+    path.join(REPO_ROOT, "install.mjs"),
+    path.join(REPO_ROOT, "plugin.json"),
+    path.join(REPO_ROOT, "server", "index.mjs"),
+    path.join(REPO_ROOT, "server", "lib"),
+  ];
+
+  const files = [];
+  const walk = (target) => {
+    const stat = fs.statSync(target);
+    if (stat.isFile()) {
+      if (target.endsWith(".mjs") || target.endsWith(".json")) files.push(target);
+      return;
+    }
+    for (const entry of fs.readdirSync(target)) {
+      walk(path.join(target, entry));
+    }
+  };
+  for (const root of roots) walk(root);
+
+  for (const file of files) {
+    const content = fs.readFileSync(file, "utf8");
+    for (const pattern of FORBIDDEN_PRIVATE_NAMES) {
+      assert.doesNotMatch(content, pattern, `private name ${pattern} leaked into ${file}`);
+    }
+  }
+});
