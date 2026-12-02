@@ -133,6 +133,88 @@ rl.on("line", (line) => {
   return file;
 }
 
+function writeSettledPermissionDsh(
+  tmpDir,
+  resultFile,
+  { name = "settled-permission-dsh" } = {}
+) {
+  const file = path.join(tmpDir, `${name}.mjs`);
+  fs.writeFileSync(
+    file,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+
+const RESULT_FILE = ${JSON.stringify(resultFile)};
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const sessionId = "settled-permission-session";
+const permissionId = 9101;
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "settled-permission-dsh" } } });
+    return;
+  }
+
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId, configOptions: [] } });
+    return;
+  }
+
+  if (msg.method === "session/prompt") {
+    // One stdout write keeps the terminal prompt response and the permission
+    // request in the same readline batch, exactly like a backend that asks for
+    // authority immediately after settling the turn.
+    process.stdout.write(
+      JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } }) +
+        "\\n" +
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: permissionId,
+          method: "session/request_permission",
+          params: {
+            sessionId,
+            toolCall: {
+              kind: "edit",
+              title: "edit notes.txt",
+              rawInput: { file_path: "notes.txt" },
+            },
+            options: [
+              { optionId: "allow-1", kind: "allow_once" },
+              { optionId: "deny-1", kind: "reject_once" },
+            ],
+          },
+        }) +
+        "\\n"
+    );
+    return;
+  }
+
+  if (msg.id === permissionId) {
+    fs.writeFileSync(RESULT_FILE, JSON.stringify(msg.result || null));
+    return;
+  }
+
+  if (msg.id !== undefined) {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
 function startMcpServer(env) {
   const child = spawn(process.execPath, [SERVER_ENTRY], {
     stdio: ["pipe", "pipe", "pipe"],
@@ -1781,5 +1863,390 @@ test("MCP strict taskType validation rejects invalid strings/numbers and accepts
   } finally {
     await server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Pass-2 surgical fixes (small-shape Beta, cooldown parity, attribution,
+//    legacy migration, backend-stop accounting, DSH prompt settlement)
+// ---------------------------------------------------------------------------
+
+test("small-shape Beta sampling uses exact Gamma variates with correct variance", () => {
+  const sampleCount = 50_000;
+  const rng = mulberry32(20260701);
+  let sum = 0;
+  let sumSq = 0;
+  for (let i = 0; i < sampleCount; i += 1) {
+    const value = sampleBeta(0.999999, 1, rng);
+    assert.ok(Number.isFinite(value));
+    assert.ok(value >= 0 && value <= 1);
+    sum += value;
+    sumSq += value * value;
+  }
+  const mean = sum / sampleCount;
+  const variance = sumSq / sampleCount - mean * mean;
+  const alpha = 0.999999;
+  const beta = 1;
+  const theoretical =
+    (alpha * beta) / ((alpha + beta) ** 2 * (alpha + beta + 1));
+  assert.ok(Math.abs(theoretical - 0.08333) < 0.0001, "fixture sanity check");
+  assert.ok(
+    Math.abs(variance - theoretical) < 0.005,
+    `Beta(0.999999, 1) variance ${variance} must track theoretical ${theoretical}`
+  );
+
+  const tiny = [];
+  for (let seed = 1; seed <= 40; seed += 1) {
+    tiny.push(sampleBeta(1e-6, 1e-6, mulberry32(seed)));
+  }
+  for (const value of tiny) {
+    assert.ok(Number.isFinite(value), "subnormal shapes must stay finite");
+    assert.ok(value >= 0 && value <= 1, "subnormal shapes must stay in [0, 1]");
+  }
+  assert.ok(
+    tiny.some((value) => Math.abs(value - 0.5) > 1e-9),
+    "subnormal shapes must not all collapse to 0.5"
+  );
+});
+
+test("router exact-key cooldown matches checkCooldown despite mismatched backend metadata", () => {
+  const tmp = makeTempDir("trihelm-v17-cooldown-parity-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const now = Date.now();
+    const defaultKey = resolveModelKey("dsh_run", {});
+    fs.writeFileSync(
+      metricsFile,
+      JSON.stringify({
+        version: 3,
+        cooldowns: {
+          [defaultKey]: {
+            errorKind: "rate_limited",
+            // Stale/mismatched metadata must not let dispatch and the router
+            // disagree about the exact default key.
+            backend: "zcode",
+            blocksDispatch: true,
+            recordedAt: new Date(now).toISOString(),
+            expiresAt: new Date(now + 60_000).toISOString(),
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    const store = new TelemetryStore(metricsFile);
+    const checked = store.checkCooldown("dsh_run", {}, now);
+    assert.equal(checked.blocked, true, "dispatch blocks the exact key");
+
+    const recommendation = recommendWorkerPool({
+      taskType: "feature",
+      routingStats: {},
+      poolStates: {
+        dsh: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+        zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+      },
+      activeCooldowns: store.readState().cooldowns,
+      rng: mulberry32(9),
+      now,
+    });
+    assert.equal(
+      recommendation.candidates.find((c) => c.poolId === "dsh").cooldownBlocked,
+      checked.blocked,
+      "router must agree with checkCooldown for the same exact key"
+    );
+    assert.equal(recommendation.recommendedPool, "zcode");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("scope-violating retry preserves pendingRejection and the reviewed author", () => {
+  const tmp = makeTempDir("trihelm-v17-scope-pending-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const store = new TelemetryStore(metricsFile);
+    const now = Date.now();
+    const taskId = "scope-pending-task";
+
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId },
+      ok: true,
+      durationMs: 40,
+      now,
+    });
+    store.recordCall({
+      tool: "codex_run",
+      args: { taskType: "review", taskId, verdictMode: true },
+      ok: true,
+      result: { parsedVerdict: { verdict: "REJECTED" } },
+      now: now + 1_000,
+    });
+
+    store.recordCall({
+      tool: "zcode_run",
+      args: { taskType: "feature", taskId },
+      ok: true,
+      durationMs: 40,
+      result: {
+        scopeAudit: {
+          violations: [{ path: "src/secret.env", reason: "forbidden_path" }],
+        },
+      },
+      now: now + 2_000,
+    });
+
+    let state = store.readState();
+    assert.equal(
+      state.tasks[taskId].authorPoolId,
+      "dsh",
+      "a scope-violating retry must not steal authorship"
+    );
+    assert.equal(state.tasks[taskId].authorTaskType, "feature");
+    assert.deepEqual(state.tasks[taskId].pendingRejection, {
+      authorPoolId: "dsh",
+      authorTaskType: "feature",
+    });
+    let routing = store.getRoutingStatsSnapshot(now + 2_001);
+    assert.equal(routing.feature.dsh.confirmedReworks, 0);
+    assert.equal(routing.feature.zcode.scopeViolations, 1);
+
+    // Only a clean rework confirms the rejection and moves authorship.
+    store.recordCall({
+      tool: "zcode_run",
+      args: { taskType: "feature", taskId },
+      ok: true,
+      durationMs: 40,
+      now: now + 3_000,
+    });
+    state = store.readState();
+    assert.equal(state.tasks[taskId].authorPoolId, "zcode");
+    assert.equal(state.tasks[taskId].pendingRejection, false);
+    routing = store.getRoutingStatsSnapshot(now + 3_001);
+    assert.equal(routing.feature.dsh.confirmedReworks, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("legacy review-only task records start implAttempts at zero", () => {
+  const tmp = makeTempDir("trihelm-v17-legacy-impl-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const now = Date.now();
+    const anchor = new Date(now).toISOString();
+    fs.writeFileSync(
+      metricsFile,
+      JSON.stringify({
+        version: 3,
+        tasks: {
+          "legacy-review": {
+            taskId: "legacy-review",
+            attempts: 1,
+            verdictRejections: 1,
+            lastTool: "codex_review",
+            lastStatus: "verdict_rejected",
+            updatedAt: anchor,
+          },
+          "legacy-rejections": {
+            taskId: "legacy-rejections",
+            attempts: 2,
+            verdictRejections: 2,
+            lastTool: "codex_run",
+            updatedAt: anchor,
+          },
+          "legacy-normal": {
+            taskId: "legacy-normal",
+            attempts: 3,
+            verdictRejections: 0,
+            lastTool: "dsh_run",
+            updatedAt: anchor,
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    const store = new TelemetryStore(metricsFile);
+    let state = store.readState();
+    assert.equal(state.tasks["legacy-review"].implAttempts, 0);
+    assert.equal(state.tasks["legacy-rejections"].implAttempts, 0);
+    assert.equal(
+      state.tasks["legacy-normal"].implAttempts,
+      3,
+      "non-review legacy records keep the historical attempts fallback"
+    );
+
+    let index = 0;
+    for (const taskId of ["legacy-review", "legacy-rejections", "legacy-normal"]) {
+      store.recordCall({
+        tool: "dsh_run",
+        args: { taskType: "feature", taskId },
+        ok: true,
+        durationMs: 10,
+        now: now + index * 1_000,
+      });
+      index += 1;
+    }
+    state = store.readState();
+    assert.equal(state.tasks["legacy-review"].implAttempts, 1);
+    assert.equal(state.tasks["legacy-review"].reworkAttempts, 0);
+    assert.equal(state.tasks["legacy-rejections"].implAttempts, 1);
+    assert.equal(state.tasks["legacy-rejections"].reworkAttempts, 0);
+    assert.equal(state.tasks["legacy-normal"].implAttempts, 4);
+    assert.equal(state.tasks["legacy-normal"].reworkAttempts, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("backend stop preserves active cooldowns and execution-error streaks", () => {
+  const tmp = makeTempDir("trihelm-v17-backend-stop-state-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const now = Date.now();
+    const defaultKey = resolveModelKey("dsh_run", {});
+    const loopKey = "err|task:backend-stop";
+    fs.writeFileSync(
+      metricsFile,
+      JSON.stringify({
+        version: 3,
+        cooldowns: {
+          [defaultKey]: {
+            errorKind: "rate_limited",
+            backend: "dsh",
+            blocksDispatch: true,
+            recordedAt: new Date(now).toISOString(),
+            expiresAt: new Date(now + 60_000).toISOString(),
+          },
+        },
+        loops: {
+          [loopKey]: {
+            scopeKey: "task:backend-stop",
+            reason: "repeated_error",
+            fingerprint: "err:boom",
+            consecutiveFailures: 3,
+            lastTool: "dsh_run",
+            lastModel: defaultKey,
+            updatedAt: new Date(now).toISOString(),
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    const store = new TelemetryStore(metricsFile);
+    assert.equal(store.checkCooldown("dsh_run", {}, now).blocked, true);
+
+    store.recordCall({
+      tool: "dsh_run",
+      args: { taskType: "feature", taskId: "backend-stop" },
+      ok: true,
+      durationMs: 15,
+      result: { stopReason: "prompt_stopped" },
+      now,
+    });
+
+    const state = store.readState();
+    assert.ok(
+      Object.prototype.hasOwnProperty.call(state.cooldowns, defaultKey),
+      "a backend stop must not clear an active cooldown"
+    );
+    assert.equal(state.loops[loopKey].consecutiveFailures, 3);
+    assert.equal(
+      state.daily[localDateKey(now)][defaultKey].succeeded,
+      0,
+      "a backend stop is not a routing success"
+    );
+    assert.equal(state.daily[localDateKey(now)][defaultKey].failed, 1);
+    assert.equal(state.routingStats.feature, undefined);
+    assert.equal(state.tasks["backend-stop"].authorPoolId, null);
+    assert.equal(state.tasks["backend-stop"].lastStatus, "cancelled");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("malformed cooldown errorKind survives getSummary and prune", () => {
+  const tmp = makeTempDir("trihelm-v17-cooldown-errorkind-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const now = Date.now();
+    const defaultKey = resolveModelKey("dsh_run", {});
+    fs.writeFileSync(
+      metricsFile,
+      JSON.stringify({
+        version: 3,
+        cooldowns: {
+          [defaultKey]: {
+            errorKind: { toString: null },
+            backend: "dsh",
+            blocksDispatch: true,
+            recordedAt: new Date(now).toISOString(),
+            expiresAt: new Date(now + 60_000).toISOString(),
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    const store = new TelemetryStore(metricsFile);
+    assert.doesNotThrow(() => store.readState());
+    assert.doesNotThrow(() => store.getSummary(now));
+    assert.equal(store.checkCooldown("dsh_run", {}, now).blocked, true);
+    assert.doesNotThrow(() =>
+      evaluateCooldownEntry(
+        {
+          errorKind: { toString: null },
+          recordedAt: new Date(now).toISOString(),
+        },
+        now
+      )
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("DSH denies a permission request arriving right after prompt settlement", async () => {
+  const tmp = makeTempDir("trihelm-v17-dsh-settled-permission-");
+  const resultFile = path.join(tmp, "permission-result.json");
+  try {
+    const mockDsh = writeSettledPermissionDsh(tmp, resultFile);
+    const pool = createDshPoolForTest(mockDsh, tmp);
+    try {
+      const result = await pool.runPrompt({
+        prompt: "SETTLED_PERMISSION",
+        cwd: tmp,
+        timeoutMs: 5_000,
+        permissionPolicy: "allow_all",
+      });
+      assert.equal(result.stopReason, "end_turn");
+
+      let parsed = null;
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(resultFile)) {
+          parsed = JSON.parse(fs.readFileSync(resultFile, "utf8"));
+          break;
+        }
+        await delay(20);
+      }
+
+      assert.ok(parsed, "the client must answer the post-settlement permission request");
+      assert.equal(parsed.outcome.outcome, "selected");
+      assert.equal(
+        parsed.outcome.optionId,
+        "deny-1",
+        "prompt settlement must revoke allow_all synchronously"
+      );
+      assert.notEqual(parsed.outcome.optionId, "allow-1");
+      assert.equal(result.deniedActions.length, 1);
+      assert.match(result.deniedActions[0].reason, /cancelled or timed out/i);
+    } finally {
+      pool.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

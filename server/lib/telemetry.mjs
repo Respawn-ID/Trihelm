@@ -288,7 +288,6 @@ function sanitizeTaskRecord(raw, fallbackTaskId, now) {
   task.taskId =
     typeof raw.taskId === "string" && raw.taskId ? raw.taskId : fallbackTaskId;
   task.attempts = safeNonNegNumber(raw.attempts);
-  task.implAttempts = safeNonNegNumber(raw.implAttempts, task.attempts);
   task.reworkAttempts = safeNonNegNumber(raw.reworkAttempts);
   task.verdictRejections = safeNonNegNumber(raw.verdictRejections);
   task.totalDurationMs = safeNonNegNumber(raw.totalDurationMs);
@@ -303,6 +302,19 @@ function sanitizeTaskRecord(raw, fallbackTaskId, now) {
   task.authorPoolId = typeof raw.authorPoolId === "string" ? raw.authorPoolId : null;
   task.authorTaskType = typeof raw.authorTaskType === "string" ? raw.authorTaskType : null;
   task.pendingRejection = normalizePendingRejection(raw.pendingRejection, task);
+  // Legacy records did not separate implementation turns from review turns.
+  // Conservative migration: a review-only record (or one whose attempts are
+  // fully explained by verdict rejections) starts at zero implementation
+  // attempts, so the first real implementation after it is not miscounted as
+  // rework.
+  if (hasOwn(raw, "implAttempts")) {
+    task.implAttempts = safeNonNegNumber(raw.implAttempts, task.attempts);
+  } else {
+    const legacyReviewOnly =
+      task.lastTool === "codex_review" ||
+      (task.verdictRejections > 0 && task.attempts <= task.verdictRejections);
+    task.implAttempts = legacyReviewOnly ? 0 : task.attempts;
+  }
   task.createdAt =
     typeof raw.createdAt === "string" && raw.createdAt
       ? raw.createdAt
@@ -413,6 +425,19 @@ function parseTimestampMs(value) {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+/**
+ * Persisted cooldown entries are untrusted JSON. Coerce/sanitize the fields
+ * that are later used as object keys so a corrupt `errorKind` object can never
+ * invoke a user-controlled `toString`/`valueOf` hook during pruning,
+ * evaluation, or `getSummary()`.
+ */
+function sanitizeCooldownEntry(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const entry = { ...raw };
+  if (typeof entry.errorKind !== "string") delete entry.errorKind;
+  return entry;
+}
+
 export function resolveCooldownExpiryMs(entry) {
   if (entry?.expiresAt) {
     const parsed = parseTimestampMs(entry.expiresAt);
@@ -420,8 +445,9 @@ export function resolveCooldownExpiryMs(entry) {
   }
   const recordedMs = parseTimestampMs(entry?.recordedAt);
   if (!recordedMs) return 0;
+  const errorKind = typeof entry?.errorKind === "string" ? entry.errorKind : "";
   const fallbackTtl =
-    COOLDOWN_POLICY[entry?.errorKind]?.ttlMs ?? COOLDOWN_POLICY.quota_exhausted.ttlMs;
+    COOLDOWN_POLICY[errorKind]?.ttlMs ?? COOLDOWN_POLICY.quota_exhausted.ttlMs;
   return recordedMs + fallbackTtl;
 }
 
@@ -439,7 +465,8 @@ export function evaluateCooldownEntry(entry, now = Date.now()) {
   if (remainingMs <= 0) {
     return { active: false, blocksDispatch: false, remainingMs: 0, entry: null };
   }
-  const policy = COOLDOWN_POLICY[entry.errorKind] || { blocksDispatch: true };
+  const errorKind = typeof entry.errorKind === "string" ? entry.errorKind : "";
+  const policy = (errorKind && COOLDOWN_POLICY[errorKind]) || { blocksDispatch: true };
   const blocksDispatch =
     typeof entry.blocksDispatch === "boolean" ? entry.blocksDispatch : Boolean(policy.blocksDispatch);
   return { active: true, blocksDispatch, remainingMs, entry };
@@ -509,10 +536,16 @@ export class TelemetryStore {
       for (const [taskId, rawTask] of Object.entries(rawTasks)) {
         tasks[taskId] = sanitizeTaskRecord(rawTask, taskId, Date.now());
       }
+      const rawCooldowns = toNullProtoDict(parsed?.cooldowns);
+      const cooldowns = Object.create(null);
+      for (const [key, rawEntry] of Object.entries(rawCooldowns)) {
+        const entry = sanitizeCooldownEntry(rawEntry);
+        if (entry) cooldowns[key] = entry;
+      }
       return {
         version: 3,
         daily,
-        cooldowns: toNullProtoDict(parsed?.cooldowns),
+        cooldowns,
         tasks,
         loops: toNullProtoDict(parsed?.loops),
         routingStats: readRoutingStats(parsed?.routingStats),
@@ -652,6 +685,13 @@ export class TelemetryStore {
     const backendCancelled =
       result?.stopReason === "cancelled" || result?.stopReason === "prompt_stopped";
     const effectiveOk = ok && !backendCancelled;
+    const rawErrorKind =
+      typeof errorInfo?.errorKind === "string" ? errorInfo.errorKind : "";
+    const effectiveErrorKind = effectiveOk
+      ? null
+      : backendCancelled
+        ? "cancelled"
+        : rawErrorKind || "backend_error";
     const verdictValue = result?.parsedVerdict?.verdict || null;
     const isVerdictRejected = effectiveOk && verdictValue === "REJECTED";
     const isVerdictAccepted = effectiveOk && verdictValue === "ACCEPTED";
@@ -659,7 +699,7 @@ export class TelemetryStore {
       bucket.verdictRejections += 1;
     }
 
-    if (ok) {
+    if (effectiveOk) {
       bucket.succeeded += 1;
       for (const clearKey of new Set([dispatchKey, key])) {
         if (hasOwn(state.cooldowns, clearKey)) {
@@ -668,12 +708,14 @@ export class TelemetryStore {
       }
     } else {
       bucket.failed += 1;
-      const kind = errorInfo?.errorKind || "backend_error";
+      const kind = effectiveErrorKind;
       if (kind === "quota_exhausted") bucket.quotaErrors += 1;
       else if (kind === "rate_limited") bucket.rateLimitErrors += 1;
       else if (kind === "auth_error") bucket.authErrors += 1;
 
-      if (errorInfo?.reportBeforeFallback) {
+      // A cancellation is not an environment/quota signal and must never
+      // install a fresh cooldown (nor, above, clear an active one).
+      if (errorInfo?.reportBeforeFallback && kind !== "cancelled") {
         const policy = COOLDOWN_POLICY[kind] || COOLDOWN_POLICY.quota_exhausted;
         const existing = hasOwn(state.cooldowns, dispatchKey)
           ? state.cooldowns[dispatchKey]
@@ -712,11 +754,7 @@ export class TelemetryStore {
       ? result.scopeAudit.violations
       : [];
     const scopeViolated = scopeViolations.length > 0;
-    const failureKind = effectiveOk
-      ? null
-      : backendCancelled
-        ? "cancelled"
-        : errorInfo?.errorKind || "backend_error";
+    const failureKind = effectiveErrorKind;
     const environmentFailure = Boolean(
       !effectiveOk && failureKind && NON_LOOP_ERROR_KINDS.has(failureKind)
     );
@@ -774,7 +812,7 @@ export class TelemetryStore {
       }
 
       const pending = pendingRejectionOf(task);
-      if (!isReviewTurn && pending && effectiveOk) {
+      if (!isReviewTurn && pending && effectiveOk && !scopeViolated) {
         // A real rework after a review rejection is proof the reviewer was
         // correct. Only now do we penalize the authoring pool, and always the
         // pool that actually authored this task (not the retry backend). A
@@ -794,9 +832,10 @@ export class TelemetryStore {
         task.pendingRejection = false;
       }
 
-      if (!isReviewTurn && isWorkerPool && effectiveOk) {
+      if (!isReviewTurn && isWorkerPool && effectiveOk && !scopeViolated) {
         // First/most-recent clean non-review worker turn that authored this
-        // task. Failed turns must never steal authorship from the real author.
+        // task. Failed or scope-violating turns must never steal authorship
+        // from the real author.
         task.authorPoolId = poolId;
         task.authorTaskType = taskType;
       }
@@ -865,8 +904,8 @@ export class TelemetryStore {
     const errorLoopKey = `err|${scopeKey}`;
     const verdictLoopKey = `verdict|${scopeKey}`;
 
-    if (!ok) {
-      const kind = errorInfo?.errorKind || "backend_error";
+    if (!effectiveOk) {
+      const kind = effectiveErrorKind;
       if (!NON_LOOP_ERROR_KINDS.has(kind)) {
         const fingerprint = `err:${normalizeErrorFingerprint(errorInfo?.message || kind)}`;
         const prev = hasOwn(state.loops, errorLoopKey) ? state.loops[errorLoopKey] : null;

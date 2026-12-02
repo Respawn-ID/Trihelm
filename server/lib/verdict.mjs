@@ -194,7 +194,7 @@ function isEscape(relative) {
  * `not_file` for directories/special files and `budget` metadata whenever the
  * per-file or aggregate audit budget prevented a complete read.
  */
-function readFileEvidence(realTarget, remainingAggregate) {
+function readFileEvidence(realTarget, remainingAggregate, absPath = realTarget) {
   // O_NOFOLLOW closes the realpath->open swap race; O_NONBLOCK keeps a FIFO
   // from hanging the server before fstat can reject it as non-regular.
   const openFlags =
@@ -205,6 +205,22 @@ function readFileEvidence(realTarget, remainingAggregate) {
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile()) return { error: "not_file", bytesRead: 0 };
+    // Re-verify containment AFTER the descriptor is open. A concurrent
+    // symlink/directory swap between realpath and open must not let the
+    // audit read a different inode than the one that was validated.
+    try {
+      const canonicalNow = fs.realpathSync(absPath);
+      const currentStat = fs.statSync(realTarget);
+      if (
+        canonicalNow !== realTarget ||
+        currentStat.dev !== stat.dev ||
+        currentStat.ino !== stat.ino
+      ) {
+        return { error: "containment_changed", bytesRead: 0 };
+      }
+    } catch {
+      return { error: "containment_changed", bytesRead: 0 };
+    }
     const size = Number(stat.size);
     const readableBudget = Math.max(
       0,
@@ -218,30 +234,47 @@ function readFileEvidence(realTarget, remainingAggregate) {
     let newlines = 0;
     let lastByte = -1;
     let binary = false;
+    let readError = null;
 
-    while (bytesRead < bytesToRead) {
-      const want = Math.min(chunk.length, bytesToRead - bytesRead);
-      const n = fs.readSync(fd, chunk, 0, want, bytesRead);
-      if (!n) break;
-      for (let i = 0; i < n; i += 1) {
-        const byte = chunk[i];
-        if (byte === 0) {
-          binary = true;
-          break;
+    try {
+      while (bytesRead < bytesToRead) {
+        const want = Math.min(chunk.length, bytesToRead - bytesRead);
+        const n = fs.readSync(fd, chunk, 0, want, bytesRead);
+        if (!n) break;
+        for (let i = 0; i < n; i += 1) {
+          const byte = chunk[i];
+          if (byte === 0) {
+            binary = true;
+            break;
+          }
+          if (byte === 10) {
+            newlines += 1;
+            lastByte = 10;
+          } else {
+            lastByte = byte;
+          }
         }
-        if (byte === 10) {
-          newlines += 1;
-          lastByte = 10;
-        } else {
-          lastByte = byte;
-        }
+        bytesRead += n;
+        if (binary) break;
       }
-      bytesRead += n;
-      if (binary) break;
+    } catch (err) {
+      // A partial read fault must still debit the aggregate budget: returning
+      // bytesRead=0 here would let repeated EIO faults read past
+      // MAX_AUDIT_TOTAL_BYTES.
+      readError = err;
     }
 
     const lineCount =
       binary || bytesRead === 0 ? 0 : lastByte === 10 ? newlines : newlines + 1;
+    if (readError) {
+      return {
+        error: readError?.code || readError?.message || "read failed",
+        bytesRead,
+        lineCount,
+        binary,
+        budgetExceeded,
+      };
+    }
     return { bytesRead, lineCount, binary, budgetExceeded };
   } finally {
     // Always release the descriptor, including directory/symlink-race errors.
@@ -418,7 +451,8 @@ export function auditVerdictEvidence(findings, options = {}) {
       try {
         cached = readFileEvidence(
           realTarget,
-          Math.max(0, MAX_AUDIT_TOTAL_BYTES - aggregateBytesRead)
+          Math.max(0, MAX_AUDIT_TOTAL_BYTES - aggregateBytesRead),
+          absFile
         );
       } catch (err) {
         cached = { error: err?.code || err?.message || "read failed", bytesRead: 0 };
@@ -432,6 +466,14 @@ export function auditVerdictEvidence(findings, options = {}) {
         `${label} references ${JSON.stringify(
           file
         )}, which is not a regular file (directory or special file); likely file/line hallucination.`
+      );
+      return;
+    }
+    if (cached.error === "containment_changed") {
+      warnings.push(
+        `${label} references ${JSON.stringify(
+          file
+        )}, whose canonical target changed while evidence was being read (concurrent symlink/file swap detected); path containment was re-verified and the citation is unverified.`
       );
       return;
     }

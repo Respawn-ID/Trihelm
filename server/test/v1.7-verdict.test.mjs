@@ -5,6 +5,7 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  MAX_AUDIT_TOTAL_BYTES,
   VERDICT_OUTPUT_SCHEMA,
   auditVerdictEvidence,
   parseVerdictResponse,
@@ -520,6 +521,134 @@ test("invalid confidence values always warn, even outside strict mode", () => {
     assert.equal(tolerant.ok, true);
     assert.match(tolerant.evidenceWarnings.join("\n"), /invalid confidence/i);
   } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("partial-read EIO faults still debit the aggregate audit budget", () => {
+  const { root, repoDir } = makeTempRepo();
+  const originalOpen = fs.openSync;
+  const originalRead = fs.readSync;
+  try {
+    const findings = [];
+    for (let i = 0; i < 40; i += 1) {
+      const file = `src/eio-${i}.js`;
+      fs.writeFileSync(path.join(repoDir, file), "line\n" + "a".repeat(100 * 1024), "utf8");
+      findings.push(finding({ file, line_start: 1, line_end: 1 }));
+    }
+
+    const fdPaths = new Map();
+    const readCounts = new Map();
+    let faultedBytesRead = 0;
+
+    fs.openSync = function patchedOpenSync(target, flags, mode) {
+      const fd =
+        mode === undefined
+          ? originalOpen.call(fs, target, flags)
+          : originalOpen.call(fs, target, flags, mode);
+      const resolved = path.resolve(String(target));
+      fdPaths.set(fd, resolved);
+      if (path.basename(resolved).startsWith("eio-")) {
+        // File descriptors are reused after close; reset the counter per open.
+        readCounts.set(fd, 0);
+      }
+      return fd;
+    };
+
+    fs.readSync = function patchedReadSync(fd, buffer, offset, length, position) {
+      const target = fdPaths.get(fd);
+      const isFaultFixture =
+        target && path.basename(target).startsWith("eio-");
+      if (isFaultFixture) {
+        const count = (readCounts.get(fd) || 0) + 1;
+        readCounts.set(fd, count);
+        if (count > 1) {
+          const err = new Error("simulated EIO");
+          err.code = "EIO";
+          throw err;
+        }
+        const n = originalRead.call(fs, fd, buffer, offset, length, position);
+        faultedBytesRead += n;
+        return n;
+      }
+      return originalRead.call(fs, fd, buffer, offset, length, position);
+    };
+
+    const parsed = parseVerdict(verdictWith(findings), { cwd: repoDir });
+    assert.equal(parsed.ok, true);
+    const joined = parsed.evidenceWarnings.join("\n");
+    assert.match(joined, /EIO/);
+    assert.match(joined, /budget/i);
+    assert.ok(
+      faultedBytesRead <= MAX_AUDIT_TOTAL_BYTES,
+      `partial EIO reads must never exceed the aggregate budget (read ${faultedBytesRead} bytes)`
+    );
+    assert.ok(
+      faultedBytesRead > MAX_AUDIT_TOTAL_BYTES - 200 * 1024,
+      "the budget should be consumed before additional files are opened"
+    );
+  } finally {
+    fs.openSync = originalOpen;
+    fs.readSync = originalRead;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("post-open canonical verification rejects a concurrent file or symlink swap", () => {
+  const { root, repoDir } = makeTempRepo();
+  const originalOpen = fs.openSync;
+  try {
+    const swappedFile = path.join(repoDir, "src", "orders.js");
+    const symlinkedFile = path.join(repoDir, "src", "symlink-swap.js");
+    fs.writeFileSync(symlinkedFile, "export const before = true;\n", "utf8");
+    const outsideFile = path.join(root, "outside.js");
+    fs.writeFileSync(outsideFile, "export const outside = true;\n", "utf8");
+
+    const pending = new Map([
+      [fs.realpathSync(swappedFile), "replace"],
+      [fs.realpathSync(symlinkedFile), "symlink"],
+    ]);
+
+    fs.openSync = function patchedOpenSync(target, flags, mode) {
+      const fd =
+        mode === undefined
+          ? originalOpen.call(fs, target, flags)
+          : originalOpen.call(fs, target, flags, mode);
+      const resolved = path.resolve(String(target));
+      const action = pending.get(resolved);
+      if (action) {
+        pending.delete(resolved);
+        if (action === "replace") {
+          // Keep the validated inode open while swapping the directory entry.
+          const replacement = path.join(repoDir, "src", "replacement.js");
+          fs.writeFileSync(replacement, "export const replacement = true;\n", "utf8");
+          fs.renameSync(replacement, resolved);
+        } else {
+          fs.unlinkSync(resolved);
+          fs.symlinkSync(outsideFile, resolved, "file");
+        }
+      }
+      return fd;
+    };
+
+    const parsed = parseVerdict(
+      verdictWith([
+        finding({ file: "src/orders.js", line_start: 1, line_end: 1 }),
+        finding({ file: "src/symlink-swap.js", line_start: 1, line_end: 1 }),
+      ]),
+      { cwd: repoDir }
+    );
+    assert.equal(parsed.ok, true);
+    const containmentWarnings = parsed.evidenceWarnings.filter((warning) =>
+      /canonical target changed|concurrent symlink\/file swap|containment/i.test(warning)
+    );
+    assert.equal(
+      containmentWarnings.length,
+      2,
+      `both dev/ino and realpath swaps must warn: ${parsed.evidenceWarnings.join(" | ")}`
+    );
+  } finally {
+    fs.openSync = originalOpen;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

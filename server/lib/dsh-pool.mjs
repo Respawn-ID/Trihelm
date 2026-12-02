@@ -901,6 +901,11 @@ export class DshAcpClient {
       const onPromptSettled = () => {
         if (promptRpcSettled) return;
         promptRpcSettled = true;
+        // A terminal prompt response revokes tool authority immediately. A
+        // permission request can arrive in the same stdout batch right after
+        // the response; it must see an aborted turn and be denied, even under
+        // allow_all, before the awaited continuation can clear activeTurn.
+        if (this.activeTurn) this.activeTurn.aborted = true;
         markPromptSettled();
       };
 
