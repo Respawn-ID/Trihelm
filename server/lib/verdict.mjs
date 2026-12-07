@@ -526,6 +526,94 @@ export function validateVerdictObject(obj, options = {}) {
   if (!Array.isArray(obj.commands_run) || !Array.isArray(obj.findings) || !Array.isArray(obj.unverified)) {
     return { ok: false, warning: "Fields `commands_run`, `findings`, and `unverified` must be arrays." };
   }
+  const isPlainObject = (value) =>
+    value !== null && typeof value === "object" && !Array.isArray(value);
+
+  // Nested item validation is structural: a malformed entry (empty object,
+  // null, wrong scalar types) must never reach the DAG review gate as an
+  // "ACCEPTED" verdict. Semantic checks (inverted/out-of-bounds ranges,
+  // missing confidence/trigger_path, ungrounded files) stay in
+  // auditVerdictEvidence so they surface as evidenceWarnings instead.
+  for (let i = 0; i < obj.commands_run.length; i += 1) {
+    const command = obj.commands_run[i];
+    if (!isPlainObject(command)) {
+      return { ok: false, warning: `Malformed commands_run[${i}]: expected an object.` };
+    }
+    if (typeof command.command !== "string" || command.command.trim().length === 0) {
+      return {
+        ok: false,
+        warning: `Malformed commands_run[${i}]: \`command\` must be a non-empty string.`,
+      };
+    }
+    if (!Number.isInteger(command.exit_code)) {
+      return {
+        ok: false,
+        warning: `Malformed commands_run[${i}]: \`exit_code\` must be an integer.`,
+      };
+    }
+    if (typeof command.output_tail !== "string") {
+      return {
+        ok: false,
+        warning: `Malformed commands_run[${i}]: \`output_tail\` must be a string.`,
+      };
+    }
+  }
+
+  for (let i = 0; i < obj.findings.length; i += 1) {
+    const finding = obj.findings[i];
+    if (!isPlainObject(finding)) {
+      return { ok: false, warning: `Malformed findings[${i}]: expected an object.` };
+    }
+    if (
+      typeof finding.severity !== "string" ||
+      !/^(critical|high|medium|low)$/i.test(finding.severity)
+    ) {
+      return {
+        ok: false,
+        warning: `Malformed findings[${i}]: \`severity\` must be one of critical, high, medium, low.`,
+      };
+    }
+    if (typeof finding.file !== "string" || finding.file.trim().length === 0) {
+      return {
+        ok: false,
+        warning: `Malformed findings[${i}]: \`file\` must be a non-empty string.`,
+      };
+    }
+    if (!Number.isInteger(finding.line_start)) {
+      return {
+        ok: false,
+        warning: `Malformed findings[${i}]: \`line_start\` must be an integer.`,
+      };
+    }
+    if (!Number.isInteger(finding.line_end)) {
+      return {
+        ok: false,
+        warning: `Malformed findings[${i}]: \`line_end\` must be an integer.`,
+      };
+    }
+    if (typeof finding.evidence !== "string" || finding.evidence.trim().length === 0) {
+      return {
+        ok: false,
+        warning: `Malformed findings[${i}]: \`evidence\` must be a non-empty string.`,
+      };
+    }
+    if (typeof finding.fix !== "string" || finding.fix.trim().length === 0) {
+      return {
+        ok: false,
+        warning: `Malformed findings[${i}]: \`fix\` must be a non-empty string.`,
+      };
+    }
+  }
+
+  for (let i = 0; i < obj.unverified.length; i += 1) {
+    if (typeof obj.unverified[i] !== "string") {
+      return {
+        ok: false,
+        warning: `Malformed unverified[${i}]: expected a string.`,
+      };
+    }
+  }
+
   const evidenceWarnings = auditVerdictEvidence(obj.findings, options);
   const withEvidence = (result) =>
     evidenceWarnings.length > 0 ? { ...result, evidenceWarnings } : result;

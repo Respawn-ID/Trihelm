@@ -1289,6 +1289,44 @@ test("review nodes require a parsed ACCEPTED verdict and surface parse warnings"
     assert.equal(warned.nodes.find((node) => node.id === "D").status, "blocked");
   });
 });
+test("review nodes reject a structurally malformed parsed verdict even when ACCEPTED", async () => {
+  await withTempRoot(async (root) => {
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      executeWorker: async () => ({ summary: "worker", backend: "dsh" }),
+      executeReview: async () => ({
+        summary: "looks accepted",
+        backend: "codex",
+        parsedVerdict: {
+          verdict: "ACCEPTED",
+          summary: "all good",
+          commands_run: [{}],
+          findings: [null],
+          unverified: [123],
+        },
+      }),
+    });
+    const result = await executor.run({
+      nodes: [
+        worker("W", { backend: "dsh", permissionPolicy: "read_only", cwd: root }),
+        review("R", {
+          backend: "codex",
+          permissionPolicy: "read_only",
+          cwd: root,
+          dependsOn: ["W"],
+        }),
+        shell("D", { cwd: root, dependsOn: ["R"] }),
+      ],
+    });
+
+    assert.equal(result.status, "failed");
+    const reviewNode = result.nodes.find((node) => node.id === "R");
+    assert.equal(reviewNode.status, "failed");
+    assert.equal(reviewNode.errorInfo.errorKind, "review_verdict_invalid");
+    assert.match(reviewNode.errorTail, /Malformed parsed verdict/);
+    assert.equal(result.nodes.find((node) => node.id === "D").status, "blocked");
+  });
+});
 test("any worker scope violations fail the node and block dependents", async () => {
   await withTempRoot(async (root) => {
     const executor = new DagExecutor({
@@ -2121,6 +2159,135 @@ try {
     } finally {
       if (holder.exitCode === null) holder.kill("SIGKILL");
     }
+  });
+});
+test("fresh unreadable lockfile is treated as occupied and never unlinked", async () => {
+  await withTempRoot(async (root) => {
+    const dagsDir = path.join(root, "dags");
+    fs.mkdirSync(dagsDir, { recursive: true });
+    const dagId = "dag-fresh-unreadable-lock";
+    const lockFile = path.join(dagsDir, `${dagId}.lock`);
+    // Simulate the old publication window: the visible lock exists but is
+    // still empty, so its owner record cannot be parsed.
+    fs.writeFileSync(lockFile, "", "utf8");
+
+    const executor = new DagExecutor({ dagsDir });
+    assert.throws(
+      () => executor.reserveDagLease(dagId),
+      /DAG .* is already running/,
+      "a fresh unreadable lock must be treated as occupied"
+    );
+    assert.equal(
+      fs.existsSync(lockFile),
+      true,
+      "a fresh unreadable lock must never be unlinked"
+    );
+    assert.equal(fs.readFileSync(lockFile, "utf8"), "");
+    assert.equal(executor.activeOwner.size, 0);
+    assert.deepEqual(
+      fs.readdirSync(dagsDir).filter((name) => name.endsWith(".tmp")),
+      []
+    );
+  });
+});
+test("disk lease publishes a complete token record and release is token-verified", async () => {
+  await withTempRoot(async (root) => {
+    const dagsDir = path.join(root, "dags");
+    const dagId = "dag-token-release";
+    const lockFile = path.join(dagsDir, `${dagId}.lock`);
+    const executor = new DagExecutor({ dagsDir });
+
+    const leaseKey = executor.reserveDagLease(dagId);
+    const owner = executor.activeOwner.get(leaseKey);
+    assert.match(owner.token, /^[0-9a-f]{16}$/);
+    const record = JSON.parse(fs.readFileSync(lockFile, "utf8"));
+    assert.deepEqual(
+      { pid: record.pid, dagId: record.dagId, token: record.token },
+      { pid: process.pid, dagId, token: owner.token }
+    );
+    assert.equal(typeof record.acquiredAt, "string");
+    assert.deepEqual(
+      fs.readdirSync(dagsDir).filter((name) => name.endsWith(".tmp")),
+      [],
+      "the temp publication file must be cleaned up immediately"
+    );
+
+    // A stale/replaced token must never unlink the live lock.
+    executor._releaseDiskLease({ dagId, lockPath: lockFile, token: "deadbeefdeadbeef" });
+    assert.equal(fs.existsSync(lockFile), true, "token mismatch must not unlink");
+
+    // The real owner token is allowed to release it.
+    executor.releaseDagLease(leaseKey);
+    assert.equal(fs.existsSync(lockFile), false);
+    assert.equal(executor.activeOwner.size, 0);
+  });
+});
+test("two processes racing for the same DAG lease: exactly one wins and no tmp files remain", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX hard-link/process-liveness semantics only");
+    return;
+  }
+  await withTempRoot(async (root) => {
+    const dagsDir = path.join(root, "dags");
+    const dagId = "dag-two-process-race";
+    const racerScript = path.join(root, "racer.mjs");
+    fs.writeFileSync(
+      racerScript,
+      `import { DagExecutor } from ${JSON.stringify(DAG_MODULE_URL)};
+const [dagsDir, dagId] = process.argv.slice(2);
+const executor = new DagExecutor({ dagsDir });
+try {
+  const lease = executor.reserveDagLease(dagId);
+  process.stdout.write("ACQUIRED\\n");
+  setTimeout(() => {
+    executor.releaseDagLease(lease);
+    process.stdout.write("RELEASED\\n");
+  }, 1500);
+} catch (err) {
+  process.stdout.write("BLOCKED:" + err.message + "\\n");
+  process.exit(0);
+}
+`,
+      "utf8"
+    );
+
+    const spawnRacer = () => {
+      const child = spawn(process.execPath, [racerScript, dagsDir, dagId], {
+        cwd: root,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const output = { stdout: "", stderr: "" };
+      child.stdout.on("data", (chunk) => {
+        output.stdout += chunk.toString();
+      });
+      child.stderr.on("data", (chunk) => {
+        output.stderr += chunk.toString();
+      });
+      return { child, output };
+    };
+
+    const racers = [spawnRacer(), spawnRacer()];
+    const codes = await Promise.all(
+      racers.map(
+        ({ child }) => new Promise((resolve) => child.on("exit", resolve))
+      )
+    );
+    assert.deepEqual(codes, [0, 0], racers.map(({ output }) => output.stderr).join("\n"));
+
+    const acquired = racers.filter(({ output }) => /^ACQUIRED$/m.test(output.stdout));
+    const blocked = racers.filter(({ output }) =>
+      /BLOCKED:DAG .* is already running/.test(output.stdout)
+    );
+    assert.equal(acquired.length, 1, racers.map(({ output }) => output.stdout).join("\n"));
+    assert.equal(blocked.length, 1, racers.map(({ output }) => output.stdout).join("\n"));
+    assert.match(acquired[0].output.stdout, /RELEASED/);
+
+    assert.deepEqual(
+      fs.readdirSync(dagsDir).filter((name) => name.endsWith(".tmp")),
+      [],
+      "no .tmp publication files may remain after release"
+    );
+    assert.equal(fs.existsSync(path.join(dagsDir, `${dagId}.lock`)), false);
   });
 });
 test("review scopeAudit violations fail the node and block dependents even when ACCEPTED", async () => {

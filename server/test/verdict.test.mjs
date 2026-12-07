@@ -176,6 +176,105 @@ test("verdict.mjs checks acceptance coverage in single pass and downgrades contr
   assert.equal(parsedOk.verdict.verdict, "ACCEPTED");
   assert.equal(parsedOk.consistencyWarning, undefined);
 });
+test("validateVerdictObject rejects malformed nested items even for ACCEPTED verdicts", () => {
+  const base = {
+    verdict: "ACCEPTED",
+    summary: "All checks passed",
+    commands_run: [],
+    findings: [],
+    unverified: [],
+  };
+  const strict = { strictEvidence: true };
+
+  const cases = [
+    { commands_run: [{}], pattern: /Malformed commands_run\[0\]/ },
+    {
+      commands_run: [{ command: "npm test", exit_code: 0 }],
+      pattern: /Malformed commands_run\[0\].*output_tail/,
+    },
+    {
+      commands_run: [{ command: "   ", exit_code: 0, output_tail: "" }],
+      pattern: /Malformed commands_run\[0\].*command/,
+    },
+    {
+      commands_run: [{ command: "npm test", exit_code: 0.5, output_tail: "" }],
+      pattern: /Malformed commands_run\[0\].*exit_code/,
+    },
+    { findings: [null], pattern: /Malformed findings\[0\]/ },
+    { findings: [{}], pattern: /Malformed findings\[0\]/ },
+    {
+      findings: [
+        {
+          severity: "bogus",
+          file: "src/a.js",
+          line_start: 1,
+          line_end: 1,
+          evidence: "x",
+          fix: "y",
+        },
+      ],
+      pattern: /Malformed findings\[0\].*severity/,
+    },
+    {
+      findings: [
+        { severity: "low", line_start: 1, line_end: 1, evidence: "x", fix: "y" },
+      ],
+      pattern: /Malformed findings\[0\].*file/,
+    },
+    {
+      findings: [
+        { severity: "low", file: "src/a.js", line_start: 1, line_end: 1, fix: "y" },
+      ],
+      pattern: /Malformed findings\[0\].*evidence/,
+    },
+    {
+      findings: [
+        { severity: "low", file: "src/a.js", line_start: 1, line_end: 1, evidence: "x" },
+      ],
+      pattern: /Malformed findings\[0\].*fix/,
+    },
+    {
+      findings: [
+        {
+          severity: "low",
+          file: "src/a.js",
+          line_start: 1.5,
+          line_end: 2,
+          evidence: "x",
+          fix: "y",
+        },
+      ],
+      pattern: /Malformed findings\[0\].*line_start/,
+    },
+    {
+      findings: [
+        {
+          severity: "low",
+          file: "src/a.js",
+          line_start: 1,
+          line_end: "2",
+          evidence: "x",
+          fix: "y",
+        },
+      ],
+      pattern: /Malformed findings\[0\].*line_end/,
+    },
+    { unverified: [123], pattern: /Malformed unverified\[0\]/ },
+  ];
+
+  for (const { pattern, ...override } of cases) {
+    const payload = { ...base, ...override };
+
+    const direct = validateVerdictObject(payload, strict);
+    assert.equal(direct.ok, false, `direct validation must reject ${JSON.stringify(override)}`);
+    assert.match(direct.warning, pattern);
+
+    const parsed = parseVerdictResponse(JSON.stringify(payload), strict);
+    assert.equal(parsed.ok, false, `parseVerdictResponse must reject ${JSON.stringify(override)}`);
+    assert.match(parsed.warning, /Failed to parse structured verdict JSON/);
+    assert.match(parsed.warning, pattern);
+  }
+});
 
 test("VERDICT_OUTPUT_SCHEMA exposes confidence/trigger_path and stays strict-schema valid", () => {
   const itemSchema = VERDICT_OUTPUT_SCHEMA.properties.findings.items;

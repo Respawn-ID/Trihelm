@@ -21,6 +21,7 @@ import { StringDecoder } from "node:string_decoder";
 
 import { classifyBackendError } from "./errors.mjs";
 import { DEFAULT_INLINE_LIMIT, spillLargeOutput } from "./output.mjs";
+import { validateVerdictObject } from "./verdict.mjs";
 
 export const DAG_LIMITS = {
   maxNodes: 20,
@@ -52,6 +53,10 @@ const VALID_NODE_STATUSES = new Set([
 const TERMINAL_FAILURE_STATUSES = new Set(["failed", "paused_quota", "blocked", "cancelled"]);
 const QUOTA_ERROR_KINDS = new Set(["quota_exhausted", "rate_limited", "auth_error"]);
 const SUMMARY_LIMIT = 2000;
+// A lock file younger than this may be in the middle of being published by a
+// live owner; an unreadable/malformed record inside the window is treated as
+// occupied instead of being unlinked.
+const LOCK_UNREADABLE_GRACE_MS = 5000;
 const ERROR_TAIL_LIMIT = 2000;
 const INTERPOLATION_FIELDS = new Set([
   "summary",
@@ -1690,8 +1695,13 @@ export class DagExecutor {
   /**
    * Cross-process exclusive lease backed by an OS lockfile. The in-memory
    * `activeDags`/`activeOwner` guard remains authoritative inside one process;
-   * the `O_EXCL` file extends that guarantee across separate processes (for
-   * example two MCP transports or a CLI resume racing a running job).
+   * the atomically published file extends that guarantee across separate
+   * processes (for example two MCP transports or a CLI resume racing a running
+   * job).
+   *
+   * Publication is a hard link from a fully written unique temp file, so the
+   * visible `lockPath` is never empty or half-written: a contender either sees
+   * no lock at all or a complete owner record.
    */
   _acquireDiskLease(dagId, leaseKey) {
     if (!this.dagsDir) return null;
@@ -1701,55 +1711,145 @@ export class DagExecutor {
       return null;
     }
     const lockPath = this._lockPath(dagId, leaseKey);
+    const token = crypto.randomBytes(8).toString("hex");
     const payload = JSON.stringify({
       pid: process.pid,
       dagId,
+      token,
       acquiredAt: this._isoNow(),
     });
-    let fd = null;
-    for (let attempt = 0; attempt < 2 && fd === null; attempt += 1) {
+
+    const publish = () => {
+      const tmpPath = `${lockPath}.${process.pid}.${token}.tmp`;
       try {
-        fd = fs.openSync(lockPath, "wx");
-        break;
-      } catch (err) {
-        if (err?.code !== "EEXIST") throw err;
-        const owner = this._readLockOwner(lockPath);
-        if (owner && this._isProcessAlive(owner.pid)) {
-          throw new Error(`DAG ${dagId} is already running`);
-        }
-        // Stale (dead PID) or malformed lock: remove it and retry exactly once.
-        // Re-read first so a fresh lock acquired between our read and unlink is
-        // never deleted by this process.
-        const current = this._readLockOwner(lockPath);
-        if (current && this._isProcessAlive(current.pid)) {
-          throw new Error(`DAG ${dagId} is already running`);
+        let fd = null;
+        try {
+          fd = fs.openSync(tmpPath, "wx", 0o600);
+          fs.writeSync(fd, payload);
+          try {
+            fs.fsyncSync(fd);
+          } catch {
+            // fsync is best-effort on exotic filesystems.
+          }
+        } finally {
+          if (fd !== null) {
+            try {
+              fs.closeSync(fd);
+            } catch {}
+          }
         }
         try {
-          fs.unlinkSync(lockPath);
-        } catch {
-          // ENOENT means another contender already cleaned it up.
+          // POSIX hard links are atomic and fail with EEXIST when lockPath is
+          // already present, so the destination is never visible empty.
+          fs.linkSync(tmpPath, lockPath);
+          return { ok: true };
+        } catch (err) {
+          if (err?.code === "EEXIST") return { ok: false, code: "EEXIST" };
+          if (err?.code === "EXDEV" || err?.code === "EPERM" || err?.code === "ENOSYS") {
+            // Exotic filesystem without hard links: fall back to the previous
+            // exclusive-create behavior only here, keeping O_EXCL semantics.
+            let fallbackFd = null;
+            try {
+              fallbackFd = fs.openSync(lockPath, "wx", 0o600);
+            } catch (fallbackErr) {
+              if (fallbackErr?.code === "EEXIST") return { ok: false, code: "EEXIST" };
+              throw fallbackErr;
+            }
+            try {
+              fs.writeSync(fallbackFd, payload);
+              try {
+                fs.fsyncSync(fallbackFd);
+              } catch {}
+            } finally {
+              try {
+                fs.closeSync(fallbackFd);
+              } catch {}
+            }
+            return { ok: true };
+          }
+          throw err;
+        }
+      } finally {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {}
+      }
+    };
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const result = publish();
+      if (result.ok) return { lockPath, token };
+
+      let stat = null;
+      let statError = null;
+      try {
+        stat = fs.statSync(lockPath);
+      } catch (err) {
+        statError = err;
+      }
+
+      // The lock vanished between EEXIST and stat: another contender cleaned
+      // it up, so retrying publication is safe.
+      if (statError?.code === "ENOENT") continue;
+
+      const owner = this._readLockOwner(lockPath);
+      const ownerPid = owner ? Number(owner.pid) : NaN;
+      const ownerUsable = Number.isInteger(ownerPid) && ownerPid > 0;
+
+      if (ownerUsable && this._isProcessAlive(ownerPid)) {
+        throw new Error(`DAG ${dagId} is already running`);
+      }
+
+      if (!ownerUsable) {
+        // Unreadable/malformed owner record. If we cannot even stat the file,
+        // or it was just created, a live owner may still be publishing it, so
+        // treat it as occupied and never unlink inside the grace window.
+        if (statError) throw new Error(`DAG ${dagId} is already running`);
+        const age = Date.now() - stat.mtimeMs;
+        if (!Number.isFinite(age) || age < LOCK_UNREADABLE_GRACE_MS) {
+          throw new Error(`DAG ${dagId} is already running`);
         }
       }
-    }
-    if (fd === null) throw new Error(`DAG ${dagId} is already running`);
-    try {
-      fs.writeSync(fd, payload);
+
+      // Stale: confirmed-dead PID, or an old unreadable/malformed record.
+      // Re-read and compare inode + owner identity before unlinking so a lock
+      // replaced by a live owner between the first read and the unlink is
+      // never deleted.
+      let currentStat = null;
       try {
-        fs.fsyncSync(fd);
-      } catch {
-        // fsync is best-effort on exotic filesystems.
+        currentStat = fs.statSync(lockPath);
+      } catch (err) {
+        if (err?.code === "ENOENT") continue;
+        throw new Error(`DAG ${dagId} is already running`);
       }
-    } finally {
-      fs.closeSync(fd);
+      const currentOwner = this._readLockOwner(lockPath);
+      const currentPid = currentOwner ? Number(currentOwner.pid) : NaN;
+      if (Number.isInteger(currentPid) && currentPid > 0 && this._isProcessAlive(currentPid)) {
+        throw new Error(`DAG ${dagId} is already running`);
+      }
+      const sameInode =
+        stat && currentStat.ino === stat.ino && currentStat.dev === stat.dev;
+      const sameOwner =
+        String(currentOwner?.pid ?? "") === String(owner?.pid ?? "") &&
+        String(currentOwner?.token ?? "") === String(owner?.token ?? "");
+      if (!sameInode || !sameOwner) continue;
+      try {
+        fs.unlinkSync(lockPath);
+      } catch {
+        // Another contender already removed it; the next publish attempt will
+        // either win or observe a fresh owner.
+      }
     }
-    return lockPath;
+    throw new Error(`DAG ${dagId} is already running`);
   }
 
   _releaseDiskLease(owner) {
     if (!owner?.lockPath) return;
     const current = this._readLockOwner(owner.lockPath);
-    if (!current || Number(current.pid) !== process.pid) return;
-    if (current.dagId && current.dagId !== owner.dagId) return;
+    if (!current) return;
+    if (Number(current.pid) !== process.pid) return;
+    if (current.dagId !== owner.dagId) return;
+    if (owner.token && current.token !== owner.token) return;
     try {
       fs.unlinkSync(owner.lockPath);
     } catch {
@@ -1761,13 +1861,14 @@ export class DagExecutor {
     if (activeDags.has(leaseKey)) {
       throw new Error(`DAG ${dagId} is already running`);
     }
-    const lockPath = this._acquireDiskLease(dagId, leaseKey);
+    const diskLease = this._acquireDiskLease(dagId, leaseKey);
     activeDags.add(leaseKey);
     this.activeOwner.set(leaseKey, {
       dagId,
       pid: process.pid,
+      token: diskLease?.token,
       acquiredAt: this._isoNow(),
-      lockPath,
+      lockPath: diskLease?.lockPath,
     });
     return leaseKey;
   }
@@ -3574,18 +3675,27 @@ export class DagExecutor {
         return;
       }
       if (nodeSpec.kind === "review") {
-        const parsedVerdict =
+        let parsedVerdict =
           rawResult?.parsedVerdict && typeof rawResult.parsedVerdict === "object"
             ? rawResult.parsedVerdict
             : rawResult?.verdict && typeof rawResult.verdict === "object"
               ? rawResult.verdict
               : undefined;
-        const parseWarning =
+        let parseWarning =
           typeof rawResult?.verdictParseWarning === "string"
             ? rawResult.verdictParseWarning
             : typeof rawResult?.parseWarning === "string"
               ? rawResult.parseWarning
               : undefined;
+        // Defense in depth: a caller that injects a parsedVerdict directly must
+        // still pass the same strict nested-item validation as the parser.
+        if (parsedVerdict && parseWarning === undefined) {
+          const validation = validateVerdictObject(parsedVerdict);
+          if (!validation.ok) {
+            parseWarning = `Malformed parsed verdict: ${validation.warning}`;
+            parsedVerdict = undefined;
+          }
+        }
         if (parsedVerdict?.verdict !== "ACCEPTED" || parseWarning !== undefined) {
           const rejected = parsedVerdict?.verdict === "REJECTED";
           const message =
