@@ -1264,13 +1264,11 @@ test("WorkerPool.runPrompt reports queueWaitMs and fails fast when deadlineAt ex
     // reject on its own timer, BEFORE the occupying turn releases the slot.
     const occupant = pool.runPrompt({ prompt: "OCCUPY" });
     await firstStarted;
-    const deadlineAt = Date.now() - 1;
+    const deadlineAt = Date.now() + 40;
     const queued = pool.runPrompt(
       { prompt: "NEVER_DISPATCH" },
       { deadlineAt }
     );
-    // Let the waiter register before the deadline timer can observe it.
-    await delay(0);
     assert.equal(pool.getPoolStats().queuedWaiters, 1);
     let occupantFinished = false;
     occupant.then(() => {

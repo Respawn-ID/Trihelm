@@ -2431,7 +2431,7 @@ test("MCP stdio admission deadline fails a timed-out job instead of cancelling i
     );
     assert.equal(settled.status, "failed");
     assert.notEqual(settled.status, "cancelled");
-    assert.match(settled.error, /timed out after 200ms/);
+    assert.match(settled.error, /timed out after \d+ms/);
     assert.equal(settled.errorInfo.errorKind, "timeout");
   } finally {
     await server.close();

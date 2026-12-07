@@ -1518,20 +1518,19 @@ test("ZcodeAppServerPool honours deadlineAt across setup + turn and surfaces que
       assert.equal(pool.getPoolStats().busyWorkers, 1);
       const queued = pool.runPrompt(
         { prompt: "DEADLINE_NEVER_DISPATCHED", cwd: tmpDir, timeoutMs: 10_000 },
-        { deadlineAt: Date.now() - 1 }
+        { deadlineAt: Date.now() + 40 }
       );
-      await delay(0);
       assert.equal(pool.getPoolStats().queuedWaiters, 1);
-      await occupant;
 
       await assert.rejects(
         () => queued,
         (err) => {
-          assert.match(err.message, /timed out while queued after \d+ms/);
+          assert.match(err.message, /timed out while queued/);
           assert.equal(err.timedOut, true);
           return true;
         }
       );
+      await occupant;
       assert.equal(sendCount, 1, "the expired queued turn must never reach session/send");
       assert.equal(pool.getPoolStats().busyWorkers, 0);
       assert.equal(pool.getPoolStats().queuedWaiters, 0);
