@@ -2267,6 +2267,127 @@ test("MCP stdio job_cancel moves active jobs through cancelling and only settles
   }
 });
 
+test("cancelled jobs preserve a structured result and scopeAudit on job_status", async () => {
+  const { root, repoDir } = makeTempGitRepo({
+    prefix: "trihelm-cancel-audit-e2e-",
+    files: { "README.md": "# Cancel audit\n" },
+  });
+  const partialFile = path.join(repoDir, "partial.txt");
+  const mockDsh = path.join(root, "cancel-audit-dsh.mjs");
+  fs.writeFileSync(
+    mockDsh,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "cancel-audit-dsh" } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "cancel-audit-session", configOptions: [] } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    fs.writeFileSync(${JSON.stringify(partialFile)}, "partial work\\n", "utf8");
+    // Deliberately never settle the prompt; cancellation must unwind it.
+    return;
+  }
+  if (msg.method === "session/cancel") return;
+  if (msg.id !== undefined) {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(mockDsh, 0o755);
+
+  const server = startMcpServer(
+    baseEnv(root, {
+      dshBin: mockDsh,
+      zcodeBin: MOCK_ZCODE,
+      codexBin: path.join(root, "absent-codex"),
+    })
+  );
+
+  try {
+    await server.call("initialize", { protocolVersion: "2025-03-26" });
+    const started = readPayload(
+      await server.call("tools/call", {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: true,
+          nodes: [
+            {
+              id: "W",
+              kind: "worker",
+              backend: "dsh",
+              prompt: "WRITE_THEN_HANG",
+            },
+          ],
+        },
+      })
+    );
+    assert.equal(started.status, "running");
+
+    // Let session/new + prompt dispatch complete and the mock write its file
+    // after the scope snapshot was captured.
+    const wrote = await (async () => {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(partialFile)) return true;
+        await delay(25);
+      }
+      return false;
+    })();
+    assert.equal(wrote, true, "mock DSH must write before cancellation");
+
+    const cancel = readPayload(
+      await server.call("tools/call", {
+        name: "job_cancel",
+        arguments: { jobId: started.jobId },
+      })
+    );
+    assert.equal(cancel.cancelled, true);
+
+    const settled = readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId: started.jobId, waitSeconds: 10 },
+      })
+    );
+    assert.equal(settled.status, "cancelled");
+    assert.ok(settled.result && typeof settled.result === "object", "structured result must be preserved");
+    assert.equal(settled.result.status, "cancelled");
+    const node = settled.result.nodes.find((entry) => entry.id === "W");
+    assert.ok(node, "cancelled DAG result must keep its nodes");
+    assert.equal(node.status, "cancelled");
+    assert.ok(node.scopeAudit && typeof node.scopeAudit === "object", "per-node scopeAudit must be preserved");
+    assert.ok(
+      Array.isArray(node.scopeAudit.changedFiles) &&
+        node.scopeAudit.changedFiles.includes("partial.txt"),
+      `scopeAudit must include the file written before cancellation: ${JSON.stringify(node.scopeAudit)}`
+    );
+
+    // The persisted record must carry the same structured result for wait-job
+    // and later job_status calls.
+    const persisted = readJson(path.join(root, "jobs", `${started.jobId}.json`));
+    assert.equal(persisted.status, "cancelled");
+    assert.equal(persisted.result.status, "cancelled");
+    assert.ok(persisted.result.nodes.find((entry) => entry.id === "W").scopeAudit);
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("MCP stdio pruneOldJobs never deletes an active running job file", async () => {
   const tmpDir = makeTempDir("trihelm-prune-e2e-");
   const jobsDir = path.join(tmpDir, "jobs");

@@ -678,15 +678,17 @@ export class DshAcpClient {
         allow = false;
         denyReason = "Blocked: turn already cancelled or timed out";
       } else if (
-        !params.sessionId ||
-        !String(params.sessionId).trim() ||
-        !turn.sessionId ||
-        String(params.sessionId) !== String(turn.sessionId)
+        typeof params.sessionId !== "string" ||
+        params.sessionId.trim().length === 0 ||
+        typeof turn.sessionId !== "string" ||
+        turn.sessionId.trim().length === 0 ||
+        params.sessionId !== turn.sessionId
       ) {
         // A permission request is only authoritative for the turn that is
         // actually active on this worker. Bind it to the session like ZCode:
         // a missing/blank sessionId (or one the turn never had) is denied too,
-        // never treated as "unscoped".
+        // never treated as "unscoped". Strict string equality also rejects
+        // array/object values such as `["active"]` instead of coercing them.
         allow = false;
         denyReason = "Blocked: permission request sessionId does not match the active DSH turn";
       } else {
@@ -698,21 +700,20 @@ export class DshAcpClient {
         // Even under allow_all, enforce path-level scope guard when target paths are detectable
         if (allow && turn.scopeConfig) {
           const paths = extractPathsFromToolCall(toolCall, turn.cwd);
-          const scopeEnforced =
-            turn.scopeConfig.hasExplicitScope || turn.scopeConfig.enforced !== false;
+          const scopeEnforced = turn.scopeConfig.enforced !== false;
+          const explicitScope = turn.scopeConfig.hasExplicitScope === true;
           if (!readOnly) {
             // A recognized mutating tool call that exposes NO determinable
-            // target path cannot be proven to stay inside the scope. The
-            // classifier is the same `isReadOnlyToolCall` used for the policy
-            // decision (write kinds + WRITE_NAME_PATTERNS), so a shell/exec
-            // call without a file target is denied exactly like a title-only
-            // "edit"/"write" call; read-only calls never enter this branch.
-            if (paths.length === 0 && scopeEnforced) {
+            // target path cannot be proven to stay inside an *explicit* scope.
+            // Only explicit allowedPaths/forbiddenPaths make pathless shell
+            // commands (e.g. `npm test`) unverifiable; default `allow_all`
+            // turns with no explicit scope must keep working.
+            if (paths.length === 0 && explicitScope) {
               allow = false;
               denyReason =
-                "Blocked by scope policy (no_target_paths: mutating tool exposed no determinable target paths under scope restrictions)";
+                "Blocked by scope policy (no_target_paths: mutating tool exposed no determinable target paths under explicit scope restrictions)";
             }
-            if (allow) {
+            if (allow && scopeEnforced) {
               for (const p of paths) {
                 const check = turn.scopeConfig.checkPath(p, null);
                 if (!check.allowed) {

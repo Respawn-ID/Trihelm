@@ -53,9 +53,11 @@ const pending = [
   ["mismatchedSession", 9201, { sessionId: "some-other-session", toolCall: { kind: "edit", title: "edit src/ok.js", rawInput: { file_path: "src/ok.js" } } }],
   ["missingSessionId", 9208, { toolCall: { kind: "edit", title: "edit src/app.js", rawInput: { file_path: "src/app.js" } } }],
   ["blankSessionId", 9209, { sessionId: "   ", toolCall: { kind: "read", title: "read src/app.js", rawInput: { file_path: "src/app.js" } } }],
+  ["arraySessionId", 9210, { sessionId: [sessionId], toolCall: { kind: "read", title: "read src/app.js", rawInput: { file_path: "src/app.js" } } }],
   ["noTargetEdit", 9202, { sessionId, toolCall: { kind: "edit", title: "edit_file", rawInput: {} } }],
   ["bashNoTarget", 9203, { sessionId, toolCall: { kind: "execute", title: "bash", rawInput: { command: "npm test" } } }],
   ["envRead", 9204, { sessionId, toolCall: { kind: "read", title: "read .env", rawInput: { file_path: ".env" } } }],
+  ["envEdit", 9211, { sessionId, toolCall: { kind: "edit", title: "edit .env", rawInput: { file_path: ".env" } } }],
   ["srcRead", 9205, { sessionId, toolCall: { kind: "read", title: "read src/app.js", rawInput: { file_path: "src/app.js" } } }],
   ["srcEdit", 9206, { sessionId, toolCall: { kind: "edit", title: "edit src/app.js", rawInput: { file_path: "src/app.js" } } }],
   ["secretEdit", 9207, { sessionId, toolCall: { kind: "edit", title: "edit secret/x.js", rawInput: { file_path: "secret/x.js" } } }],
@@ -1406,20 +1408,22 @@ test("DSH session/request_permission binds sessionId, denies unknown-target muta
       while (Date.now() < deadline) {
         if (fs.existsSync(resultFile)) {
           decisions = JSON.parse(fs.readFileSync(resultFile, "utf8"));
-          if (Object.keys(decisions).length >= 9) break;
+          if (Object.keys(decisions).length >= 11) break;
         }
         await delay(20);
       }
       assert.ok(decisions, "the client must answer every permission request");
-      assert.equal(Object.keys(decisions).length, 9);
+      assert.equal(Object.keys(decisions).length, 11);
 
       // 1. A permission request for a different session is denied outright, and
       //    so is one with a missing or blank sessionId: the binding must be
       //    exact, never "unscoped" when the field is absent (ACP spec parity).
+      //    Array/object values are never string-coerced into a match.
       assert.equal(decisions.mismatchedSession.outcome.outcome, "selected");
       assert.equal(decisions.mismatchedSession.outcome.optionId, "deny-1");
       assert.equal(decisions.missingSessionId.outcome.optionId, "deny-1");
       assert.equal(decisions.blankSessionId.outcome.optionId, "deny-1");
+      assert.equal(decisions.arraySessionId.outcome.optionId, "deny-1");
 
       // 2. Recognized mutating tools with no extractable target path are
       //    denied under explicit scope, regardless of kind or title spelling.
@@ -1452,10 +1456,10 @@ test("DSH session/request_permission binds sessionId, denies unknown-target muta
       assert.ok(deniedTitles.includes("read .env"), "sensitive read denial must be recorded");
       assert.equal(
         result.deniedActions.filter((entry) => /sessionId does not match/.test(entry.reason)).length,
-        3,
-        "mismatched, missing, and blank sessionId denials must be recorded"
+        4,
+        "mismatched, missing, blank, and non-string sessionId denials must be recorded"
       );
-      assert.equal(result.deniedActions.length, 7);
+      assert.equal(result.deniedActions.length, 9);
     } finally {
       pool.dispose();
     }
@@ -1487,12 +1491,13 @@ test("DSH read_only turns deny sensitive .env reads under the default scope prot
       while (Date.now() < deadline) {
         if (fs.existsSync(resultFile)) {
           decisions = JSON.parse(fs.readFileSync(resultFile, "utf8"));
-          if (Object.keys(decisions).length >= 9) break;
+          if (Object.keys(decisions).length >= 11) break;
         }
         await delay(20);
       }
       assert.ok(decisions);
       assert.equal(decisions.envRead.outcome.optionId, "deny-1");
+      assert.equal(decisions.envEdit.outcome.optionId, "deny-1");
       assert.equal(decisions.srcRead.outcome.optionId, "allow-1");
       // read_only policy denies every mutating request before scope checks.
       assert.equal(decisions.noTargetEdit.outcome.optionId, "deny-1");
@@ -1501,6 +1506,73 @@ test("DSH read_only turns deny sensitive .env reads under the default scope prot
       // blank sessionId is denied even for an otherwise-allowed read.
       assert.equal(decisions.missingSessionId.outcome.optionId, "deny-1");
       assert.equal(decisions.blankSessionId.outcome.optionId, "deny-1");
+      assert.equal(decisions.arraySessionId.outcome.optionId, "deny-1");
+    } finally {
+      pool.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("DSH default allow_all permits pathless shell commands while still denying sensitive .env access", async () => {
+  const tmp = makeTempDir("trihelm-p0-dsh-default-scope-shell-");
+  const resultFile = path.join(tmp, "default-scope-result.json");
+  try {
+    const mockDsh = writeScopePermissionDsh(tmp, resultFile, { name: "default-scope-dsh" });
+    const pool = createDshPoolForTest(mockDsh, tmp, { maxConcurrency: 1 });
+    try {
+      // No explicit allowedPaths/forbiddenPaths: the default sensitive-file
+      // protection applies, but targetless mutations are NOT denied just
+      // because the scope config exists.
+      const scopeConfig = resolveScopeConfig({});
+      assert.equal(scopeConfig.hasExplicitScope, false);
+      assert.equal(scopeConfig.enforced, true);
+      const result = await pool.runPrompt(
+        {
+          prompt: "DEFAULT_SCOPE_PERMISSIONS",
+          cwd: tmp,
+          timeoutMs: 5_000,
+          permissionPolicy: "allow_all",
+        },
+        { scopeConfig }
+      );
+      assert.equal(result.stopReason, "end_turn");
+
+      let decisions = null;
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(resultFile)) {
+          decisions = JSON.parse(fs.readFileSync(resultFile, "utf8"));
+          if (Object.keys(decisions).length >= 11) break;
+        }
+        await delay(20);
+      }
+      assert.ok(decisions, "the client must answer every permission request");
+      assert.equal(Object.keys(decisions).length, 11);
+
+      // Ordinary pathless shell commands must remain usable under the default
+      // allow_all policy with no explicit scope.
+      assert.equal(decisions.bashNoTarget.outcome.optionId, "allow-1");
+      assert.equal(decisions.noTargetEdit.outcome.optionId, "allow-1");
+      // Sensitive files stay protected even without explicit scope.
+      assert.equal(decisions.envRead.outcome.optionId, "deny-1");
+      assert.equal(decisions.envEdit.outcome.optionId, "deny-1");
+      // Non-sensitive paths are unrestricted when no explicit scope was given.
+      assert.equal(decisions.srcRead.outcome.optionId, "allow-1");
+      assert.equal(decisions.srcEdit.outcome.optionId, "allow-1");
+      assert.equal(decisions.secretEdit.outcome.optionId, "allow-1");
+      // Non-string sessionId values are still rejected.
+      assert.equal(decisions.arraySessionId.outcome.optionId, "deny-1");
+
+      assert.equal(
+        result.deniedActions.filter((entry) => /no_target_paths/.test(entry.reason)).length,
+        0,
+        "default scope must not deny targetless mutations"
+      );
+      const deniedTitles = result.deniedActions.map((entry) => entry.title);
+      assert.ok(deniedTitles.includes("read .env"), ".env reads must stay denied");
+      assert.ok(deniedTitles.includes("edit .env"), ".env edits must stay denied");
     } finally {
       pool.dispose();
     }

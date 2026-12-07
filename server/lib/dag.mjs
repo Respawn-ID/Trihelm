@@ -14,7 +14,7 @@
  */
 
 import crypto from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -58,6 +58,103 @@ const SUMMARY_LIMIT = 2000;
 // occupied instead of being unlinked.
 const LOCK_UNREADABLE_GRACE_MS = 5000;
 const ERROR_TAIL_LIMIT = 2000;
+
+// POSIX stale-lock reclamation. The kernel owns the mutex (`flock`) and releases
+// it automatically when this short-lived process exits, including SIGKILL, so
+// there is no abandoned `.reclaim` file that a contender could mistake for a
+// live owner. `flockPath` is deliberately never unlinked: keeping the same
+// inode means every contender locks the exact same file.
+const FLOCK_RECLAIM_SCRIPT = String.raw`
+import errno
+import fcntl
+import json
+import os
+import sys
+import time
+
+flock_path, lock_path, tmp_path, grace_ms = sys.argv[1:5]
+grace_ms = int(grace_ms)
+
+fd = os.open(flock_path, os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            sys.exit(2)
+        raise
+
+    try:
+        st = os.stat(lock_path)
+    except FileNotFoundError:
+        try:
+            os.link(tmp_path, lock_path)
+        except FileExistsError:
+            sys.exit(2)
+        sys.exit(0)
+
+    try:
+        with open(lock_path, "rb") as fh:
+            raw = fh.read()
+    except FileNotFoundError:
+        try:
+            os.link(tmp_path, lock_path)
+        except FileExistsError:
+            sys.exit(2)
+        sys.exit(0)
+    except OSError:
+        raw = None
+
+    owner = None
+    if raw is not None:
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+            if isinstance(parsed, dict):
+                owner = parsed
+        except Exception:
+            owner = None
+
+    pid = owner.get("pid") if isinstance(owner, dict) else None
+    usable = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+    if usable:
+        try:
+            os.kill(pid, 0)
+        except PermissionError:
+            sys.exit(2)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            sys.exit(2)
+        else:
+            sys.exit(2)
+
+    if not usable:
+        age_ms = (time.time() - st.st_mtime) * 1000.0
+        if age_ms < grace_ms:
+            sys.exit(2)
+
+    try:
+        os.unlink(lock_path)
+    except FileNotFoundError:
+        pass
+    try:
+        os.link(tmp_path, lock_path)
+    except FileExistsError:
+        sys.exit(2)
+    sys.exit(0)
+finally:
+    try:
+        os.close(fd)
+    except Exception:
+        pass
+`;
+
+function scopeViolationCountOf(violations) {
+  if (Array.isArray(violations)) return violations.length;
+  if (typeof violations === "string") return violations.trim() ? 1 : 0;
+  if (violations && typeof violations === "object") return Object.keys(violations).length;
+  return 0;
+}
 const INTERPOLATION_FIELDS = new Set([
   "summary",
   "worktreePath",
@@ -1693,6 +1790,67 @@ export class DagExecutor {
   }
 
   /**
+   * Reclaim a confirmed-stale `lockPath` under a real kernel mutex on POSIX.
+   * `fcntl.flock(LOCK_EX | LOCK_NB)` is released by the OS when the helper
+   * process exits or is killed, so a crashed contender can never leave a
+   * permanently-held `.reclaim` file behind. Returns `"ok"`, `"busy"`, or
+   * `"unsupported"` (no python3 / flock unavailable); the caller falls back to
+   * the file-based reclaim protocol for the unsupported case.
+   */
+  _reclaimStaleWithFlock(lockPath, payload) {
+    if (process.platform === "win32") return "unsupported";
+    const flockPath = `${lockPath}.flock`;
+    const tmpPath = `${lockPath}.${process.pid}.${crypto
+      .randomBytes(8)
+      .toString("hex")}.tmp`;
+    try {
+      let fd = null;
+      try {
+        fd = fs.openSync(tmpPath, "wx", 0o600);
+        fs.writeSync(fd, payload);
+        try {
+          fs.fsyncSync(fd);
+        } catch {
+          // fsync is best-effort on exotic filesystems.
+        }
+      } finally {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {}
+        }
+      }
+      const proc = spawnSync(
+        "python3",
+        [
+          "-c",
+          FLOCK_RECLAIM_SCRIPT,
+          flockPath,
+          lockPath,
+          tmpPath,
+          String(LOCK_UNREADABLE_GRACE_MS),
+        ],
+        {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+          timeout: 15_000,
+          windowsHide: true,
+        }
+      );
+      if (proc.error) return "unsupported";
+      if (proc.status === 0) return "ok";
+      if (proc.status === 2) return "busy";
+      return "unsupported";
+    } catch {
+      return "unsupported";
+    } finally {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {}
+    }
+  }
+
+  /**
    * Short-lived cross-process mutex guarding stale-lease reclamation. Two
    * contenders that both observe the same dead-owner `lockPath` must not both
    * pass the identity check and unlink each other's freshly published live
@@ -1910,11 +2068,18 @@ export class DagExecutor {
       }
 
       // Stale: confirmed-dead PID, or an old unreadable/malformed record.
-      // Reclaiming is serialized across processes: only the holder of
-      // `${lockPath}.reclaim` may re-check lockPath, unlink a confirmed-stale
-      // lock, and immediately publish its own temp file. Without this, two
-      // contenders both pass the identity check and the slower one unlinks the
-      // winner's fresh live lock.
+      // On POSIX prefer a real kernel mutex (`flock`): it cannot be abandoned
+      // by a killed contender, so no `.reclaim` state can go stale. The fast
+      // path above and live-owner rejection stay pure Node.js.
+      const flockOutcome = this._reclaimStaleWithFlock(lockPath, payload);
+      if (flockOutcome === "ok") return { lockPath, token };
+      if (flockOutcome === "busy") throw new Error(`DAG ${dagId} is already running`);
+
+      // Fallback (no python3 / flock unavailable): reclaiming is serialized
+      // across processes by `${lockPath}.reclaim`: only its holder may
+      // re-check lockPath, unlink a confirmed-stale lock, and immediately
+      // publish its own temp file. Without this, two contenders both pass the
+      // identity check and the slower one unlinks the winner's fresh live lock.
       const reclaimPath = `${lockPath}.reclaim`;
       const reclaimToken = crypto.randomBytes(8).toString("hex");
       this._acquireReclaimLock(
@@ -2472,7 +2637,9 @@ export class DagExecutor {
     nodeState.outputTail = undefined;
     nodeState.truncated = undefined;
     nodeState.diffStat = undefined;
+    nodeState.scopeAudit = undefined;
     nodeState.scopeViolations = undefined;
+    nodeState.scopeViolationCount = undefined;
     nodeState.outputPartial = undefined;
     nodeState.droppedChars = undefined;
     nodeState.sameFamilyFallback =
@@ -3387,6 +3554,10 @@ export class DagExecutor {
     const scopeViolations = Array.isArray(scopeViolationsRaw)
       ? scopeViolationsRaw.slice(0, 40)
       : scopeViolationsRaw;
+    const normalizedScopeViolations =
+      scopeViolations === undefined || scopeViolations === null ? [] : scopeViolations;
+    const scopeViolationCount = scopeViolationCountOf(normalizedScopeViolations);
+    const hasScopeFields = Boolean(scopeAudit) || scopeViolations !== undefined;
     const rawBackend = normalizeBackendName(raw.backend);
     const resultBackend =
       rawBackend && rawBackend !== "auto" ? rawBackend : prep.backend;
@@ -3408,8 +3579,15 @@ export class DagExecutor {
       ...(typeof raw.worktreePath === "string" ? { worktreePath: raw.worktreePath } : {}),
       ...(typeof raw.branch === "string" ? { branch: raw.branch } : {}),
       ...(diffStat !== undefined ? { diffStat } : {}),
-      ...(scopeAudit ? { scopeAudit } : {}),
-      ...(Array.isArray(scopeViolations) ? { scopeViolations: [...scopeViolations] } : {}),
+      ...(hasScopeFields
+        ? {
+            ...(scopeAudit ? { scopeAudit } : {}),
+            scopeViolations: Array.isArray(normalizedScopeViolations)
+              ? [...normalizedScopeViolations]
+              : normalizedScopeViolations,
+            scopeViolationCount,
+          }
+        : {}),
       ...(verdict ? { verdict } : {}),
       ...(findings ? { findings } : {}),
       ...(evidenceWarnings ? { verdictEvidenceWarnings: evidenceWarnings } : {}),
@@ -3450,21 +3628,17 @@ export class DagExecutor {
     if (!audit && violations === undefined) return null;
     const fields = {};
     if (audit) fields.scopeAudit = audit;
-    if (violations !== undefined && violations !== null) {
-      fields.scopeViolations = Array.isArray(violations)
-        ? violations.slice(0, 40)
-        : violations;
-      const count = Array.isArray(violations)
-        ? violations.length
-        : typeof violations === "string"
-          ? violations.trim()
-            ? 1
-            : 0
-          : typeof violations === "object"
-            ? Object.keys(violations).length
-            : 0;
-      if (count > 0) fields.scopeViolationCount = count;
-    }
+    // scopeAudit, scopeViolations, and scopeViolationCount always move
+    // together: a clean audit clears stale violation state instead of leaving
+    // an old `scopeViolationCount` behind.
+    const normalizedViolations =
+      violations === undefined || violations === null
+        ? []
+        : Array.isArray(violations)
+          ? violations.slice(0, 40)
+          : violations;
+    fields.scopeViolations = normalizedViolations;
+    fields.scopeViolationCount = scopeViolationCountOf(normalizedViolations);
     return Object.keys(fields).length > 0 ? fields : null;
   }
 
@@ -3622,11 +3796,18 @@ export class DagExecutor {
     return settled && activeInvocations.size === 0;
   }
 
-  async _invokeWithAbort(invoke, signal, activeInvocations = null, onLateError = null) {
+  async _invokeWithAbort(
+    invoke,
+    signal,
+    activeInvocations = null,
+    onLateError = null,
+    onLateResult = null
+  ) {
     const promise = Promise.resolve().then(invoke);
-    // An aborted invocation may still reject later with partial diagnostics
-    // (for example `err.scopeAudit`); forward those to the node so the terminal
-    // checkpoint written after bounded cleanup keeps them.
+    // An aborted invocation may still settle later with partial diagnostics
+    // (for example `err.scopeAudit` or a structured cancelled result carrying
+    // `scopeAudit`); forward either outcome to the node so the terminal
+    // checkpoint written after bounded cleanup keeps it.
     const captureLateError = (err) => {
       if (typeof onLateError !== "function") return;
       try {
@@ -3635,6 +3816,17 @@ export class DagExecutor {
         // Diagnostics must never break cancellation.
       }
     };
+    const captureLateResult = (value) => {
+      if (typeof onLateResult !== "function") return;
+      try {
+        onLateResult(value);
+      } catch {
+        // Diagnostics must never break cancellation.
+      }
+    };
+    const captureLateSettlement = () => {
+      promise.then(captureLateResult, captureLateError);
+    };
     if (activeInvocations) {
       activeInvocations.add(promise);
       const remove = () => activeInvocations.delete(promise);
@@ -3642,7 +3834,7 @@ export class DagExecutor {
     }
     if (!signal) return promise;
     if (signal.aborted) {
-      promise.catch(captureLateError);
+      captureLateSettlement();
       return { __dagAborted: true };
     }
     return new Promise((resolve, reject) => {
@@ -3650,7 +3842,7 @@ export class DagExecutor {
       const onAbort = () => {
         if (done) return;
         done = true;
-        promise.catch(captureLateError);
+        captureLateSettlement();
         resolve({ __dagAborted: true });
       };
       signal.addEventListener("abort", onAbort, { once: true });
@@ -3732,6 +3924,11 @@ export class DagExecutor {
         this._cancelNode(state, nodeSpec, nodeState, "DAG execution cancelled.");
         return;
       }
+      // Each attempt starts with clean scope evidence so a retry that passes
+      // can never inherit a previous attempt's `scopeViolationCount`.
+      nodeState.scopeAudit = undefined;
+      nodeState.scopeViolations = undefined;
+      nodeState.scopeViolationCount = undefined;
       nodeState.attempts = Number(nodeState.attempts || 0) + 1;
       nodeState.status = "running";
       if (!nodeState.startedAt) nodeState.startedAt = this._isoNow();
@@ -3765,6 +3962,10 @@ export class DagExecutor {
           (lateError) => {
             const lateAudit = this._scopeAuditFields(lateError);
             if (lateAudit) this._applyNormalized(nodeState, lateAudit);
+          },
+          (lateResult) => {
+            const lateAudit = this._scopeAuditFields(lateResult);
+            if (lateAudit) this._applyNormalized(nodeState, lateAudit);
           }
         );
       } catch (err) {
@@ -3796,6 +3997,8 @@ export class DagExecutor {
       }
 
       if (rawResult?.__dagAborted || signal?.aborted) {
+        const abortAudit = this._scopeAuditFields(rawResult);
+        if (abortAudit) this._applyNormalized(nodeState, abortAudit);
         this._cancelNode(state, nodeSpec, nodeState, "DAG execution cancelled.");
         return;
       }
@@ -3820,6 +4023,10 @@ export class DagExecutor {
             : 0;
 
       if (failure?.aborted) {
+        // A directly returned `{ status: "cancelled", scopeAudit }` must keep
+        // the audit it already produced before the node becomes terminal.
+        const directAudit = this._scopeAuditFields(rawResult);
+        if (directAudit) this._applyNormalized(nodeState, directAudit);
         this._cancelNode(state, nodeSpec, nodeState, "DAG execution cancelled.");
         return;
       }

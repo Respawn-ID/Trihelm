@@ -1538,9 +1538,15 @@ class JobManager {
       .then((res) => {
         if (TERMINAL_STATES.has(job.status)) return;
         if (job.cancelRequested || job.status === "cancelling") {
+          // A cancelled runner may still resolve with structured diagnostics
+          // (for example a DAG result whose nodes carry `scopeAudit`). Preserve
+          // both the full result and the top-level audit before persisting and
+          // waking waiters, so job_status never loses cancellation evidence.
           settle("cancelled", {
             error: job.error || "Cancelled by orchestrator",
             errorInfo: classifyBackendError(createAbortError("Cancelled by orchestrator"), tool),
+            result: res && typeof res === "object" ? res : null,
+            scopeAudit: res?.scopeAudit || null,
           });
           return;
         }
@@ -1661,7 +1667,12 @@ class JobManager {
       ...(data.foreignOwner ? { foreignOwner: true } : {}),
     };
     if (includeResult) {
-      if (data.status === "completed") out.result = data.result;
+      if (
+        data.status === "completed" ||
+        (data.result !== null && data.result !== undefined)
+      ) {
+        out.result = data.result;
+      }
       if (data.error) out.error = data.error;
       if (data.errorInfo) out.errorInfo = data.errorInfo;
     } else if (data.error) {

@@ -2385,6 +2385,100 @@ try {
     assert.equal(fs.existsSync(lockFile), false);
   });
 });
+test("kernel flock reclaim ignores abandoned .reclaim/.flock state: exactly one contender wins", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX hard-link/flock/process-liveness semantics only");
+    return;
+  }
+  await withTempRoot(async (root) => {
+    const dagsDir = path.join(root, "dags");
+    fs.mkdirSync(dagsDir, { recursive: true });
+    const dagId = "dag-flock-stale-reclaim-race";
+    const lockFile = path.join(dagsDir, `${dagId}.lock`);
+    const reclaimFile = `${lockFile}.reclaim`;
+    const flockFile = `${lockFile}.flock`;
+
+    // Both files are left behind by dead processes: a confirmed-dead lock
+    // owner, an abandoned reclaim mutex from the old file protocol, and a
+    // `.flock` inode whose kernel lock was already released on process exit.
+    const deadChild = spawn(process.execPath, ["-e", "process.exit(0)"], {
+      stdio: "ignore",
+    });
+    const deadPid = deadChild.pid;
+    await new Promise((resolve) => deadChild.on("exit", resolve));
+    const deadRecord = JSON.stringify({
+      pid: deadPid,
+      dagId,
+      token: "deadbeefdeadbeef",
+      acquiredAt: new Date(0).toISOString(),
+    });
+    fs.writeFileSync(lockFile, deadRecord, "utf8");
+    fs.writeFileSync(reclaimFile, deadRecord, "utf8");
+    fs.writeFileSync(flockFile, "", "utf8");
+
+    const racerScript = path.join(root, "flock-racer.mjs");
+    fs.writeFileSync(
+      racerScript,
+      `import { DagExecutor } from ${JSON.stringify(DAG_MODULE_URL)};
+const [dagsDir, dagId] = process.argv.slice(2);
+const executor = new DagExecutor({ dagsDir });
+try {
+  const lease = executor.reserveDagLease(dagId);
+  process.stdout.write("ACQUIRED\\n");
+  setTimeout(() => {
+    executor.releaseDagLease(lease);
+    process.stdout.write("RELEASED\\n");
+  }, 1200);
+} catch (err) {
+  process.stdout.write("BLOCKED:" + err.message + "\\n");
+  process.exit(0);
+}
+`,
+      "utf8"
+    );
+
+    const spawnRacer = () => {
+      const child = spawn(process.execPath, [racerScript, dagsDir, dagId], {
+        cwd: root,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const output = { stdout: "", stderr: "" };
+      child.stdout.on("data", (chunk) => {
+        output.stdout += chunk.toString();
+      });
+      child.stderr.on("data", (chunk) => {
+        output.stderr += chunk.toString();
+      });
+      return { child, output };
+    };
+
+    const racers = [spawnRacer(), spawnRacer()];
+    const codes = await Promise.all(
+      racers.map(({ child }) => new Promise((resolve) => child.on("exit", resolve)))
+    );
+    const combined = racers
+      .map(({ output }) => `${output.stdout}\n${output.stderr}`)
+      .join("\n---\n");
+    assert.deepEqual(codes, [0, 0], combined);
+
+    const acquired = racers.filter(({ output }) => /^ACQUIRED$/m.test(output.stdout));
+    const blocked = racers.filter(({ output }) =>
+      /BLOCKED:DAG .* is already running/.test(output.stdout)
+    );
+    assert.equal(acquired.length, 1, combined);
+    assert.equal(blocked.length, 1, combined);
+    assert.match(acquired[0].output.stdout, /RELEASED/);
+
+    assert.deepEqual(
+      fs.readdirSync(dagsDir).filter((name) => name.endsWith(".tmp")),
+      [],
+      "no .tmp publication files may remain after release"
+    );
+    assert.equal(fs.existsSync(lockFile), false);
+    // The kernel mutex inode is intentionally kept so its identity is stable.
+    assert.equal(fs.existsSync(flockFile), true);
+  });
+});
 test("review scopeAudit violations fail the node and block dependents even when ACCEPTED", async () => {
   await withTempRoot(async (root) => {
     let reviewCalls = 0;
@@ -2519,6 +2613,138 @@ test("failed worker nodes preserve partial scopeAudit on the result and checkpoi
     assert.equal(checkpoint.nodes.W.status, "failed");
     assert.deepEqual(checkpoint.nodes.W.scopeAudit, scopeAudit);
     assert.equal(checkpoint.nodes.W.scopeViolationCount, 1);
+  });
+});
+test("directly returned cancelled node result preserves scopeAudit on result and checkpoint", async () => {
+  await withTempRoot(async (root) => {
+    const scopeAudit = {
+      changedFiles: ["src/partial.js"],
+      violations: [],
+    };
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      executeWorker: async () => ({
+        status: "cancelled",
+        summary: "backend cancelled after producing an audit",
+        backend: "dsh",
+        scopeAudit,
+      }),
+    });
+    const result = await executor.run({
+      nodes: [worker("W", { backend: "dsh", permissionPolicy: "read_only", cwd: root })],
+    });
+
+    assert.equal(result.status, "cancelled");
+    const cancelled = result.nodes.find((node) => node.id === "W");
+    assert.equal(cancelled.status, "cancelled");
+    assert.deepEqual(cancelled.scopeAudit, scopeAudit);
+    assert.deepEqual(cancelled.scopeViolations, []);
+    assert.equal(cancelled.scopeViolationCount, 0);
+
+    const checkpoint = executor.loadCheckpoint(result.dagId);
+    assert.equal(checkpoint.nodes.W.status, "cancelled");
+    assert.deepEqual(checkpoint.nodes.W.scopeAudit, scopeAudit);
+    assert.equal(checkpoint.nodes.W.scopeViolationCount, 0);
+  });
+});
+test("late-fulfilling abort cleanup preserves scopeAudit on the cancelled node", async () => {
+  await withTempRoot(async (root) => {
+    const scopeAudit = {
+      changedFiles: ["src/late.js"],
+      violations: [{ path: "src/outside.js", reason: "outside allowedPaths" }],
+    };
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      cleanupGraceMs: 2000,
+      executeWorker: async () => {
+        await delay(160);
+        return {
+          status: "cancelled",
+          summary: "late structured cancellation",
+          backend: "dsh",
+          scopeAudit,
+        };
+      },
+    });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 20);
+    const result = await executor.run(
+      {
+        nodes: [worker("W", { backend: "dsh", permissionPolicy: "read_only", cwd: root })],
+      },
+      { signal: controller.signal }
+    );
+
+    assert.equal(result.status, "cancelled");
+    const cancelled = result.nodes.find((node) => node.id === "W");
+    assert.equal(cancelled.status, "cancelled");
+    assert.deepEqual(cancelled.scopeAudit, scopeAudit);
+    assert.equal(cancelled.scopeViolations.length, 1);
+    assert.equal(cancelled.scopeViolationCount, 1);
+
+    const checkpoint = executor.loadCheckpoint(result.dagId);
+    assert.equal(checkpoint.nodes.W.status, "cancelled");
+    assert.deepEqual(checkpoint.nodes.W.scopeAudit, scopeAudit);
+    assert.equal(checkpoint.nodes.W.scopeViolationCount, 1);
+  });
+});
+test("a clean retry clears scopeViolations and scopeViolationCount from the failed attempt", async () => {
+  await withTempRoot(async (root) => {
+    let calls = 0;
+    const cleanAudit = {
+      changedFiles: ["src/clean.js"],
+      violations: [],
+    };
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      executeWorker: async () => {
+        calls += 1;
+        if (calls === 1) {
+          const err = new Error("transient backend failure after a scope violation");
+          err.errorInfo = {
+            errorKind: "backend_error",
+            backend: "dsh",
+            retryable: true,
+            reportBeforeFallback: false,
+            message: "transient backend failure after a scope violation",
+          };
+          err.scopeAudit = {
+            changedFiles: ["src/dirty.js"],
+            violations: [{ path: "src/dirty.js", reason: "outside allowedPaths" }],
+          };
+          throw err;
+        }
+        return {
+          summary: "clean retry",
+          backend: "dsh",
+          scopeAudit: cleanAudit,
+        };
+      },
+    });
+    const result = await executor.run({
+      nodes: [
+        worker("W", {
+          backend: "dsh",
+          permissionPolicy: "read_only",
+          cwd: root,
+          retries: 1,
+        }),
+      ],
+    });
+
+    assert.equal(result.status, "completed");
+    const node = result.nodes.find((entry) => entry.id === "W");
+    assert.equal(node.status, "completed");
+    assert.equal(node.attempts, 2);
+    assert.deepEqual(node.scopeViolations, []);
+    assert.equal(node.scopeViolationCount, 0);
+    assert.deepEqual(node.scopeAudit, cleanAudit);
+
+    const checkpoint = executor.loadCheckpoint(result.dagId);
+    assert.equal(checkpoint.nodes.W.status, "completed");
+    assert.deepEqual(checkpoint.nodes.W.scopeViolations, []);
+    assert.equal(checkpoint.nodes.W.scopeViolationCount, 0);
+    assert.deepEqual(checkpoint.nodes.W.scopeAudit, cleanAudit);
   });
 });
 test("resolved backend/model pins survive paused_quota -> backend_error -> prompt-only resumes", async () => {
