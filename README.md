@@ -123,6 +123,7 @@ Trihelm applies routing automatically (`rules/AGENTS.md` + `skills/orchestrate-r
 - **Strict Scope Guardrails (`server/lib/scope.mjs`)**: Enforces `allowedPaths` / `forbiddenPaths` (protecting `.env*` and `.git/` by default) across working-tree edits, mid-turn git commits, symlinks, and `git mv` renames, plus accurate `diffStat` summaries.
 - **Git Worktree Parallelism (`server/lib/worktree.mjs`)**: `worktree_create`, `worktree_list` (read-only `git merge-tree` true conflict preview for clean branches; file-overlap fallback for dirty edits), and `worktree_cleanup`.
 - **Zero-Token Async Wakeup & Loop Brake (`server/wait-job.mjs`)**: Background jobs (`async: true`, 30 min default timeout) wake Antigravity immediately via `fs.watch` without polling loops, spill large responses (`> 16k` chars) to disk with extracted error highlights, and raise `loopWarning` after 2 consecutive identical failures or rejections.
+- **Write-Mode Default Async**: Single-tool write delegations (`codex_run` with `sandboxMode: "workspace-write"` / `"danger-full-access"`, or `dsh_run` / `zcode_run` with `permissionPolicy: "allow_all"`) default to `async: true` with a 30-minute timeout and return a job handle; pass `async: false` to run synchronously. `worktree_create` `copyEnv` is opt-in and defaults to `false`.
 
 ---
 

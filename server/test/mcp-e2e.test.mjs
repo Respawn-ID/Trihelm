@@ -1554,6 +1554,7 @@ test("MCP stdio rejects null preference, over-limit concurrency, and malformed r
       })
     );
     assert.equal(cancelledJob.cancelled, true);
+    assert.equal(cancelledJob.status, "cancelling");
     const cancelledStatus = readPayload(
       await server.call("tools/call", {
         name: "job_status",
@@ -2006,5 +2007,511 @@ test("MCP E2E: write-mode delegations default to async, honor async:false, and k
   } finally {
     await server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio preserves live foreign-owner jobs, fails dead-PID orphans, and refuses foreign cancellation", async () => {
+  const tmpDir = makeTempDir("trihelm-job-owner-e2e-");
+  const jobsDir = path.join(tmpDir, "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const now = Date.now();
+
+  const liveId = "job-foreign-live";
+  fs.writeFileSync(
+    path.join(jobsDir, `${liveId}.json`),
+    JSON.stringify({
+      jobId: liveId,
+      tool: "dsh_run",
+      pid: process.pid,
+      status: "running",
+      startedAt: now - 1_000,
+      updatedAt: now - 500,
+      timeoutMs: 1_800_000,
+      meta: {},
+      progress: { stage: "running" },
+    }),
+    "utf8"
+  );
+
+  const liveCancellingId = "job-foreign-cancelling";
+  fs.writeFileSync(
+    path.join(jobsDir, `${liveCancellingId}.json`),
+    JSON.stringify({
+      jobId: liveCancellingId,
+      tool: "dsh_run",
+      pid: process.pid,
+      status: "cancelling",
+      startedAt: now - 900,
+      updatedAt: now - 400,
+      timeoutMs: 1_800_000,
+      meta: {},
+      progress: { stage: "running" },
+    }),
+    "utf8"
+  );
+
+  const deadChild = spawn(process.execPath, ["-e", "process.exit(0)"]);
+  const deadPid = await new Promise((resolve, reject) => {
+    deadChild.once("exit", () => resolve(deadChild.pid));
+    deadChild.once("error", reject);
+  });
+  const deadId = "job-dead-orphan";
+  fs.writeFileSync(
+    path.join(jobsDir, `${deadId}.json`),
+    JSON.stringify({
+      jobId: deadId,
+      tool: "dsh_run",
+      pid: deadPid,
+      status: "running",
+      startedAt: now - 800,
+      updatedAt: now - 300,
+      timeoutMs: 1_800_000,
+      meta: {},
+      progress: { stage: "running" },
+    }),
+    "utf8"
+  );
+
+  const server = startMcpServer(
+    baseEnv(tmpDir, {
+      dshBin: writeMockDsh(tmpDir, { promptDelay: 5 }),
+      zcodeBin: MOCK_ZCODE,
+      codexBin: path.join(tmpDir, "absent-codex"),
+    })
+  );
+
+  try {
+    await server.call("initialize", { protocolVersion: "2025-03-26" });
+
+    const live = readPayload(
+      await server.call("tools/call", { name: "job_status", arguments: { jobId: liveId } })
+    );
+    assert.equal(live.status, "running");
+    assert.equal(live.foreignOwner, true);
+    assert.equal(live.error, undefined);
+
+    const liveCancelling = readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId: liveCancellingId },
+      })
+    );
+    assert.equal(liveCancelling.status, "cancelling");
+
+    const dead = readPayload(
+      await server.call("tools/call", { name: "job_status", arguments: { jobId: deadId } })
+    );
+    assert.equal(dead.status, "failed");
+    assert.match(dead.error, /exited before this background job completed/);
+    assert.equal(dead.errorInfo.errorKind, "mcp_server_exited");
+
+    const listed = readPayload(
+      await server.call("tools/call", { name: "job_list", arguments: {} })
+    );
+    const byId = Object.fromEntries(listed.jobs.map((job) => [job.jobId, job]));
+    assert.equal(byId[liveId].status, "running");
+    assert.equal(byId[liveCancellingId].status, "cancelling");
+    assert.equal(byId[deadId].status, "failed");
+
+    const cancelLive = readPayload(
+      await server.call("tools/call", { name: "job_cancel", arguments: { jobId: liveId } })
+    );
+    assert.equal(cancelLive.cancelled, false);
+    assert.equal(cancelLive.status, "running");
+    assert.match(cancelLive.reason, /another MCP process \(pid=/);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio job_cancel moves active jobs through cancelling and only settles cancelled after runner settlement", async () => {
+  const tmpDir = makeTempDir("trihelm-cancelling-e2e-");
+  const jobsDir = path.join(tmpDir, "jobs");
+  const mockDsh = writeMockDsh(tmpDir, {
+    slowMarker: "SLOW_CANCEL",
+    slowDelay: 5_000,
+  });
+  const server = startMcpServer(
+    baseEnv(tmpDir, { dshBin: mockDsh, zcodeBin: MOCK_ZCODE, codexBin: path.join(tmpDir, "absent-codex") })
+  );
+
+  try {
+    await server.call("initialize", { protocolVersion: "2025-03-26" });
+    const started = readPayload(
+      await server.call("tools/call", {
+        name: "dsh_run",
+        arguments: { prompt: "SLOW_CANCEL", cwd: tmpDir, async: true },
+      })
+    );
+    assert.match(started.jobId, /^job-/);
+    assert.equal(started.status, "running");
+
+    // Let session/new and the prompt dispatch complete so cancellation exercises
+    // the active-turn settlement path rather than an early setup abort.
+    await delay(300);
+    const waiter = runWaitJobCli([started.jobId], { JOBS_DIR: jobsDir });
+    const cancel = readPayload(
+      await server.call("tools/call", {
+        name: "job_cancel",
+        arguments: { jobId: started.jobId },
+      })
+    );
+    assert.equal(cancel.cancelled, true);
+    assert.equal(cancel.status, "cancelling");
+
+    const stillPending = await Promise.race([
+      waiter.then(() => "settled"),
+      delay(120).then(() => "pending"),
+    ]);
+    assert.equal(stillPending, "pending", "wait-job must not resolve while the job is still cancelling");
+
+    const immediate = readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId: started.jobId, waitSeconds: 0 },
+      })
+    );
+    assert.equal(immediate.status, "cancelling");
+    assert.equal(immediate.finishedAt, null);
+
+    const settled = readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId: started.jobId, waitSeconds: 10 },
+      })
+    );
+    assert.equal(settled.status, "cancelled");
+
+    const waited = await waiter;
+    assert.equal(waited.code, 0, waited.stderr);
+    const waitedBody = JSON.parse(waited.stdout);
+    assert.equal(waitedBody.event, "completed");
+    assert.equal(waitedBody.jobs[0].status, "cancelled");
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio pruneOldJobs never deletes an active running job file", async () => {
+  const tmpDir = makeTempDir("trihelm-prune-e2e-");
+  const jobsDir = path.join(tmpDir, "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const now = Date.now();
+
+  for (let i = 0; i < 60; i += 1) {
+    const id = `job-prune-${String(i).padStart(3, "0")}`;
+    fs.writeFileSync(
+      path.join(jobsDir, `${id}.json`),
+      JSON.stringify({
+        jobId: id,
+        tool: "dsh_run",
+        pid: process.pid,
+        status: "completed",
+        startedAt: now - 60_000 + i,
+        updatedAt: now - 60_000 + i,
+        finishedAt: now - 60_000 + i,
+      }),
+      "utf8"
+    );
+  }
+
+  const activeId = "job-prune-active";
+  const activePath = path.join(jobsDir, `${activeId}.json`);
+  fs.writeFileSync(
+    activePath,
+    JSON.stringify({
+      jobId: activeId,
+      tool: "dsh_run",
+      pid: process.pid,
+      status: "running",
+      startedAt: now - 3_600_000,
+      updatedAt: now - 3_600_000,
+      timeoutMs: 1_800_000,
+      meta: {},
+      progress: { stage: "running" },
+    }),
+    "utf8"
+  );
+  // Make the active job the oldest file: mtime-only pruning would delete it.
+  const oldSeconds = (now - 3_600_000) / 1000;
+  fs.utimesSync(activePath, oldSeconds, oldSeconds);
+
+  const server = startMcpServer(
+    baseEnv(tmpDir, {
+      dshBin: writeMockDsh(tmpDir, { promptDelay: 5 }),
+      zcodeBin: MOCK_ZCODE,
+      codexBin: path.join(tmpDir, "absent-codex"),
+    })
+  );
+
+  try {
+    await server.call("initialize", { protocolVersion: "2025-03-26" });
+    const started = readPayload(
+      await server.call("tools/call", {
+        name: "dsh_run",
+        arguments: { prompt: "PRUNE_TRIGGER", cwd: tmpDir, async: true },
+      })
+    );
+    const settled = readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId: started.jobId, waitSeconds: 10 },
+      })
+    );
+    assert.equal(settled.status, "completed");
+
+    assert.ok(fs.existsSync(activePath), "active running job file was pruned");
+    assert.equal(readJson(activePath).status, "running");
+
+    const terminalFiles = fs
+      .readdirSync(jobsDir)
+      .filter((name) => name.startsWith("job-") && name.endsWith(".json"))
+      .filter((name) => name !== `${activeId}.json`);
+    assert.equal(terminalFiles.length, 50, "disk pruning must keep at most 50 terminal jobs");
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio admission deadline fails a timed-out job instead of cancelling it", async () => {
+  const tmpDir = makeTempDir("trihelm-admission-e2e-");
+  const mockDsh = writeMockDsh(tmpDir, {
+    slowMarker: "SLOW_ADMISSION",
+    slowDelay: 5_000,
+  });
+  const server = startMcpServer(
+    baseEnv(tmpDir, { dshBin: mockDsh, zcodeBin: MOCK_ZCODE, codexBin: path.join(tmpDir, "absent-codex") })
+  );
+
+  try {
+    await server.call("initialize", { protocolVersion: "2025-03-26" });
+    const started = readPayload(
+      await server.call("tools/call", {
+        name: "dsh_run",
+        arguments: {
+          prompt: "SLOW_ADMISSION",
+          cwd: tmpDir,
+          async: true,
+          timeoutMs: 200,
+        },
+      })
+    );
+    assert.equal(started.status, "running");
+    assert.equal(typeof started.deadlineAt, "number");
+
+    const settled = readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId: started.jobId, waitSeconds: 10 },
+      })
+    );
+    assert.equal(settled.status, "failed");
+    assert.notEqual(settled.status, "cancelled");
+    assert.match(settled.error, /timed out after 200ms/);
+    assert.equal(settled.errorInfo.errorKind, "timeout");
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio attaches partial scopeAudit to failed write turns in sync errors and async job payloads", async () => {
+  const { root, repoDir } = makeTempGitRepo({ prefix: "trihelm-scope-failure-e2e-" });
+  const mockDsh = path.join(root, "mock-write-fail-dsh.mjs");
+  fs.writeFileSync(
+    mockDsh,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+const REPO = ${JSON.stringify(repoDir)};
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "write-fail" } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "write-fail-session", configOptions: [] } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = (msg.params && msg.params.prompt && msg.params.prompt[0] && msg.params.prompt[0].text) || "";
+    const target = text.includes("WRITE_SYNC_FAIL") ? "sync-notes.txt" : "async-notes.txt";
+    fs.writeFileSync(path.join(REPO, target), "partial write before failure\\n", "utf8");
+    setTimeout(() => {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "mock write turn failed" } });
+    }, 20);
+    return;
+  }
+  if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  send({ jsonrpc: "2.0", id: msg.id, result: {} });
+});
+`,
+    { mode: 0o755 }
+  );
+
+  const server = startMcpServer(
+    baseEnv(root, {
+      dshBin: mockDsh,
+      zcodeBin: MOCK_ZCODE,
+      codexBin: path.join(root, "absent-codex"),
+    })
+  );
+
+  try {
+    await server.call("initialize", { protocolVersion: "2025-03-26" });
+
+    const syncFailed = await server.call("tools/call", {
+      name: "dsh_run",
+      arguments: {
+        prompt: "WRITE_SYNC_FAIL",
+        cwd: repoDir,
+        permissionPolicy: "allow_all",
+        async: false,
+        allowedPaths: ["src/"],
+      },
+    });
+    assert.equal(syncFailed.result.isError, true);
+    const syncText = syncFailed.result.content[0].text;
+    assert.match(syncText, /scopeAudit/);
+    assert.match(syncText, /sync-notes\.txt/);
+    assert.match(syncText, /outside_allowed_paths/);
+
+    const asyncStarted = readPayload(
+      await server.call("tools/call", {
+        name: "dsh_run",
+        arguments: {
+          prompt: "WRITE_ASYNC_FAIL",
+          cwd: repoDir,
+          permissionPolicy: "allow_all",
+          allowedPaths: ["src/"],
+        },
+      })
+    );
+    assert.match(asyncStarted.jobId, /^job-/);
+
+    const failed = readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId: asyncStarted.jobId, waitSeconds: 10 },
+      })
+    );
+    assert.equal(failed.status, "failed");
+    assert.ok(Array.isArray(failed.scopeAudit?.changedFiles), "expected changedFiles scope audit");
+    assert.ok(failed.scopeAudit.changedFiles.includes("async-notes.txt"));
+    assert.ok(
+      failed.scopeAudit.violations.some(
+        (violation) =>
+          violation.path === "async-notes.txt" && violation.reason === "outside_allowed_paths"
+      ),
+      "expected the partial scope audit to report the out-of-scope write"
+    );
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP E2E: codex write-mode sandboxes default to async, return a job handle, and honor async:false", async () => {
+  const { root, repoDir } = makeTempGitRepo({ prefix: "trihelm-codex-write-async-e2e-" });
+  const mockCodex = writeMockCodex(root);
+  const server = startMcpServer(
+    baseEnv(root, {
+      dshBin: writeMockDsh(root, { promptDelay: 5 }),
+      zcodeBin: MOCK_ZCODE,
+      codexBin: mockCodex,
+    })
+  );
+
+  async function pollUntilDone(jobId) {
+    return readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId, waitSeconds: 10 },
+      })
+    );
+  }
+
+  try {
+    await server.call("initialize", { protocolVersion: "2025-03-26" });
+
+    const workspaceWrite = readPayload(
+      await server.call("tools/call", {
+        name: "codex_run",
+        arguments: {
+          prompt: "CODEX_WORKSPACE_WRITE_DEFAULT_ASYNC",
+          cwd: repoDir,
+          sandboxMode: "workspace-write",
+        },
+      })
+    );
+    assert.match(workspaceWrite.jobId, /^job-/);
+    assert.equal(workspaceWrite.status, "running");
+    assert.equal(workspaceWrite.timeoutMs, 1_800_000);
+    const workspaceWriteDone = await pollUntilDone(workspaceWrite.jobId);
+    assert.equal(workspaceWriteDone.status, "completed");
+    assert.equal(workspaceWriteDone.result.backend, "codex-sdk");
+    assert.equal(workspaceWriteDone.result.sandboxMode, "workspace-write");
+
+    const dangerFullAccess = readPayload(
+      await server.call("tools/call", {
+        name: "codex_run",
+        arguments: {
+          prompt: "CODEX_DANGER_FULL_ACCESS_DEFAULT_ASYNC",
+          cwd: repoDir,
+          sandboxMode: "danger-full-access",
+        },
+      })
+    );
+    assert.match(dangerFullAccess.jobId, /^job-/);
+    assert.equal(dangerFullAccess.status, "running");
+    const dangerDone = await pollUntilDone(dangerFullAccess.jobId);
+    assert.equal(dangerDone.status, "completed");
+    assert.equal(dangerDone.result.sandboxMode, "danger-full-access");
+
+    const forcedSync = readPayload(
+      await server.call("tools/call", {
+        name: "codex_run",
+        arguments: {
+          prompt: "CODEX_FORCED_SYNC_WRITE",
+          cwd: repoDir,
+          sandboxMode: "workspace-write",
+          async: false,
+        },
+      })
+    );
+    assert.equal(forcedSync.jobId, undefined);
+    assert.equal(forcedSync.backend, "codex-sdk");
+    assert.equal(forcedSync.sandboxMode, "workspace-write");
+
+    const readOnly = readPayload(
+      await server.call("tools/call", {
+        name: "codex_run",
+        arguments: { prompt: "CODEX_READ_ONLY_STAYS_SYNC", cwd: repoDir },
+      })
+    );
+    assert.equal(readOnly.jobId, undefined);
+    assert.equal(readOnly.backend, "codex-sdk");
+    assert.equal(readOnly.sandboxMode, "read-only");
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

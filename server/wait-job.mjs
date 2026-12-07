@@ -79,7 +79,11 @@ function readJobRecord(jobsDir, jobId) {
   if (!fs.existsSync(filePath)) return null;
   try {
     const data = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    if (data.status === "running" && data.pid && !isPidAlive(data.pid)) {
+    if (
+      (data.status === "running" || data.status === "cancelling") &&
+      data.pid &&
+      !isPidAlive(data.pid)
+    ) {
       return {
         ...data,
         status: "failed",

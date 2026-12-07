@@ -121,6 +121,7 @@ node install.mjs
 - **严格路径护栏（`server/lib/scope.mjs`）**：`allowedPaths` / `forbiddenPaths`（默认保护 `.env*` 和 `.git/`）实时限制写入并全量核查未提交改动、回合内提交、符号链接和 `git mv` 重命名，附带精确 `diffStat`。
 - **Git Worktree 并行与冲突预检（`server/lib/worktree.mjs`）**：`worktree_create` / `worktree_cleanup` 隔离并行开发；`worktree_list` 对已提交分支走只读 `git merge-tree` 查真冲突，对未提交改动走文件名重合检查，避免重复报错。
 - **零轮询异步唤醒与防死循环（`server/wait-job.mjs`）**：长任务走后台异步（默认 30 分钟超时），跑完后通过文件监听立即唤醒 Antigravity，等待期间零 token 消耗；大输出（超 `16,000` 字）自动落盘并提炼关键报错行，同一非额度错误或复查打回连续 2 次自动触发 `loopWarning` 停下求助。
+- **写模式默认异步**：单工具写操作（`codex_run` 使用 `sandboxMode: "workspace-write"` 或 `"danger-full-access"`，`dsh_run` / `zcode_run` 使用 `permissionPolicy: "allow_all"`）默认 `async: true`，按 30 分钟超时执行并直接返回任务句柄；需要同步执行时显式传 `async: false`。`worktree_create` 的 `copyEnv` 为可选项，默认 `false`（不复制环境文件）。
 
 ---
 
