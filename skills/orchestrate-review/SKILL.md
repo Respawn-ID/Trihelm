@@ -252,7 +252,7 @@ await zcode_close({ sessionId });
 
 ### 2. 多模块真并行写模式（Git Worktree + DSH / ZCode 双并发池）
 当任务可清晰拆分为 2～4 个互不重叠的独立模块（如 `@api`、`@ui`、`@tests`、`@docs`）时：
-1. **建隔离区**：调用 `worktree_create(repoCwd, name, copyEnv: true, symlinkDirs: [...])` 获取独立 `worktreePath` 与 `orch/*` 分支。
+1. **建隔离区**：调用 `worktree_create(repoCwd, name, symlinkDirs: [...])` 获取独立 `worktreePath` 与 `orch/*` 分支（默认不复制 `.env*`，仅在用户明确需要时再传 `copyEnv: true`）。
 2. **真并行派发**：将各自 `worktreePath` 作为 `cwd`、各自模块路径作为 `allowedPaths`，并发派发 `dsh_run(..., async: true)` / `zcode_run(..., async: true)` / `codex_run(..., async: true)`；优先把 2～4 条轨道分散到 **DSH 和 ZCode 两个池子**（也可以在同一池子里多开 worker），互不抢同一个 `cwd`。
 3. **独立验收**：各轨道在对应 `worktreePath` 内先跑确定性测试，再按上方对照表换另一个模型做 `verdictMode: true` 只读复查。
 4. **冲突预检 + 主控串行合并与清理**：合并前先调用 `worktree_list(repoCwd)` 检查 `mergeWithMain` 和 `potentialConflicts`（已提交的干净分支走只读 `git merge-tree` 真冲突检查，有未提交改动时自动退回文件名重合检查，绝不重复报两套）；**绝不让子 Agent 自动解合并冲突**；由主控在主仓库逐一审 diff 并串行合并/cherry-pick，最后调用 `worktree_cleanup(repoCwd, worktreePath, deleteBranch: true)` 清理现场。
