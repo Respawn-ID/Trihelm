@@ -2843,7 +2843,7 @@ export class DagExecutor {
             repoCwd: targetRepoCwd,
             name: nodeSpec.worktreeName || nodeSpec.id,
             symlinkDirs: nodeSpec.symlinkDirs ?? state.spec.symlinkDirs,
-            copyEnv: nodeSpec.copyEnv !== false,
+            copyEnv: nodeSpec.copyEnv === true,
           },
           {
             signal,

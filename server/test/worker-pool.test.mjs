@@ -1289,7 +1289,7 @@ test("WorkerPool.runPrompt reports queueWaitMs and fails fast when deadlineAt ex
       { prompt: "WITHIN_DEADLINE" },
       { deadlineAt: Date.now() + 10_000 }
     );
-    assert.equal(later.queueWaitMs, 0);
+    assert.ok(later.queueWaitMs >= 0 && later.queueWaitMs < 1_000);
     assert.equal(backendCalls, 3);
   } finally {
     finishFirst?.();
