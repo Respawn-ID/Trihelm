@@ -1878,3 +1878,133 @@ test("MCP stdio E2E: zcode_run verdict/toolCalls/spill, zcode status handshake, 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("MCP E2E: write-mode delegations default to async, honor async:false, and keep read-only/verdictMode sync", async () => {
+  const tmpDir = makeTempDir("trihelm-default-async-e2e-");
+  const jobsDir = path.join(tmpDir, "jobs");
+  const mockDsh = writeMockDsh(tmpDir, { promptDelay: 10 });
+  const mockZcode = path.join(tmpDir, "zcode-mock.mjs");
+  fs.copyFileSync(MOCK_ZCODE, mockZcode);
+  fs.chmodSync(mockZcode, 0o755);
+
+  const server = startMcpServer({
+    DSH_BIN: mockDsh,
+    DSH_MAX_CONCURRENCY: "2",
+    ZCODE_BIN: mockZcode,
+    ZCODE_MAX_CONCURRENCY: "2",
+    ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "",
+    ZCODE_DEFAULT_MODEL: "",
+    ZCODE_DEFAULT_PROVIDER: "",
+    JOBS_DIR: jobsDir,
+  });
+  const call = server.call;
+
+  async function pollUntilDone(jobId) {
+    const polled = await call("tools/call", {
+      name: "job_status",
+      arguments: { jobId, waitSeconds: 10 },
+    });
+    return JSON.parse(polled.result.content[0].text);
+  }
+
+  try {
+    await call("initialize", { protocolVersion: "2025-03-26" });
+
+    // Schema docs advertise the new defaults.
+    const listed = await call("tools/list", {});
+    const tools = Object.fromEntries(listed.result.tools.map((tool) => [tool.name, tool]));
+    for (const name of ["dsh_run", "zcode_run"]) {
+      const description = tools[name].inputSchema.properties.async.description;
+      assert.match(description, /Defaults to true for write turns/);
+      assert.match(description, /permissionPolicy='allow_all'/);
+      assert.match(description, /set false to force synchronous execution/);
+    }
+    const codexAsyncDescription = tools.codex_run.inputSchema.properties.async.description;
+    assert.match(codexAsyncDescription, /Defaults to true for write turns/);
+    assert.match(codexAsyncDescription, /sandboxMode='workspace-write'/);
+    assert.match(codexAsyncDescription, /set false to force synchronous execution/);
+
+    // 1. Write-mode dsh_run with omitted async now starts a background job.
+    const dshAsyncRes = await call("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "DEFAULT_ASYNC_DSH", cwd: tmpDir, permissionPolicy: "allow_all" },
+    });
+    assert.notEqual(dshAsyncRes.result.isError, true);
+    const dshAsync = JSON.parse(dshAsyncRes.result.content[0].text);
+    assert.match(dshAsync.jobId, /^job-/);
+    assert.equal(dshAsync.status, "running");
+    assert.equal(dshAsync.timeoutMs, 1_800_000);
+    assert.equal(dshAsync.waitCommand, `node ${JSON.stringify(WAIT_JOB_SCRIPT)} ${dshAsync.jobId}`);
+    const dshPolled = await pollUntilDone(dshAsync.jobId);
+    assert.equal(dshPolled.status, "completed");
+    assert.match(dshPolled.result.response, /DEFAULT_ASYNC_DSH/);
+
+    // 2. Explicit async:false still executes synchronously and returns the payload.
+    const dshSyncRes = await call("tools/call", {
+      name: "dsh_run",
+      arguments: {
+        prompt: "FORCED_SYNC_DSH",
+        cwd: tmpDir,
+        permissionPolicy: "allow_all",
+        async: false,
+      },
+    });
+    assert.notEqual(dshSyncRes.result.isError, true);
+    const dshSync = JSON.parse(dshSyncRes.result.content[0].text);
+    assert.equal(dshSync.jobId, undefined);
+    assert.equal(dshSync.status, undefined);
+    assert.match(dshSync.response, /FORCED_SYNC_DSH/);
+
+    // 3. verdictMode is always read-only: allow_all is rejected synchronously and
+    // never queued as an async job; a plain verdictMode call also stays sync.
+    const verdictWriteRes = await call("tools/call", {
+      name: "dsh_run",
+      arguments: {
+        prompt: "VERDICT_WRITE_DEFAULT",
+        cwd: tmpDir,
+        permissionPolicy: "allow_all",
+        verdictMode: true,
+      },
+    });
+    assert.equal(verdictWriteRes.result.isError, true);
+    const verdictWriteText = verdictWriteRes.result.content[0].text;
+    assert.match(verdictWriteText, /verdictMode enforces read-only/);
+    assert.doesNotMatch(verdictWriteText, /"jobId"/);
+
+    const verdictSyncRes = await call("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "VERDICT_STAYS_SYNC", cwd: tmpDir, verdictMode: true },
+    });
+    assert.notEqual(verdictSyncRes.result.isError, true);
+    const verdictSync = JSON.parse(verdictSyncRes.result.content[0].text);
+    assert.equal(verdictSync.verdictMode, true);
+    assert.equal(verdictSync.jobId, undefined);
+
+    // 4. Write-mode zcode_run with omitted async also defaults to async.
+    const zcodeAsyncRes = await call("tools/call", {
+      name: "zcode_run",
+      arguments: { prompt: "DEFAULT_ASYNC_ZCODE", cwd: tmpDir, permissionPolicy: "allow_all" },
+    });
+    assert.notEqual(zcodeAsyncRes.result.isError, true);
+    const zcodeAsync = JSON.parse(zcodeAsyncRes.result.content[0].text);
+    assert.match(zcodeAsync.jobId, /^job-/);
+    assert.equal(zcodeAsync.status, "running");
+    assert.equal(zcodeAsync.timeoutMs, 1_800_000);
+    const zcodePolled = await pollUntilDone(zcodeAsync.jobId);
+    assert.equal(zcodePolled.status, "completed");
+    assert.match(zcodePolled.result.response, /ECHO:DEFAULT_ASYNC_ZCODE/);
+
+    // 5. Omitted permissionPolicy (read_only) with omitted async stays synchronous.
+    const readOnlyRes = await call("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "READ_ONLY_STAYS_SYNC", cwd: tmpDir },
+    });
+    assert.notEqual(readOnlyRes.result.isError, true);
+    const readOnly = JSON.parse(readOnlyRes.result.content[0].text);
+    assert.equal(readOnly.jobId, undefined);
+    assert.match(readOnly.response, /READ_ONLY_STAYS_SYNC/);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

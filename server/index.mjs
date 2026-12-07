@@ -1720,6 +1720,32 @@ async function checkStatus(args = {}) {
 }
 
 /**
+ * Write-mode single-tool delegations can easily exceed the 150s synchronous
+ * timeout, so they default to async when the caller omits `async`. Explicit
+ * `async: false` always wins, and verdictMode is read-only so it stays sync.
+ */
+function shouldRunAsync(toolName, toolArgs) {
+  if (toolArgs?.async === true) return true;
+  if (toolArgs?.async === false) return false;
+  if (toolArgs?.verdictMode === true) return false;
+
+  if (toolArgs?.async === undefined) {
+    if (toolName === "dsh_run" || toolName === "zcode_run") {
+      return toolArgs?.permissionPolicy === "allow_all";
+    }
+    if (toolName === "codex_run") {
+      return (
+        toolArgs?.sandboxMode === "workspace-write" ||
+        toolArgs?.sandboxMode === "danger-full-access"
+      );
+    }
+    return false;
+  }
+
+  return false;
+}
+
+/**
  * Shared dispatch path for the four model backends. Validates first (so bad
  * arguments never consume a cooldown), then either starts a durable async job
  * or executes synchronously with telemetry and loop detection.
@@ -1735,7 +1761,7 @@ async function dispatchBackendTool({
   validate(toolArgs);
   enforceCooldownCheck(toolName, toolArgs);
 
-  if (toolArgs.async === true) {
+  if (shouldRunAsync(toolName, toolArgs)) {
     return jobManager.start(toolName, toolArgs, (hooks) => runner(toolArgs, hooks));
   }
 
@@ -2068,7 +2094,7 @@ const TOOLS = [
         ...TASK_CONTROL_PROPERTIES,
         async: {
           type: "boolean",
-          description: "If true, launch in background and immediately return a jobId (default 30 min timeout). Poll via job_status.",
+          description: "If true, launch in background and immediately return a jobId (30 min timeout). Defaults to true for write turns (sandboxMode='workspace-write' or 'danger-full-access') and false for read-only/verdictMode turns; set false to force synchronous execution (150s timeout). Poll via job_status.",
         },
         timeoutMs: {
           type: "number",
@@ -2153,7 +2179,7 @@ const TOOLS = [
         ...TASK_CONTROL_PROPERTIES,
         async: {
           type: "boolean",
-          description: "If true, launch in background and immediately return a jobId (default 30 min timeout). Poll via job_status.",
+          description: "If true, launch in background and immediately return a jobId (30 min timeout). Defaults to true for write turns (permissionPolicy='allow_all') and false for read-only/verdictMode turns; set false to force synchronous execution (150s timeout). Poll via job_status.",
         },
         timeoutMs: {
           type: "number",
@@ -2213,7 +2239,7 @@ const TOOLS = [
         ...TASK_CONTROL_PROPERTIES,
         async: {
           type: "boolean",
-          description: "If true, launch in background and immediately return a jobId (default 30 min timeout). Poll via job_status.",
+          description: "If true, launch in background and immediately return a jobId (30 min timeout). Defaults to true for write turns (permissionPolicy='allow_all') and false for read-only/verdictMode turns; set false to force synchronous execution (150s timeout). Poll via job_status.",
         },
         timeoutMs: {
           type: "number",

@@ -33,8 +33,8 @@ Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派
 | 层级 | 执行方 / 工具 | 默认模型 / 通道 | 核心甜点场景 | 避坑边界 |
 | :--- | :--- | :--- | :--- | :--- |
 | **L0 · 总控/直通（严守边界）** | **Antigravity 主控** | **Gemini 4 Neon (High)**（日常默认）或内建 **Opus 5.5** | 仓库全局测绘、拆单排兵、深度 Code Audit、文档/配置微调、**单文件小改（<30 行）**、终审与串行合并 | **严禁主控顺手接管多文件编码**：只要涉及 ≥2 个文件或 >30 行常规代码/单测，即使代码已读在上下文里，也默认先派给 DSH 或 ZCode（L1A），不要主控硬写白烧额度 |
-| **L1A · 默认编码与单测主力（DSH 侧，必选默认）** | `dsh_run` / `dsh_close` | **DeepSeek Harness 默认模型**（3 路 ACP 并发池；默认不硬写 `provider`/`model`，自动沿用本机 DSH 默认模型，也兼容原模型名 `deepseek-flash`/`deepseek-v4-pro` 与 `auto/*` 路由名自动映射） | **默认硬触发**：涉及 ≥2 个文件或 >30 行的常规后端/全栈功能、Bug 修复、算法实现、批量补单测；常规小中改动/单测用 `low` 提速，复杂多文件用 `high` | 仅当属于 L1B（初版美学前端/高危核心重构）、用户明确要求主控自己写、或 DSH 和 ZCode 都额度空/不可用时才绕过 |
-| **L1A · 默认编码与单测主力（ZCode 侧，必选默认）** | `zcode_run` / `zcode_close` | **GLM 路由组（优先 `group/glm`）或本机配置的 ZCode 默认模型**（`zcode app-server --stdio` 3 路并发池；1M 上下文 GLM 模型；默认不写 `provider`/`model`，自动沿用本机默认或 `ZCODE_DEFAULT_MODEL`） | **与 DSH 并列的默认硬触发**：同样覆盖 ≥2 个文件或 >30 行的常规功能、Bug 修复、批量单测；简单活/单测用 `low`，复杂多文件用 `high`，整仓 1M 上下文攻坚用 `max` + `async`；2～4 条独立轨道可在 DSH / ZCode 两个池子里并行分派 | 仅当属于 L1B、用户明确要求主控自己写、或 ZCode 额度空/不可用时改走 DSH / Codex Sol |
+| **L1A · 默认编码与单测主力（DSH 侧，必选默认）** | `dsh_run` / `dsh_close` | **DeepSeek Harness 默认模型**（3 路 ACP 并发池；默认不硬写 `provider`/`model`，自动沿用本机 DSH 默认模型，也兼容原模型名 `deepseek-flash`/`deepseek-v4-pro` 与 `auto/*` 路由名自动映射） | **默认硬触发**：涉及 ≥2 个文件或 >30 行的常规后端/全栈功能、Bug 修复、算法实现、批量补单测；**保质量默认 `high`**（写任务自动默认异步 30 分钟；只读查代码、机械样板、小改配置/文档或简单单测用 `low` 提速） | 仅当属于 L1B（初版美学前端/高危核心重构）、用户明确要求主控自己写、或 DSH 和 ZCode 都额度空/不可用时才绕过 |
+| **L1A · 默认编码与单测主力（ZCode 侧，必选默认）** | `zcode_run` / `zcode_close` | **GLM 路由组（优先 `group/glm`）或本机配置的 ZCode 默认模型**（`zcode app-server --stdio` 3 路并发池；1M 上下文 GLM 模型；默认不写 `provider`/`model`，自动沿用本机默认或 `ZCODE_DEFAULT_MODEL`） | **与 DSH 并列的默认硬触发**：同样覆盖 ≥2 个文件或 >30 行的常规功能、Bug 修复、批量单测；**保质量默认 `high`**（写任务自动默认异步 30 分钟；仅机械样板/小改文档/简单单测用 `low`），整仓 1M 上下文攻坚用 `max`；2～4 条独立轨道可在 DSH / ZCode 两个池子里并行分派 | 仅当属于 L1B、用户明确要求主控自己写、或 ZCode 额度空/不可用时改走 DSH / Codex Sol |
 | **L1B · 初版美学前端 & 精品重构（额度较紧）** | **Antigravity 本体**（不调独立本地 `claude` CLI） | **内建 Claude Opus 5.5**（**初版前端美学通常优先**，无额度时由 **Gemini 4 Neon** 接手；默认 `medium` 档） | **初版美学前端/UI 视觉与交互设计（Opus 审美好）**、复杂多文件架构级重构、复杂组件状态工程、要求一次 merge-ready 的核心主干 | 当前会话为 Gemini 4 Neon 遇到初版美学前端时，**先一句话通知并询问用户：切内建 Opus 5.5 负责（优先），还是直接由 Neon（本体）接手（Opus 没额度时直接由 Neon 扛，不交给 DSH 画初版视觉）**；视觉定型后的常规逻辑增补、批量编码和单测外派 DSH/ZCode 省额度；不把默认配额兜底甩给 Opus |
 | **L1C · Codex 日常高频主力** | `codex_review` / `codex_run` | **GPT-6.2 Sol**（日常默认 `medium`；复杂排障/高危验收 `high`） | **Codex 侧默认首选**：日常 PR/Diff 独立交叉复查（高检出、低误报）、常规跨文件 Bug 排查、常规设计复核、轻量/中等常规编码及 DSH/ZCode 兜底 | 日常遇到疑难先让 Sol (`high`) 或 Neon 攻关；确实解不动再升 Astra |
 | **图像生成/编辑（优先）** | `codex_run`（内置 `$imagegen` / `image_gen`） | **ChatGPT 图像模型**（经 **GPT-6.2 Sol**, `low`/`medium` 调度，无需 `OPENAI_API_KEY`） | **所有位图生成与编辑首选**（照片、插画、UI 概念图、产品图、透明背景抠图、风格迁移），优先于 Antigravity 内建 `image-generator` | 绝不为此消耗 Astra 额度；传参考图/待修图用 `images: [...]`；项目素材通过 `workspace-write` + `allowedPaths` 落盘到工作区（或由主控从 `~/.codex/generated_images/` 复制）；仅当 ChatGPT 图像通道出错/配额空（先一句话汇报）或用户点名时再降级至内建 `image-generator` |
@@ -122,8 +122,8 @@ const run = await dag_run({
 
 | 模型 / 工具 | 轻量 / 查代码 / 标准单测 | 日常主力（默认甜点） | 复杂排障 / 高危验收 | 极限逃生舱（必配 `async: true`） |
 | :--- | :--- | :--- | :--- | :--- |
-| **DSH (`dsh_run`)**<br>*DeepSeek V4.1 Flash* | `off`（纯格式化）<br>`low`（读代码、标准单测、简单改 Bug） | **`high`**（多文件功能实现、常规重构） | **`high`**（常规）<br>**`max`**（并发/安全关键逻辑） | **`max`**（长上下文复杂模块攻坚） |
-| **ZCode (`zcode_run`)**<br>*优先 `group/glm` · 1M 上下文 GLM* | `low`（简单修 Bug、样板代码、标准单测） | **`high`**（复杂多文件功能、常规重构，默认档） | **`high`**（复杂跨文件排障） | **`max`**（整仓 1M 上下文攻坚，必配 `async: true`） |
+| **DSH (`dsh_run`)**<br>*DeepSeek V4.1 Flash* | `low`（只读查代码、机械样板、小改文档配置、简单单测） | **`high`**（多文件功能、非平凡修 Bug 与重构默认档，保完工质量；防发散靠逐文件落盘约束与默认异步，不降档伤质量） | **`high`**（常规）<br>**`max`**（并发/安全关键逻辑） | **`max`**（长上下文复杂模块攻坚，自动异步） |
+| **ZCode (`zcode_run`)**<br>*优先 `group/glm` · 1M 上下文 GLM* | `low`（机械样板、小改文档配置、极简单测） | **`high`**（多文件功能、非平凡修 Bug、常规重构默认档，保完工质量） | **`high`**（复杂跨文件排障） | **`max`**（整仓 1M 上下文攻坚，必配 `async: true`） |
 | **Codex Sol（日常首选）**<br>*`codex_review` / `codex_run`* | `low`（快速扫查） | **`medium`**（日常 PR / `verdictMode` 验收、轻量常规编码） | **`high`**（常规复杂排障、跨文件设计复核、高风险验收——先于 Astra 使用） | 确实攻不下再升 Astra |
 | **Codex Astra（低频控频）**<br>*`codex_run` (`async: true`)* | 严禁用于日常轻活/常规审查 | **`high`**（仅高门槛算法/重型架构，攒齐上下文单次调用） | **`xhigh`**（Neon + Sol 仍未解决的跨服务死锁、2 次失败级联诊断） | **`max` / `ultra`**（罕见逃生舱：前沿科研数学、内核级优化，必配 `read-only`） |
 | **Antigravity 主控**<br>*Gemini 4 Neon / 内建 Opus 5.5* | Neon `medium` / `low`<br>Opus 5.5 `low` | **Neon `high`**<br>**Opus 5.5 `medium`** | Neon `high`→`xhigh`<br>Opus 5.5 `high`（Debug）/ `xhigh`（跨包大重构） | Neon `xhigh`<br>Opus 5.5 `max`（慎用，防跑成超长任务） |
@@ -153,8 +153,8 @@ const job = await zcode_run({
   prompt: "按上面四段契约修复幂等键冲突，并补 3 条单测。",
   allowedPaths: ["src/api/**", "test/api/**"],
   forbiddenPaths: [".env*", ".git/"],
-  permissionPolicy: "allow_all", // 写任务必须显式允许编辑；服务端仍会以 build 模式逐次校验路径
-  reasoningEffort: "low",        // 简单修 Bug / 样板 / 单测用 low；复杂多文件用 high；整仓 1M 用 max + async
+  permissionPolicy: "allow_all", // 写任务必须显式允许编辑，且服务端会自动默认走 async (30min)
+  reasoningEffort: "high",       // 真实编码/修 Bug 默认 high 保质量；仅机械样板/极简单测用 low；整仓 1M 用 max
   async: true
 });
 
@@ -208,8 +208,8 @@ await zcode_close({ sessionId });
 
 ## 六、长耗时任务与事件驱动无感唤醒（彻底告别定时轮询与 3 分钟硬超时）
 
-- **短任务（预计 < 2 分钟）**：常规只读 Review、小改动 → 同步调用（支持 `notifications/progress` 实时推送）。
-- **长任务（预计 ≥ 2 分钟，甚至 10～30 分钟）**：Astra 深度推理、DSH / ZCode 多文件实现、大范围验收 → **必须传 `async: true`**（默认 30 分钟超时）：
+- **只读短任务（预计 < 2 分钟）**：常规只读 Review、小范围查代码 → 默认同步调用（支持 `notifications/progress` 实时推送）。
+- **写代码任务与长耗时任务**：`dsh_run`/`zcode_run` 开启 `permissionPolicy: "allow_all"` 以及 `codex_run` 开启 `workspace-write`/`danger-full-access` 时，**服务端已自动默认 `async: true`（30 分钟超时）**，避免忘传 `async` 撞上 150 秒同步硬超时（确需同步可显式传 `async: false`）；只读深度推理或大型 Review 也请显式传 `async: true`：
   1. **事件驱动即时唤醒（默认首选，零 token、不用 `schedule` 计时器）**：
      - 异步启动后直接拿到返回的 `waitCommand`（即 `node .../server/wait-job.mjs <jobId>`），若同时跑多个并行任务可传 `--all <id1> <id2>` 或 `--any <id1> <id2>`；
      - 用后台 `run_command` 启动该命令（`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 600`）然后直接结束本轮挂起等待；
