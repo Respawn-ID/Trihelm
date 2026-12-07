@@ -2290,6 +2290,101 @@ try {
     assert.equal(fs.existsSync(path.join(dagsDir, `${dagId}.lock`)), false);
   });
 });
+test("simultaneous reclaim of the same dead-owner stale lock is serialized", async (t) => {
+  if (process.platform === "win32") {
+    t.skip("POSIX hard-link/process-liveness semantics only");
+    return;
+  }
+  await withTempRoot(async (root) => {
+    const dagsDir = path.join(root, "dags");
+    fs.mkdirSync(dagsDir, { recursive: true });
+    const dagId = "dag-stale-reclaim-race";
+    const lockFile = path.join(dagsDir, `${dagId}.lock`);
+
+    // Plant a real, confirmed-dead owner record as the stale lock both
+    // contenders will try to reclaim.
+    const deadChild = spawn(process.execPath, ["-e", "process.exit(0)"], {
+      stdio: "ignore",
+    });
+    const deadPid = deadChild.pid;
+    await new Promise((resolve) => deadChild.on("exit", resolve));
+    fs.writeFileSync(
+      lockFile,
+      JSON.stringify({
+        pid: deadPid,
+        dagId,
+        token: "deadbeefdeadbeef",
+        acquiredAt: new Date(0).toISOString(),
+      }),
+      "utf8"
+    );
+
+    const racerScript = path.join(root, "stale-racer.mjs");
+    fs.writeFileSync(
+      racerScript,
+      `import { DagExecutor } from ${JSON.stringify(DAG_MODULE_URL)};
+const [dagsDir, dagId] = process.argv.slice(2);
+const executor = new DagExecutor({ dagsDir });
+try {
+  const lease = executor.reserveDagLease(dagId);
+  process.stdout.write("ACQUIRED\\n");
+  setTimeout(() => {
+    executor.releaseDagLease(lease);
+    process.stdout.write("RELEASED\\n");
+  }, 1200);
+} catch (err) {
+  process.stdout.write("BLOCKED:" + err.message + "\\n");
+  process.exit(0);
+}
+`,
+      "utf8"
+    );
+
+    const spawnRacer = () => {
+      const child = spawn(process.execPath, [racerScript, dagsDir, dagId], {
+        cwd: root,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      const output = { stdout: "", stderr: "" };
+      child.stdout.on("data", (chunk) => {
+        output.stdout += chunk.toString();
+      });
+      child.stderr.on("data", (chunk) => {
+        output.stderr += chunk.toString();
+      });
+      return { child, output };
+    };
+
+    const racers = [spawnRacer(), spawnRacer()];
+    const codes = await Promise.all(
+      racers.map(({ child }) => new Promise((resolve) => child.on("exit", resolve)))
+    );
+    const combined = racers
+      .map(({ output }) => `${output.stdout}\n${output.stderr}`)
+      .join("\n---\n");
+    assert.deepEqual(codes, [0, 0], combined);
+
+    const acquired = racers.filter(({ output }) => /^ACQUIRED$/m.test(output.stdout));
+    const blocked = racers.filter(({ output }) =>
+      /BLOCKED:DAG .* is already running/.test(output.stdout)
+    );
+    assert.equal(acquired.length, 1, combined);
+    assert.equal(blocked.length, 1, combined);
+    assert.match(acquired[0].output.stdout, /RELEASED/);
+
+    assert.deepEqual(
+      fs.readdirSync(dagsDir).filter((name) => name.endsWith(".tmp")),
+      [],
+      "no .tmp publication files may remain after release"
+    );
+    assert.deepEqual(
+      fs.readdirSync(dagsDir).filter((name) => name.endsWith(".reclaim")),
+      [],
+      "the reclaim mutex must be released in finally"
+    );
+    assert.equal(fs.existsSync(lockFile), false);
+  });
+});
 test("review scopeAudit violations fail the node and block dependents even when ACCEPTED", async () => {
   await withTempRoot(async (root) => {
     let reviewCalls = 0;
@@ -2324,6 +2419,106 @@ test("review scopeAudit violations fail the node and block dependents even when 
     assert.match(failedReview.errorTail, /outside its allowed scope/);
     assert.equal(result.nodes.find((node) => node.id === "D").status, "blocked");
     assert.equal(reviewCalls, 1, "a scope-violating review must not be retried");
+  });
+});
+test("review gate honors validateVerdictObject downgrade of ACCEPTED with blocking findings", async () => {
+  await withTempRoot(async (root) => {
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      executeWorker: async () => ({ summary: "worker done", backend: "dsh" }),
+      executeReview: async () => ({
+        summary: "looks accepted to me",
+        backend: "codex",
+        // Directly injected verdict (no parse warning): the gate must still
+        // validate it and honor the ACCEPTED -> REJECTED downgrade.
+        parsedVerdict: {
+          verdict: "ACCEPTED",
+          summary: "looks accepted to me",
+          commands_run: [],
+          findings: [
+            {
+              severity: "high",
+              file: "src/orders.js",
+              line_start: 1,
+              line_end: 2,
+              evidence: "amount is doubled without validating it is a number",
+              fix: "Validate the amount before computing the total",
+              confidence: "high",
+              trigger_path: "POST /orders -> total(req.body.amount) -> amount * 2",
+            },
+          ],
+          unverified: [],
+        },
+      }),
+    });
+    const result = await executor.run({
+      nodes: [
+        worker("W", { backend: "dsh", permissionPolicy: "read_only", cwd: root }),
+        review("R", {
+          backend: "codex",
+          permissionPolicy: "read_only",
+          cwd: root,
+          dependsOn: ["W"],
+        }),
+        shell("D", { cwd: root, dependsOn: ["R"] }),
+      ],
+    });
+
+    assert.equal(result.status, "failed");
+    const failedReview = result.nodes.find((node) => node.id === "R");
+    assert.equal(failedReview.status, "failed");
+    assert.equal(failedReview.verdict, "REJECTED");
+    assert.equal(failedReview.errorInfo.errorKind, "review_rejected");
+    assert.match(failedReview.verdictConsistencyWarning, /downgraded to REJECTED/);
+    assert.equal(failedReview.findings.length, 1);
+    assert.equal(result.nodes.find((node) => node.id === "D").status, "blocked");
+
+    const checkpoint = executor.loadCheckpoint(result.dagId);
+    assert.equal(checkpoint.nodes.R.status, "failed");
+    assert.equal(checkpoint.nodes.R.verdict, "REJECTED");
+    assert.match(checkpoint.nodes.R.verdictConsistencyWarning, /downgraded to REJECTED/);
+  });
+});
+test("failed worker nodes preserve partial scopeAudit on the result and checkpoint", async () => {
+  await withTempRoot(async (root) => {
+    const scopeAudit = {
+      diffStat: { filesChanged: 1, insertions: 3, deletions: 0 },
+      violations: [{ path: "src/outside.js", reason: "outside allowedPaths" }],
+    };
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      executeWorker: async () => {
+        const err = new Error("worker failed after writing out of scope");
+        err.errorInfo = {
+          errorKind: "backend_error",
+          backend: "dsh",
+          retryable: false,
+          reportBeforeFallback: false,
+          message: "worker failed after writing out of scope",
+        };
+        err.scopeAudit = scopeAudit;
+        throw err;
+      },
+    });
+    const result = await executor.run({
+      nodes: [
+        worker("W", { backend: "dsh", permissionPolicy: "read_only", cwd: root }),
+        shell("D", { cwd: root, dependsOn: ["W"] }),
+      ],
+    });
+
+    assert.equal(result.status, "failed");
+    const failed = result.nodes.find((node) => node.id === "W");
+    assert.equal(failed.status, "failed");
+    assert.deepEqual(failed.scopeAudit, scopeAudit);
+    assert.equal(failed.scopeViolations.length, 1);
+    assert.equal(failed.scopeViolationCount, 1);
+    assert.equal(result.nodes.find((node) => node.id === "D").status, "blocked");
+
+    const checkpoint = executor.loadCheckpoint(result.dagId);
+    assert.equal(checkpoint.nodes.W.status, "failed");
+    assert.deepEqual(checkpoint.nodes.W.scopeAudit, scopeAudit);
+    assert.equal(checkpoint.nodes.W.scopeViolationCount, 1);
   });
 });
 test("resolved backend/model pins survive paused_quota -> backend_error -> prompt-only resumes", async () => {
