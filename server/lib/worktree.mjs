@@ -327,7 +327,9 @@ export function worktreeCreate(args) {
   const repoRoot = resolveGitRepoRoot(args?.repoCwd);
   const slug = sanitizeSlug(args?.name);
   const baseRef = args?.baseRef ? String(args.baseRef).trim() : "HEAD";
-  const copyEnv = args?.copyEnv !== false;
+  // Opt-in: isolated worktrees must not duplicate `.env` secrets unless the
+  // caller explicitly asks for it.
+  const copyEnv = args?.copyEnv === true;
   const symlinkDirs = Array.isArray(args?.symlinkDirs)
     ? args.symlinkDirs.map((d) => String(d).trim()).filter(Boolean)
     : [];
@@ -443,7 +445,9 @@ export async function worktreeCreateAsync(args, { signal, timeoutMs } = {}) {
   const repoRoot = fs.realpathSync(topLevel);
   const slug = sanitizeSlug(args?.name);
   const baseRef = args?.baseRef ? String(args.baseRef).trim() : "HEAD";
-  const copyEnv = args?.copyEnv !== false;
+  // Opt-in: isolated worktrees must not duplicate `.env` secrets unless the
+  // caller explicitly asks for it.
+  const copyEnv = args?.copyEnv === true;
   const symlinkDirs = Array.isArray(args?.symlinkDirs)
     ? args.symlinkDirs.map((d) => String(d).trim()).filter(Boolean)
     : [];

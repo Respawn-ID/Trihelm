@@ -833,6 +833,7 @@ export class ZcodeAppServerClient {
         ? `${latestTool.title || latestTool.kind} (${latestTool.status || "running"})`
         : null,
       deniedCount: turn.deniedActions.length,
+      ...(Number.isFinite(turn.queueWaitMs) ? { queueWaitMs: turn.queueWaitMs } : {}),
     });
   }
 
@@ -861,10 +862,15 @@ export class ZcodeAppServerClient {
       onSessionBound = null,
       onSessionInvalidated = null,
       sessionConfirmed = false,
+      deadlineAt = null,
+      queueWaitMs = null,
     } = {}
   ) {
     const timeoutMs = this.resolveTimeoutMs(args, isAsync);
-    const deadline = Date.now() + timeoutMs;
+    // The admission deadline (queue + setup + execution) is authoritative when
+    // the caller supplied one; otherwise the budget starts here as before.
+    const localDeadline = Date.now() + timeoutMs;
+    const deadline = Number.isFinite(deadlineAt) ? deadlineAt : localDeadline;
     const remainingMs = () => {
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
@@ -873,6 +879,7 @@ export class ZcodeAppServerClient {
         // the caller's timeout has elapsed.
         const err = new Error(`zcode app-server prompt timed out after ${timeoutMs}ms`);
         err.code = "ZCODE_DEADLINE_EXPIRED";
+        err.timedOut = true;
         throw err;
       }
       return Math.ceil(remaining);
@@ -1251,6 +1258,7 @@ export class ZcodeAppServerClient {
           activeModel,
           permissionPolicy,
           scopeConfig: turnScopeConfig,
+          queueWaitMs: Number.isFinite(queueWaitMs) ? queueWaitMs : null,
           textChunks: [],
           thoughtChunks: [],
           textChars: 0,
@@ -1450,7 +1458,7 @@ export class ZcodeAppServerClient {
       } catch (err) {
         let outErr = err;
         const cancelled = err?.name === "AbortError";
-        const timedOut = /timed\s*out/i.test(String(err?.message || ""));
+        const timedOut = err?.timedOut === true || /timed\s*out/i.test(String(err?.message || ""));
         if ((cancelled || timedOut) && sessionId) {
           const turn = this.activeTurn;
           if (turn) turn.turnActive = false;

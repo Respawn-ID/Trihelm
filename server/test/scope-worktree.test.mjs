@@ -25,6 +25,7 @@ import {
   supportsGitMergeTree,
   worktreeCleanup,
   worktreeCreate,
+  worktreeCreateAsync,
   worktreeList,
 } from "../lib/worktree.mjs";
 
@@ -187,6 +188,69 @@ test("worktree.mjs handles create, copyEnv, symlinkDirs, list, dirty guard, and 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+test("worktree.mjs does NOT copy .env by default and only copies it when copyEnv: true is explicit", () => {
+  const { root, repoDir } = makeApiRepo();
+  try {
+    fs.writeFileSync(path.join(repoDir, ".env"), "ROOT_SECRET=1\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, ".env.local"), "TOKEN=abc\n", "utf8");
+    fs.writeFileSync(path.join(repoDir, ".env.example"), "TOKEN=\n", "utf8");
+
+    // Default (copyEnv omitted): secrets must NOT be duplicated into the worktree.
+    const byDefault = worktreeCreate({ repoCwd: repoDir, name: "env-default" });
+    assert.deepEqual(byDefault.copiedEnvFiles, []);
+    assert.equal(fs.existsSync(path.join(byDefault.worktreePath, ".env")), false);
+    assert.equal(fs.existsSync(path.join(byDefault.worktreePath, ".env.local")), false);
+
+    // Explicit opt-in: non-template env files are copied, templates are not.
+    const optedIn = worktreeCreate({ repoCwd: repoDir, name: "env-opt-in", copyEnv: true });
+    assert.deepEqual(optedIn.copiedEnvFiles.sort(), [".env", ".env.local"]);
+    assert.equal(
+      fs.readFileSync(path.join(optedIn.worktreePath, ".env"), "utf8"),
+      "ROOT_SECRET=1\n"
+    );
+    assert.equal(
+      fs.readFileSync(path.join(optedIn.worktreePath, ".env.local"), "utf8"),
+      "TOKEN=abc\n"
+    );
+    assert.equal(fs.existsSync(path.join(optedIn.worktreePath, ".env.example")), false);
+
+    // An explicit false is equivalent to the default.
+    const optedOut = worktreeCreate({ repoCwd: repoDir, name: "env-opt-out", copyEnv: false });
+    assert.deepEqual(optedOut.copiedEnvFiles, []);
+    assert.equal(fs.existsSync(path.join(optedOut.worktreePath, ".env")), false);
+
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: byDefault.worktreePath, deleteBranch: true, force: true });
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: optedIn.worktreePath, deleteBranch: true, force: true });
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: optedOut.worktreePath, deleteBranch: true, force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worktree.mjs async create also treats copyEnv as opt-in", async () => {
+  const { root, repoDir } = makeApiRepo();
+  try {
+    fs.writeFileSync(path.join(repoDir, ".env"), "ROOT_SECRET=1\n", "utf8");
+
+    const byDefault = await worktreeCreateAsync({ repoCwd: repoDir, name: "env-async-default" });
+    assert.deepEqual(byDefault.copiedEnvFiles, []);
+    assert.equal(fs.existsSync(path.join(byDefault.worktreePath, ".env")), false);
+
+    const optedIn = await worktreeCreateAsync({
+      repoCwd: repoDir,
+      name: "env-async-opt-in",
+      copyEnv: true,
+    });
+    assert.deepEqual(optedIn.copiedEnvFiles, [".env"]);
+    assert.equal(fs.readFileSync(path.join(optedIn.worktreePath, ".env"), "utf8"), "ROOT_SECRET=1\n");
+
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: byDefault.worktreePath, deleteBranch: true, force: true });
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: optedIn.worktreePath, deleteBranch: true, force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("errors.mjs classifies quota, rate-limit, auth, timeout, and generic errors accurately", () => {
   const q1 = classifyBackendError("You exceeded your current quota, please check billing", "codex_run");
   assert.equal(q1.errorKind, "quota_exhausted");
