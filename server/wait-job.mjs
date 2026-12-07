@@ -56,8 +56,14 @@ function parseCliArgs(argv) {
   return { mode, timeoutMs, jobsDir, jobIds };
 }
 
+/**
+ * Owner-liveness rule, kept identical to `isPidAlive` in index.mjs: a missing,
+ * non-integer, or non-positive pid is NEVER a live owner (`false`), and a pid
+ * that fails `process.kill(pid, 0)` is dead unless the error is `EPERM` (the
+ * process exists but belongs to another user).
+ */
 function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return true;
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -79,9 +85,12 @@ function readJobRecord(jobsDir, jobId) {
   if (!fs.existsSync(filePath)) return null;
   try {
     const data = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    // A non-terminal record whose owner is not provably alive (missing/invalid
+    // pid, or ESRCH) is a dead owner. Settle it as `failed` exactly like the
+    // MCP server's `loadFromDisk` so `wait-job` and `job_status` agree.
     if (
       (data.status === "running" || data.status === "cancelling") &&
-      data.pid &&
+      data.pid !== process.pid &&
       !isPidAlive(data.pid)
     ) {
       return {

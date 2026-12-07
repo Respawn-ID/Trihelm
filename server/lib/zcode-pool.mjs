@@ -660,7 +660,8 @@ export class ZcodeAppServerClient {
       !/tool/.test(type)
     ) {
       if (/thought|reasoning/.test(type)) {
-        turn.thoughtChunks.push(text);
+        // Only a numeric counter is ever reported (parity with DSH); retaining
+        // the raw reasoning strings would pin megabytes of text for no consumer.
         turn.thoughtChars += text.length;
       } else {
         turn.textChunks.push(text);
@@ -1260,7 +1261,6 @@ export class ZcodeAppServerClient {
           scopeConfig: turnScopeConfig,
           queueWaitMs: Number.isFinite(queueWaitMs) ? queueWaitMs : null,
           textChunks: [],
-          thoughtChunks: [],
           textChars: 0,
           thoughtChars: 0,
           toolCalls: new Map(),

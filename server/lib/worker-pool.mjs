@@ -199,7 +199,7 @@ export class WorkerPool {
     return best;
   }
 
-  async acquireSlot(sessionId, signal, onProgress) {
+  async acquireSlot(sessionId, signal, onProgress, deadlineAt = null) {
     if (this.disposed) throw this.disposedPoolError();
     if (signal?.aborted) {
       throw createAbortError("Job cancelled");
@@ -218,7 +218,8 @@ export class WorkerPool {
       const waited = await this.waitForSlot(
         (slot) => slot.id === target.id,
         signal,
-        sid
+        sid,
+        deadlineAt
       );
       if (this.disposed) throw this.disposedPoolError();
       return waited;
@@ -287,7 +288,7 @@ export class WorkerPool {
           lastActivity: `Waiting behind an earlier ${this.label} request for this session`,
         });
       }
-      const slot = await this.waitForSlot(() => true, signal, sid);
+      const slot = await this.waitForSlot(() => true, signal, sid, deadlineAt);
       if (this.disposed) {
         this.releaseSlot(slot);
         throw this.disposedPoolError();
@@ -330,7 +331,7 @@ export class WorkerPool {
         lastActivity: `Waiting for free ${this.label} pool slot (${this.slots.size}/${this.maxConcurrency} busy)`,
       });
     }
-    const slot = await this.waitForSlot(() => true, signal, sid);
+    const slot = await this.waitForSlot(() => true, signal, sid, deadlineAt);
     if (this.disposed) {
       this.releaseSlot(slot);
       throw this.disposedPoolError();
@@ -352,7 +353,7 @@ export class WorkerPool {
       });
       if (hasConflictingBusyOwner) {
         this.releaseSlot(slot);
-        return this.acquireSlot(sid, signal, onProgress);
+        return this.acquireSlot(sid, signal, onProgress, deadlineAt);
       }
       slot.activeSessionId = sid;
       this.activeLeases.set(sid, slot.id);
@@ -367,7 +368,7 @@ export class WorkerPool {
     return slot;
   }
 
-  waitForSlot(predicate, signal, sessionId = null) {
+  waitForSlot(predicate, signal, sessionId = null, deadlineAt = null) {
     return new Promise((resolve, reject) => {
       if (this.disposed) {
         reject(this.disposedPoolError());
@@ -377,12 +378,21 @@ export class WorkerPool {
         reject(createAbortError("Job cancelled"));
         return;
       }
-      const detach = () => {
-        if (signal) signal.removeEventListener("abort", onAbort);
-      };
-      const onAbort = () => {
+      const queueStart = Date.now();
+      let deadlineTimer = null;
+      const removeWaiter = () => {
         const idx = this.waiters.indexOf(waiter);
         if (idx !== -1) this.waiters.splice(idx, 1);
+      };
+      const detach = () => {
+        if (signal) signal.removeEventListener("abort", onAbort);
+        if (deadlineTimer) {
+          clearTimeout(deadlineTimer);
+          deadlineTimer = null;
+        }
+      };
+      const onAbort = () => {
+        removeWaiter();
         detach();
         reject(createAbortError("Job cancelled"));
       };
@@ -400,6 +410,21 @@ export class WorkerPool {
       };
       if (signal) signal.addEventListener("abort", onAbort, { once: true });
       this.waiters.push(waiter);
+      // Admission deadline while queued: the waiter leaves the queue the
+      // moment the deadline expires, without waiting for the occupying turn to
+      // release its slot.
+      if (Number.isFinite(deadlineAt)) {
+        const waitMs = Math.max(0, deadlineAt - Date.now());
+        deadlineTimer = setTimeout(() => {
+          if (this.waiters.indexOf(waiter) === -1) return;
+          removeWaiter();
+          detach();
+          const err = new Error(`${this.label} timed out while queued`);
+          err.timedOut = true;
+          err.queueWaitMs = Math.max(0, Date.now() - queueStart);
+          reject(err);
+        }, waitMs);
+      }
     });
   }
 
@@ -565,7 +590,8 @@ export class WorkerPool {
     const slot = await this.acquireSlot(
       requestedSessionId,
       hooks.signal,
-      hooks.onProgress
+      hooks.onProgress,
+      hooks.deadlineAt
     );
     const queueWaitMs = Math.max(0, Date.now() - queueStart);
     if (this.disposed) {
@@ -611,10 +637,26 @@ export class WorkerPool {
           `${this.label} timed out while queued after ${queueWaitMs}ms`
         );
         err.timedOut = true;
+        err.queueWaitMs = queueWaitMs;
         throw err;
       }
+      // Admission succeeded: this is the last point before the backend prompt
+      // starts, so callers capture any pre-execution state (e.g. a git
+      // snapshot for scope auditing) here rather than before queueing, when a
+      // queued turn would otherwise attribute another turn's edits to itself.
+      if (typeof hooks.onBeforeExecute === "function") {
+        await hooks.onBeforeExecute({ slot, queueWaitMs });
+        if (this.disposed) {
+          throw this.disposedPoolError();
+        }
+        if (hooks.signal?.aborted) {
+          throw createAbortError("Job cancelled");
+        }
+      }
+      // `onBeforeExecute` is pool-level admission plumbing; backends never see it.
+      const { onBeforeExecute, ...backendHooks } = hooks;
       const res = await slot.client.runPrompt(args, {
-        ...hooks,
+        ...backendHooks,
         queueWaitMs,
         sessionConfirmed,
         onSessionBound: bindSession,

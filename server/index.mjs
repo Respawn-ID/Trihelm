@@ -85,7 +85,6 @@ const DEFAULT_ASYNC_TIMEOUT_MS = 1_800_000; // 30 min for deep reasoning / large
 const MAX_WAIT_SECONDS = 120; // cap long-poll at 2 min
 const MAX_TEXT_CHARS = 120_000;
 const MAX_PERSISTED_JOBS = 50;
-const CANCEL_SETTLE_GRACE_MS = 10_000; // bounded fallback if a wedged runner never settles
 
 function log(...args) {
   process.stderr.write(`[codex-dsh-orchestrator] ${args.join(" ")}\n`);
@@ -220,7 +219,7 @@ function validateCodexArgs(args) {
   return prepareVerdictArgs("codex", effectiveArgs);
 }
 
-async function runCodex(args, { signal, onProgress, isAsync = false } = {}) {
+async function runCodex(args, { signal, onProgress, isAsync = false, deadlineAt = null } = {}) {
   const verdictPrep = validateCodexArgs(args);
   const cwd = resolveCwd(args.cwd);
   const sandboxMode = verdictPrep.active
@@ -228,6 +227,21 @@ async function runCodex(args, { signal, onProgress, isAsync = false } = {}) {
     : args.sandboxMode || "read-only";
   const approvalPolicy = args.approvalPolicy || "never";
   const timeoutMs = resolveTimeoutMs(args, isAsync);
+  // The caller's admission deadline caps the turn: an already-expired deadline
+  // fails fast instead of launching one more Codex thread, and the remaining
+  // budget (never more than `timeoutMs`) bounds the streamed turn.
+  let effectiveTimeoutMs = timeoutMs;
+  if (Number.isFinite(deadlineAt)) {
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) {
+      const err = new Error(
+        `Codex timed out after ${timeoutMs}ms (deadline exhausted before the backend prompt could start)`
+      );
+      err.timedOut = true;
+      throw err;
+    }
+    effectiveTimeoutMs = Math.min(timeoutMs, remaining);
+  }
   const scopeConfig = resolveScopeConfig(args);
   const shouldAuditScope = sandboxMode !== "read-only" || scopeConfig.hasExplicitScope;
   const beforeSnapshot = shouldAuditScope ? captureGitSnapshot(cwd) : null;
@@ -268,7 +282,7 @@ async function runCodex(args, { signal, onProgress, isAsync = false } = {}) {
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort(new Error(`Timed out after ${timeoutMs}ms`));
-  }, timeoutMs);
+  }, effectiveTimeoutMs);
 
   const progress = {
     stage: "starting",
@@ -739,7 +753,10 @@ async function runPooledBackend({
   const scopeConfig = resolveScopeConfig(args);
   const shouldAuditScope =
     permissionPolicy === "allow_all" || scopeConfig.hasExplicitScope;
-  const beforeSnapshot = shouldAuditScope ? captureGitSnapshot(cwd) : null;
+  // Captured only AFTER pool admission (see `onBeforeExecute` below). A turn
+  // that expires while queued never snapshots, so it can never report another
+  // turn's edits as its own `scopeAudit`.
+  let beforeSnapshot = null;
 
   const effectiveArgs = {
     ...args,
@@ -753,6 +770,13 @@ async function runPooledBackend({
     payload = await pool.runPrompt(effectiveArgs, {
       ...hooks,
       scopeConfig,
+      ...(shouldAuditScope
+        ? {
+            onBeforeExecute: () => {
+              beforeSnapshot = captureGitSnapshot(cwd);
+            },
+          }
+        : {}),
     });
   } catch (err) {
     if (beforeSnapshot && err && typeof err === "object") {
@@ -882,10 +906,20 @@ function validateDagCallArgs(backend, callArgs) {
 
 async function runDagBackend({ backend, callArgs, ctx, toolName }) {
   const startedAt = Date.now();
+  // Per-attempt admission deadline: a node that expires while waiting for a
+  // pool slot must fail without ever launching its backend prompt, and the
+  // same budget bounds cold DSH startup. `timeoutMs` is the node's own budget
+  // (or the sync/async default when the node did not pin one).
+  const attemptTimeoutMs = resolveTimeoutMs(callArgs, ctx?.isAsync === true);
+  const attemptDeadlineAt =
+    Number.isFinite(ctx?.deadlineAt) && ctx.deadlineAt > 0
+      ? Math.min(ctx.deadlineAt, startedAt + attemptTimeoutMs)
+      : startedAt + attemptTimeoutMs;
   const hooks = {
     signal: ctx?.signal,
     isAsync: ctx?.isAsync === true,
     onProgress: ctx?.onProgress,
+    deadlineAt: attemptDeadlineAt,
   };
   try {
     const result =
@@ -1321,27 +1355,32 @@ class JobManager {
 
     if (!this.ensureDir()) return;
     try {
+      // Deletion candidates are ONLY successfully parsed `job-*.json` records
+      // in a terminal state. Unreadable/corrupt files, unknown statuses, and
+      // non-terminal (`running` / `cancelling`) records are never deleted here,
+      // even when their owner PID is dead: orphan settlement belongs to
+      // `loadFromDisk`, and a live foreign server may still own the record.
       const files = fs
         .readdirSync(this.jobsDir)
         .filter((f) => f.startsWith("job-") && f.endsWith(".json"))
         .map((f) => {
           const full = path.join(this.jobsDir, f);
-          const stat = fs.statSync(full);
-          let active = false;
+          let data = null;
           try {
-            const data = JSON.parse(fs.readFileSync(full, "utf8"));
-            active =
-              (data.status === "running" || data.status === "cancelling") &&
-              Boolean(data.pid) &&
-              isPidAlive(data.pid);
-          } catch {}
-          return { full, mtimeMs: stat.mtimeMs, active };
+            data = JSON.parse(fs.readFileSync(full, "utf8"));
+          } catch {
+            data = null;
+          }
+          return { full, data };
+        })
+        .filter((entry) => entry.data && TERMINAL_STATES.has(entry.data.status))
+        .map((entry) => {
+          const stat = fs.statSync(entry.full);
+          return { full: entry.full, mtimeMs: stat.mtimeMs };
         })
         .sort((a, b) => b.mtimeMs - a.mtimeMs);
-      // Never delete a live job: only terminal records (or dead-PID orphans)
-      // beyond the persisted-job cap are eligible for pruning.
-      const terminalFiles = files.filter((entry) => !entry.active);
-      for (const stale of terminalFiles.slice(MAX_PERSISTED_JOBS)) {
+      // Keep the newest MAX_PERSISTED_JOBS terminal records; prune older ones.
+      for (const stale of files.slice(MAX_PERSISTED_JOBS)) {
         try {
           fs.unlinkSync(stale.full);
         } catch {}
@@ -1359,7 +1398,9 @@ class JobManager {
         (data.status === "running" || data.status === "cancelling") &&
         data.pid !== process.pid
       ) {
-        if (!data.pid || !isPidAlive(data.pid)) {
+        // Shared owner-liveness rule (identical to wait-job.mjs): a missing,
+        // non-integer, or non-positive pid is never a live owner.
+        if (!isPidAlive(data.pid)) {
           data.status = "failed";
           data.finishedAt = data.finishedAt || Date.now();
           data.updatedAt = data.finishedAt;
@@ -1439,7 +1480,6 @@ class JobManager {
       waiters: [],
       progressSubscribers: new Set(),
       lastPersistMs: 0,
-      cancelSettleTimer: null,
     };
 
     this.jobs.set(jobId, job);
@@ -1471,19 +1511,16 @@ class JobManager {
     }, timeoutMs);
     admissionTimer.unref?.();
 
-    const clearCancelSettleTimer = () => {
-      if (job.cancelSettleTimer) {
-        clearTimeout(job.cancelSettleTimer);
-        job.cancelSettleTimer = null;
-      }
-    };
-
-    const settle = (status, { error = null, errorInfo = null, result = null } = {}) => {
+    const settle = (status, { error = null, errorInfo = null, result = null, scopeAudit = null } = {}) => {
       if (TERMINAL_STATES.has(job.status)) return false;
       job.status = status;
       job.error = error;
       job.errorInfo = errorInfo;
       if (result !== null) job.result = result;
+      // Any scope audit captured while the runner unwound (e.g. during
+      // cancellation) is recorded on the job BEFORE the record is persisted
+      // and waiters are woken, so every observer sees the same final payload.
+      if (scopeAudit) job.scopeAudit = scopeAudit;
       job.finishedAt = Date.now();
       job.updatedAt = job.finishedAt;
       job.progress = { ...(job.progress || {}), stage: status };
@@ -1544,7 +1581,8 @@ class JobManager {
       })
       .catch((err) => {
         if (TERMINAL_STATES.has(job.status)) return;
-        if (err?.scopeAudit) job.scopeAudit = err.scopeAudit;
+        // Persisted by `settle` before waiters are notified (see `settle`).
+        const scopeAudit = err?.scopeAudit || null;
         if (job.timedOut || err?.timedOut) {
           const timeoutMessage = `${tool} timed out after ${timeoutMs}ms`;
           const preserve = /timed?\s*out/i.test(err?.message || "");
@@ -1562,6 +1600,7 @@ class JobManager {
           settle("failed", {
             error: finalMessage,
             errorInfo: rec?.loopStatus ? { ...errInfo, loopWarning: rec.loopStatus } : errInfo,
+            scopeAudit,
           });
           return;
         }
@@ -1569,6 +1608,7 @@ class JobManager {
           settle("cancelled", {
             error: job.error || "Cancelled by orchestrator",
             errorInfo: classifyBackendError(err, tool),
+            scopeAudit,
           });
           return;
         }
@@ -1585,11 +1625,11 @@ class JobManager {
         settle("failed", {
           error: err?.message || String(err),
           errorInfo: rec?.loopStatus ? { ...errInfo, loopWarning: rec.loopStatus } : errInfo,
+          scopeAudit,
         });
       })
       .finally(() => {
         clearTimeout(admissionTimer);
-        clearCancelSettleTimer();
       });
 
     return {
@@ -1721,7 +1761,8 @@ class JobManager {
 
     // Signal cancellation, but keep the job non-terminal until the runner
     // actually unwinds. This prevents waiters from waking while work is still
-    // mutating files.
+    // mutating files. Cold backend startup is abortable, so a runner settles
+    // promptly on abort and no synthetic terminal fallback is needed.
     job.cancelRequested = true;
     job.status = "cancelling";
     job.error = "Cancelled by orchestrator";
@@ -1730,27 +1771,6 @@ class JobManager {
     try {
       job.controller.abort(createAbortError("Cancelled by orchestrator"));
     } catch {}
-
-    if (job.cancelSettleTimer) {
-      clearTimeout(job.cancelSettleTimer);
-    }
-    job.cancelSettleTimer = setTimeout(() => {
-      job.cancelSettleTimer = null;
-      if (job.status !== "cancelling") return;
-      // Safety fallback for a wedged runner that never settles after abort.
-      job.status = "cancelled";
-      job.error = job.error || "Cancelled by orchestrator";
-      job.errorInfo =
-        job.errorInfo || classifyBackendError(createAbortError("Cancelled by orchestrator"), job.tool);
-      job.finishedAt = Date.now();
-      job.updatedAt = job.finishedAt;
-      job.progress = { ...(job.progress || {}), stage: "cancelled" };
-      this.broadcastProgress(job, job.progress);
-      this.persist(job);
-      this.notifyWaiters(job);
-      this.pruneOldJobs();
-    }, CANCEL_SETTLE_GRACE_MS);
-    job.cancelSettleTimer.unref?.();
 
     return { jobId, cancelled: true, status: "cancelling" };
   }

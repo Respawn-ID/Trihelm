@@ -301,11 +301,22 @@ export class DshAcpClient {
     return Boolean(this.proc && !this.proc.killed);
   }
 
-  async ensureStarted() {
+  /**
+   * Cold start (spawn + `initialize`). Shared between concurrent callers via
+   * `initPromise`, but every caller's own `signal` / `timeoutMs` bounds how
+   * long IT waits: an aborted or expired caller disposes the still-uninitialized
+   * child so the pool slot is released immediately instead of waiting out the
+   * full handshake timeout for a wedged backend.
+   */
+  async ensureStarted({ signal = null, timeoutMs = 30_000 } = {}) {
+    if (signal?.aborted) {
+      throw createAbortError("Job cancelled");
+    }
     if (this.proc && !this.proc.killed && this.initPromise) {
-      return this.initPromise;
+      return this.awaitInit(this.initPromise, { signal, timeoutMs });
     }
 
+    const bounded = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30_000;
     this.initPromise = (async () => {
       // JS bundles must run through the current Node executable; executing a
       // `.mjs`/`.cjs` file directly relies on slow/ambiguous shebang handling
@@ -379,7 +390,7 @@ export class DshAcpClient {
             protocolVersion: 1,
             clientCapabilities: {},
           },
-          30_000
+          bounded
         );
         this.agentInfo = initRes?.agentInfo || null;
         return initRes;
@@ -391,11 +402,68 @@ export class DshAcpClient {
       }
     })();
 
-    try {
-      return await this.initPromise;
-    } catch (err) {
-      this.initPromise = null;
+    return this.awaitInit(this.initPromise, { signal, timeoutMs });
+  }
+
+  /**
+   * Waits on the shared startup promise under this caller's own abort/deadline
+   * budget. On expiry the still-uninitialized child is disposed (which rejects
+   * its pending `initialize` request) and the caller rejects at once.
+   */
+  async awaitInit(initPromise, { signal = null, timeoutMs = 30_000 } = {}) {
+    if (signal?.aborted) {
+      throw createAbortError("Job cancelled");
+    }
+    const waitMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 30_000;
+    let timer = null;
+    let onAbort = null;
+    let settled = false;
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      timer = null;
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      onAbort = null;
+    };
+    const giveUp = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      // The child never finished initializing: tear it down so the pending
+      // `initialize` request rejects and the pool slot is released now.
+      if (this.initPromise === initPromise) {
+        const proc = this.proc;
+        this.dispose();
+        if (proc && this.onExit) this.onExit(this.workerId);
+      }
       throw err;
+    };
+
+    try {
+      return await Promise.race([
+        initPromise.then(
+          (res) => {
+            cleanup();
+            return res;
+          },
+          (err) => {
+            cleanup();
+            throw err;
+          }
+        ),
+        new Promise((_, reject) => {
+          onAbort = () => reject(createAbortError("Job cancelled"));
+          if (signal) signal.addEventListener("abort", onAbort, { once: true });
+          timer = setTimeout(() => {
+            const err = new Error(
+              `dsh ACP request 'initialize' timed out after ${waitMs}ms`
+            );
+            err.timedOut = true;
+            reject(err);
+          }, waitMs);
+        }),
+      ]);
+    } catch (err) {
+      return giveUp(err);
     }
   }
 
@@ -610,13 +678,15 @@ export class DshAcpClient {
         allow = false;
         denyReason = "Blocked: turn already cancelled or timed out";
       } else if (
-        params.sessionId &&
-        String(params.sessionId).trim() &&
-        turn.sessionId &&
+        !params.sessionId ||
+        !String(params.sessionId).trim() ||
+        !turn.sessionId ||
         String(params.sessionId) !== String(turn.sessionId)
       ) {
         // A permission request is only authoritative for the turn that is
-        // actually active on this worker. Bind it to the session like ZCode.
+        // actually active on this worker. Bind it to the session like ZCode:
+        // a missing/blank sessionId (or one the turn never had) is denied too,
+        // never treated as "unscoped".
         allow = false;
         denyReason = "Blocked: permission request sessionId does not match the active DSH turn";
       } else {
@@ -628,26 +698,19 @@ export class DshAcpClient {
         // Even under allow_all, enforce path-level scope guard when target paths are detectable
         if (allow && turn.scopeConfig) {
           const paths = extractPathsFromToolCall(toolCall, turn.cwd);
+          const scopeEnforced =
+            turn.scopeConfig.hasExplicitScope || turn.scopeConfig.enforced !== false;
           if (!readOnly) {
-            // A recognized mutating file operation that exposes NO determinable
-            // target path cannot be proven to stay inside an explicit scope.
-            if (paths.length === 0 && turn.scopeConfig.hasExplicitScope) {
-              const kind = String(toolCall?.kind || "").toLowerCase();
-              const title = String(toolCall?.title || toolCall?.name || "");
-              // Shell/execute calls are treated as mutating (parity with the
-              // ZCode MUTATING set, which contains Bash): a command string is
-              // not a verifiable file target.
-              const recognizedMutation =
-                kind === "edit" ||
-                kind === "delete" ||
-                kind === "move" ||
-                kind === "execute" ||
-                /\b(write|edit|patch|delete|remove|unlink|move|rename)\b/i.test(title);
-              if (recognizedMutation) {
-                allow = false;
-                denyReason =
-                  "Blocked by scope policy (no_target_paths: mutating tool exposed no determinable target paths under explicit scope restrictions)";
-              }
+            // A recognized mutating tool call that exposes NO determinable
+            // target path cannot be proven to stay inside the scope. The
+            // classifier is the same `isReadOnlyToolCall` used for the policy
+            // decision (write kinds + WRITE_NAME_PATTERNS), so a shell/exec
+            // call without a file target is denied exactly like a title-only
+            // "edit"/"write" call; read-only calls never enter this branch.
+            if (paths.length === 0 && scopeEnforced) {
+              allow = false;
+              denyReason =
+                "Blocked by scope policy (no_target_paths: mutating tool exposed no determinable target paths under scope restrictions)";
             }
             if (allow) {
               for (const p of paths) {
@@ -659,7 +722,7 @@ export class DshAcpClient {
                 }
               }
             }
-          } else if (turn.scopeConfig.enforced !== false) {
+          } else if (scopeEnforced) {
             // Read-only turns can still read `.env` secrets or out-of-scope
             // files. Apply explicit allowedPaths and sensitive-file
             // forbiddenPaths to reads too (parity with ZCode).
@@ -833,7 +896,13 @@ export class DshAcpClient {
         onProgress({ stage: "starting", workerId: this.workerId, lastActivity: "Connecting to DSH ACP" });
       }
 
-      await this.ensureStarted();
+      // Cold start is bounded by the caller's remaining budget (never more
+      // than the 30s handshake ceiling) and honours `signal`, so an aborted or
+      // expired turn never waits out a wedged `initialize` for a full 30s.
+      await this.ensureStarted({
+        signal,
+        timeoutMs: remainingMs(30_000),
+      });
 
       let sessionId = args.sessionId ? String(args.sessionId) : null;
       let createdNew = false;
