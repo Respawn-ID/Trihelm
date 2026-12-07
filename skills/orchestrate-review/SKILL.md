@@ -14,7 +14,7 @@ description: >-
   verify-before-rework triage.
 ---
 
-# 主控自主路由、多模型协作与验收规范（Trihelm v1.8.0）
+# 主控自主路由、多模型协作与验收规范（Trihelm v1.8.1）
 
 Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派单、Worktree 隔离与串行合并、失败升级、确定性检查与独立复查）**，统筹本机 **DeepSeek Harness（`dsh` 3 槽并发池）**、**ZCode（`zcode_run`，`zcode app-server --stdio` 3 槽并发池，优先使用 GLM 路由组如 `group/glm` / 1M 上下文 GLM 模型）**、**Codex CLI（`GPT-6.2 Astra` / `GPT-6.2 Sol`）** 以及 **Antigravity 本体模型（Gemini 4 Neon / 内建 Claude Opus 5.5）**。
 

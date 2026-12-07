@@ -49,7 +49,7 @@ import { worktreeCleanup, worktreeCreate, worktreeCreateAsync, worktreeList } fr
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WAIT_JOB_SCRIPT = path.join(__dirname, "wait-job.mjs");
 
-const SERVER_VERSION = "1.8.0";
+const SERVER_VERSION = "1.8.1";
 const CODEX_BIN = resolveCodexBin();
 const DSH_BIN = resolveDshBin();
 const DSH_MAX_CONCURRENCY = normalizeConcurrency(process.env.DSH_MAX_CONCURRENCY);

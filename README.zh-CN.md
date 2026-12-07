@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.8.0"><img src="https://img.shields.io/badge/version-v1.8.0-2563eb" alt="Version v1.8.0" /></a>
+  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.8.1"><img src="https://img.shields.io/badge/version-v1.8.1-2563eb" alt="Version v1.8.1" /></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A518-339933" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/MCP%20%E5%B7%A5%E5%85%B7-15-7c3aed" alt="15 个 MCP 工具" />
   <img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT 协议" />
