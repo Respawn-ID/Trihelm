@@ -609,20 +609,67 @@ export class DshAcpClient {
         // it must be revoked synchronously, even under allow_all.
         allow = false;
         denyReason = "Blocked: turn already cancelled or timed out";
+      } else if (
+        params.sessionId &&
+        String(params.sessionId).trim() &&
+        turn.sessionId &&
+        String(params.sessionId) !== String(turn.sessionId)
+      ) {
+        // A permission request is only authoritative for the turn that is
+        // actually active on this worker. Bind it to the session like ZCode.
+        allow = false;
+        denyReason = "Blocked: permission request sessionId does not match the active DSH turn";
       } else {
         const policy = turn.permissionPolicy || "read_only";
-        allow = policy === "allow_all" ? true : isReadOnlyToolCall(toolCall);
+        const readOnly = isReadOnlyToolCall(toolCall);
+        allow = policy === "allow_all" ? true : readOnly;
         denyReason = "Blocked by read_only permission policy";
 
         // Even under allow_all, enforce path-level scope guard when target paths are detectable
-        if (allow && turn.scopeConfig && !isReadOnlyToolCall(toolCall)) {
+        if (allow && turn.scopeConfig) {
           const paths = extractPathsFromToolCall(toolCall, turn.cwd);
-          for (const p of paths) {
-            const check = turn.scopeConfig.checkPath(p, null);
-            if (!check.allowed) {
-              allow = false;
-              denyReason = `Blocked by scope policy (${check.reason}: ${p} vs ${check.matchedRule})`;
-              break;
+          if (!readOnly) {
+            // A recognized mutating file operation that exposes NO determinable
+            // target path cannot be proven to stay inside an explicit scope.
+            if (paths.length === 0 && turn.scopeConfig.hasExplicitScope) {
+              const kind = String(toolCall?.kind || "").toLowerCase();
+              const title = String(toolCall?.title || toolCall?.name || "");
+              // Shell/execute calls are treated as mutating (parity with the
+              // ZCode MUTATING set, which contains Bash): a command string is
+              // not a verifiable file target.
+              const recognizedMutation =
+                kind === "edit" ||
+                kind === "delete" ||
+                kind === "move" ||
+                kind === "execute" ||
+                /\b(write|edit|patch|delete|remove|unlink|move|rename)\b/i.test(title);
+              if (recognizedMutation) {
+                allow = false;
+                denyReason =
+                  "Blocked by scope policy (no_target_paths: mutating tool exposed no determinable target paths under explicit scope restrictions)";
+              }
+            }
+            if (allow) {
+              for (const p of paths) {
+                const check = turn.scopeConfig.checkPath(p, null);
+                if (!check.allowed) {
+                  allow = false;
+                  denyReason = `Blocked by scope policy (${check.reason}: ${p} vs ${check.matchedRule})`;
+                  break;
+                }
+              }
+            }
+          } else if (turn.scopeConfig.enforced !== false) {
+            // Read-only turns can still read `.env` secrets or out-of-scope
+            // files. Apply explicit allowedPaths and sensitive-file
+            // forbiddenPaths to reads too (parity with ZCode).
+            for (const p of paths) {
+              const check = turn.scopeConfig.checkPath(p, null);
+              if (!check.allowed) {
+                allow = false;
+                denyReason = `Blocked by scope policy (${check.reason}: ${p} vs ${check.matchedRule})`;
+                break;
+              }
             }
           }
         }
@@ -680,6 +727,7 @@ export class DshAcpClient {
         ? `${latestTool.title || latestTool.kind} (${latestTool.status || "running"})`
         : null,
       deniedCount: turn.deniedActions.length,
+      ...(Number.isFinite(turn.queueWaitMs) ? { queueWaitMs: turn.queueWaitMs } : {}),
     });
   }
 
@@ -713,7 +761,8 @@ export class DshAcpClient {
             ? update.content.text
             : update.text || "";
       if (text) {
-        this.activeTurn.thoughtChunks.push(text);
+        // Only a numeric counter is ever reported; retaining the raw reasoning
+        // strings would pin megabytes of text in memory for no consumer.
         this.activeTurn.thoughtChars += text.length;
         this.emitActiveProgress(false);
       }
@@ -746,6 +795,8 @@ export class DshAcpClient {
       onSessionBound = null,
       onSessionInvalidated = null,
       sessionConfirmed = false,
+      deadlineAt = null,
+      queueWaitMs = null,
     } = {}
   ) {
     return this.enqueue(async () => {
@@ -762,6 +813,22 @@ export class DshAcpClient {
       const permissionPolicy = args.permissionPolicy === "allow_all" ? "allow_all" : "read_only";
       const timeoutMs = this.resolveTimeoutMs(args, isAsync);
 
+      // Remaining admission budget: queue wait + session setup + prompt
+      // execution together must never exceed the caller's `deadlineAt`. An
+      // already-expired deadline fails fast instead of dispatching one last RPC.
+      const remainingMs = (fallbackMs) => {
+        if (!Number.isFinite(deadlineAt)) return fallbackMs;
+        const remaining = deadlineAt - Date.now();
+        if (remaining <= 0) {
+          const err = new Error(
+            `dsh ACP request timed out after ${timeoutMs}ms (deadline exhausted before the backend prompt could start)`
+          );
+          err.timedOut = true;
+          throw err;
+        }
+        return Math.min(fallbackMs, remaining);
+      };
+
       if (onProgress) {
         onProgress({ stage: "starting", workerId: this.workerId, lastActivity: "Connecting to DSH ACP" });
       }
@@ -774,7 +841,7 @@ export class DshAcpClient {
       let activeModel = sessionId ? this.sessionModels.get(sessionId) || null : null;
       let modelOpt = null;
       if (!sessionId) {
-        const created = await this.request("session/new", { cwd, mcpServers: [] }, 30_000, signal);
+        const created = await this.request("session/new", { cwd, mcpServers: [] }, remainingMs(30_000), signal);
         sessionId = created?.sessionId;
         if (!sessionId) {
           throw new Error(`dsh ACP session/new returned no sessionId: ${JSON.stringify(created)}`);
@@ -815,7 +882,7 @@ export class DshAcpClient {
                 configId: "model",
                 value: resolved.value,
               },
-              15_000,
+              remainingMs(15_000),
               signal
             );
             const updatedModelOpt = Array.isArray(setRes?.configOptions)
@@ -840,11 +907,11 @@ export class DshAcpClient {
               configId: "reasoning_effort",
               value: String(args.reasoningEffort),
             },
-            15_000,
+            remainingMs(15_000),
             signal
           );
         } catch (err) {
-          if (err.name === "AbortError") throw err;
+          if (err.name === "AbortError" || err.timedOut) throw err;
           this.log(`[${this.workerId}] session/set_config_option warning: ${err.message}`);
         }
       }
@@ -855,8 +922,8 @@ export class DshAcpClient {
         activeModel,
         permissionPolicy,
         scopeConfig,
+        queueWaitMs: Number.isFinite(queueWaitMs) ? queueWaitMs : null,
         textChunks: [],
-        thoughtChunks: [],
         textChars: 0,
         thoughtChars: 0,
         toolCalls: new Map(),
@@ -916,7 +983,7 @@ export class DshAcpClient {
             sessionId,
             prompt: [{ type: "text", text: prompt }],
           },
-          timeoutMs,
+          remainingMs(timeoutMs),
           signal,
           {
             keepPendingOnDetach: true,
@@ -965,7 +1032,7 @@ export class DshAcpClient {
       } catch (err) {
         let outErr = err;
         const cancelled = err?.name === "AbortError";
-        const timedOut = /timed\s*out/i.test(String(err?.message || ""));
+        const timedOut = err?.timedOut === true || /timed\s*out/i.test(String(err?.message || ""));
         // A backend-reported stop already settled the prompt RPC; sending
         // session/cancel again would be a pointless second cancellation.
         const backendCancelled = err?.backendCancelled === true;

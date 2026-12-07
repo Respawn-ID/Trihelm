@@ -29,6 +29,101 @@ import {
 
 const createDshPoolForTest = createDshPool;
 
+/**
+ * Mock DSH that fires several `session/request_permission` calls during a
+ * single prompt and reports every decision the client sent back. Used to
+ * prove session binding, unknown-target mutation denial, and sensitive read
+ * protection in `handleIncomingRequest`.
+ */
+function writeScopePermissionDsh(tmpDir, resultFile, { name = "scope-permission-dsh" } = {}) {
+  const file = path.join(tmpDir, `${name}.mjs`);
+  fs.writeFileSync(
+    file,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+
+const RESULT_FILE = ${JSON.stringify(resultFile)};
+const sessionId = "scope-permission-session";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const decisions = {};
+let promptId = null;
+const pending = [
+  ["mismatchedSession", 9201, { sessionId: "some-other-session", toolCall: { kind: "edit", title: "edit src/ok.js", rawInput: { file_path: "src/ok.js" } } }],
+  ["noTargetEdit", 9202, { sessionId, toolCall: { kind: "edit", title: "edit_file", rawInput: {} } }],
+  ["bashNoTarget", 9203, { sessionId, toolCall: { kind: "execute", title: "bash", rawInput: { command: "npm test" } } }],
+  ["envRead", 9204, { sessionId, toolCall: { kind: "read", title: "read .env", rawInput: { file_path: ".env" } } }],
+  ["srcRead", 9205, { sessionId, toolCall: { kind: "read", title: "read src/app.js", rawInput: { file_path: "src/app.js" } } }],
+  ["srcEdit", 9206, { sessionId, toolCall: { kind: "edit", title: "edit src/app.js", rawInput: { file_path: "src/app.js" } } }],
+  ["secretEdit", 9207, { sessionId, toolCall: { kind: "edit", title: "edit secret/x.js", rawInput: { file_path: "secret/x.js" } } }],
+];
+let idx = 0;
+function nextPermission() {
+  if (idx >= pending.length) {
+    if (promptId !== null) {
+      send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+      promptId = null;
+    }
+    return;
+  }
+  const [key, permId, params] = pending[idx++];
+  decisions[key] = null;
+  send({
+    jsonrpc: "2.0",
+    id: permId,
+    method: "session/request_permission",
+    params: {
+      ...params,
+      options: [
+        { optionId: "allow-1", kind: "allow_once" },
+        { optionId: "deny-1", kind: "reject_once" },
+      ],
+    },
+  });
+}
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "scope-permission-dsh" } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId, configOptions: [] } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    promptId = msg.id;
+    nextPermission();
+    return;
+  }
+  if (msg.id !== undefined && msg.method === undefined) {
+    const entry = pending.find(([, id]) => id === msg.id);
+    if (entry) {
+      decisions[entry[0]] = msg.result || null;
+      fs.writeFileSync(RESULT_FILE, JSON.stringify(decisions));
+      nextPermission();
+      return;
+    }
+  }
+  if (msg.id !== undefined) {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  }
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
 test("dsh-pool.mjs runs concurrent workers in parallel, preserves session affinity, and blocks forbidden paths", async () => {
   const tmpDir = makeTempDir("orch-mock-acp-");
   const mockAcpScript = path.join(tmpDir, "mock-acp.mjs");
@@ -1119,6 +1214,296 @@ test("DSH denies a permission request arriving right after prompt settlement", a
       pool.dispose();
     }
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("WorkerPool.runPrompt reports queueWaitMs and fails fast when deadlineAt expires while queued", async () => {
+  let backendCalls = 0;
+  let finishFirst;
+  const firstGate = new Promise((resolve) => {
+    finishFirst = resolve;
+  });
+  let markFirstStarted;
+  const firstStarted = new Promise((resolve) => {
+    markFirstStarted = resolve;
+  });
+  const pool = new WorkerPool({
+    workerPrefix: "admission",
+    maxConcurrency: 1,
+    idleTimeoutMs: 10_000,
+    boundSessionIdleTimeoutMs: 20_000,
+    log: () => {},
+    createClient: () => ({
+      isRunning: () => true,
+      dispose: () => {},
+      closeSession: async () => ({ closed: true }),
+      runPrompt: async (args, hooks) => {
+        backendCalls += 1;
+        if (args.prompt === "OCCUPY") {
+          markFirstStarted();
+          await firstGate;
+        }
+        return { backend: "stub", sessionId: `s-${args.prompt}`, queueWaitSeen: hooks.queueWaitMs };
+      },
+    }),
+  });
+
+  try {
+    // A turn that gets a slot immediately reports a zero queue wait and
+    // forwards the measured value into the backend hooks.
+    const immediate = await pool.runPrompt({ prompt: "IMMEDIATE" });
+    assert.equal(Number.isFinite(immediate.queueWaitMs), true);
+    assert.ok(immediate.queueWaitMs >= 0 && immediate.queueWaitMs < 1_000);
+    assert.equal(Number.isFinite(immediate.queueWaitSeen), true);
+
+    // Occupy the only slot, then queue a second turn behind it with an
+    // already-expired admission deadline. It must never reach the backend.
+    const occupant = pool.runPrompt({ prompt: "OCCUPY" });
+    await firstStarted;
+    const deadlineAt = Date.now() - 1;
+    const queued = pool.runPrompt(
+      { prompt: "NEVER_DISPATCH" },
+      { deadlineAt }
+    );
+    // Let the waiter register before freeing the slot.
+    await delay(0);
+    assert.equal(pool.getPoolStats().queuedWaiters, 1);
+    finishFirst();
+    await occupant;
+
+    await assert.rejects(
+      () => queued,
+      (err) => {
+        assert.match(err.message, /timed out while queued after \d+ms/);
+        assert.equal(err.timedOut, true);
+        return true;
+      }
+    );
+    assert.equal(backendCalls, 2, "the expired queued turn must never invoke the backend");
+    assert.equal(pool.getPoolStats().busyWorkers, 0, "the slot must be released after the timeout");
+    assert.equal(pool.getPoolStats().queuedWaiters, 0);
+
+    // A non-expired deadline lets the turn run and still reports the wait.
+    const later = await pool.runPrompt(
+      { prompt: "WITHIN_DEADLINE" },
+      { deadlineAt: Date.now() + 10_000 }
+    );
+    assert.equal(later.queueWaitMs, 0);
+    assert.equal(backendCalls, 3);
+  } finally {
+    finishFirst?.();
+    pool.dispose();
+  }
+});
+
+test("DSH session/request_permission binds sessionId, denies unknown-target mutations, and protects sensitive reads", async () => {
+  const tmp = makeTempDir("trihelm-p0-dsh-scope-permission-");
+  const resultFile = path.join(tmp, "scope-permission-result.json");
+  try {
+    const mockDsh = writeScopePermissionDsh(tmp, resultFile);
+    const pool = createDshPoolForTest(mockDsh, tmp, { maxConcurrency: 1 });
+    try {
+      const scopeConfig = resolveScopeConfig({
+        allowedPaths: ["src/"],
+        forbiddenPaths: ["secret/"],
+      });
+      const result = await pool.runPrompt(
+        {
+          prompt: "SCOPE_PERMISSIONS",
+          cwd: tmp,
+          timeoutMs: 5_000,
+          permissionPolicy: "allow_all",
+        },
+        { scopeConfig }
+      );
+      assert.equal(result.stopReason, "end_turn");
+
+      let decisions = null;
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(resultFile)) {
+          decisions = JSON.parse(fs.readFileSync(resultFile, "utf8"));
+          if (Object.keys(decisions).length >= 7) break;
+        }
+        await delay(20);
+      }
+      assert.ok(decisions, "the client must answer every permission request");
+      assert.equal(Object.keys(decisions).length, 7);
+
+      // 1. A permission request for a different session is denied outright.
+      assert.equal(decisions.mismatchedSession.outcome.outcome, "selected");
+      assert.equal(decisions.mismatchedSession.outcome.optionId, "deny-1");
+
+      // 2. Recognized mutating tools with no extractable target path are
+      //    denied under explicit scope, regardless of kind or title spelling.
+      assert.equal(decisions.noTargetEdit.outcome.optionId, "deny-1");
+
+      // 3. A plain shell command exposes no verifiable file target either and
+      //    is denied under explicit scope, matching ZCode (Bash is in its
+      //    mutating set). Unscoped turns never enter this branch.
+      assert.equal(decisions.bashNoTarget.outcome.optionId, "deny-1");
+
+      // 4. Read-only calls are checked against sensitive/out-of-scope paths.
+      assert.equal(decisions.envRead.outcome.optionId, "deny-1");
+      assert.equal(decisions.srcRead.outcome.optionId, "allow-1");
+
+      // 5. Extractable mutating targets are still checked path-by-path.
+      assert.equal(decisions.srcEdit.outcome.optionId, "allow-1");
+      assert.equal(decisions.secretEdit.outcome.optionId, "deny-1");
+
+      const deniedTitles = result.deniedActions.map((entry) => entry.title);
+      assert.ok(
+        result.deniedActions.some((entry) =>
+          /sessionId does not match the active DSH turn/.test(entry.reason)
+        ),
+        "mismatched sessionId denial must be recorded"
+      );
+      assert.ok(
+        result.deniedActions.filter((entry) => /no_target_paths/.test(entry.reason)).length >= 1,
+        "unknown-target mutation denial must be recorded"
+      );
+      assert.ok(deniedTitles.includes("read .env"), "sensitive read denial must be recorded");
+      assert.equal(result.deniedActions.length, 5);
+    } finally {
+      pool.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("DSH read_only turns deny sensitive .env reads under the default scope protection", async () => {
+  const tmp = makeTempDir("trihelm-p0-dsh-readonly-env-");
+  const resultFile = path.join(tmp, "readonly-env-result.json");
+  try {
+    const mockDsh = writeScopePermissionDsh(tmp, resultFile);
+    const pool = createDshPoolForTest(mockDsh, tmp, { maxConcurrency: 1 });
+    try {
+      // No explicit allowedPaths: the default sensitive-file forbiddenPaths
+      // must still apply to read-only permission requests.
+      const scopeConfig = resolveScopeConfig({});
+      assert.equal(scopeConfig.hasExplicitScope, false);
+      assert.equal(scopeConfig.enforced, true);
+      const result = await pool.runPrompt(
+        { prompt: "READONLY_SCOPE", cwd: tmp, timeoutMs: 5_000 },
+        { scopeConfig }
+      );
+      assert.equal(result.stopReason, "end_turn");
+
+      let decisions = null;
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        if (fs.existsSync(resultFile)) {
+          decisions = JSON.parse(fs.readFileSync(resultFile, "utf8"));
+          if (Object.keys(decisions).length >= 7) break;
+        }
+        await delay(20);
+      }
+      assert.ok(decisions);
+      assert.equal(decisions.envRead.outcome.optionId, "deny-1");
+      assert.equal(decisions.srcRead.outcome.optionId, "allow-1");
+      // read_only policy denies every mutating request before scope checks.
+      assert.equal(decisions.noTargetEdit.outcome.optionId, "deny-1");
+      assert.equal(decisions.srcEdit.outcome.optionId, "deny-1");
+    } finally {
+      pool.dispose();
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("DSH honours deadlineAt across session setup and prompt execution", async () => {
+  const tmp = makeTempDir("trihelm-p0-dsh-deadline-");
+  // The mock delays session/new by 150ms and then answers the prompt 200ms
+  // later. A deadline of 250ms must expire during the prompt phase, and the
+  // prompt timeout must be the *remaining* budget rather than the full one.
+  const mockDsh = path.join(tmp, "deadline-dsh.mjs");
+  fs.writeFileSync(
+    mockDsh,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "deadline-dsh" } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    setTimeout(() => {
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "deadline-session", configOptions: [] } });
+    }, 150);
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    setTimeout(() => {
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }, 200);
+    return;
+  }
+  if (msg.id !== undefined) send({ jsonrpc: "2.0", id: msg.id, result: {} });
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(mockDsh, 0o755);
+
+  const pool = createDshPoolForTest(mockDsh, tmp, {
+    maxConcurrency: 1,
+    cancelGraceMs: 50,
+    killGraceMs: 300,
+  });
+  try {
+    const startedAt = Date.now();
+    await assert.rejects(
+      () =>
+        pool.runPrompt(
+          { prompt: "DEADLINE_TURN", cwd: tmp, timeoutMs: 10_000 },
+          { deadlineAt: Date.now() + 250 }
+        ),
+      (err) => {
+        assert.match(err.message, /timed out/i);
+        return true;
+      }
+    );
+    const elapsed = Date.now() - startedAt;
+    // The full timeoutMs (10s) must NOT have been used for session/prompt:
+    // the prompt had ~100ms of remaining budget and must fail promptly.
+    assert.ok(elapsed < 1_500, `deadline must bound setup + prompt, took ${elapsed}ms`);
+
+    // A deadline that expires *during* session/new must fail before any
+    // session/prompt is ever dispatched. Count at the prototype level because
+    // the timed-out worker above may have been disposed and replaced.
+    let promptDispatched = false;
+    const originalRequest = DshAcpClient.prototype.request;
+    DshAcpClient.prototype.request = function patched(method, params, timeoutMs, signal, options) {
+      if (method === "session/prompt") promptDispatched = true;
+      return originalRequest.call(this, method, params, timeoutMs, signal, options);
+    };
+    try {
+      await assert.rejects(
+        () =>
+          pool.runPrompt(
+            { prompt: "NEVER_PROMPTED", cwd: tmp, timeoutMs: 10_000 },
+            { deadlineAt: Date.now() + 50 }
+          ),
+        /timed out/i
+      );
+    } finally {
+      DshAcpClient.prototype.request = originalRequest;
+    }
+    assert.equal(
+      promptDispatched,
+      false,
+      "a deadline exhausted during session setup must not dispatch session/prompt"
+    );
+  } finally {
+    pool.dispose();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

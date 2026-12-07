@@ -1469,3 +1469,86 @@ test("ZCode backend-reported prompt_stopped surfaces a typed AbortError", async 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("ZcodeAppServerPool honours deadlineAt across setup + turn and surfaces queueWaitMs", async () => {
+  const tmpDir = makeTempDir("trihelm-p0-zcode-deadline-");
+  const pool = createPool(MOCK_ZCODE, tmpDir, { maxConcurrency: 1 });
+  try {
+    // A turn that gets the slot immediately reports a zero queue wait.
+    const immediate = await pool.runPrompt({ prompt: "DEADLINE_IMMEDIATE", cwd: tmpDir });
+    assert.equal(Number.isFinite(immediate.queueWaitMs), true);
+    assert.ok(immediate.queueWaitMs >= 0 && immediate.queueWaitMs < 1_000);
+
+    // The admission deadline must bound setup + turn: SLOW_TURN takes 250ms,
+    // so a 120ms deadline must fail well before the 10s default timeout and
+    // the error must still carry the resumable session binding.
+    const startedAt = Date.now();
+    await assert.rejects(
+      () =>
+        pool.runPrompt(
+          { prompt: "SLOW_TURN", cwd: tmpDir, timeoutMs: 10_000 },
+          { deadlineAt: Date.now() + 120 }
+        ),
+      (err) => {
+        assert.match(err.message, /timed out/i);
+        assert.equal(typeof err.sessionId, "string");
+        assert.ok(err.workerId);
+        return true;
+      }
+    );
+    const elapsed = Date.now() - startedAt;
+    assert.ok(
+      elapsed < 1_500,
+      `deadline must bound the turn, not the full timeoutMs (took ${elapsed}ms)`
+    );
+
+    // Queue a second turn behind an occupying turn with an expired deadline:
+    // it must fail without ever reaching session/send on the backend. Count
+    // sends at the prototype level because the timed-out worker above may have
+    // been disposed and replaced by a fresh slot.
+    let sendCount = 0;
+    const originalRequest = ZcodeAppServerClient.prototype.request;
+    ZcodeAppServerClient.prototype.request = function patched(method, params, timeoutMs, signal) {
+      if (method === "session/send") sendCount += 1;
+      return originalRequest.call(this, method, params, timeoutMs, signal);
+    };
+    try {
+      const occupant = pool.runPrompt({ prompt: "SLOW_TURN", cwd: tmpDir, timeoutMs: 10_000 });
+      await delay(40);
+      assert.equal(pool.getPoolStats().busyWorkers, 1);
+      const queued = pool.runPrompt(
+        { prompt: "DEADLINE_NEVER_DISPATCHED", cwd: tmpDir, timeoutMs: 10_000 },
+        { deadlineAt: Date.now() - 1 }
+      );
+      await delay(0);
+      assert.equal(pool.getPoolStats().queuedWaiters, 1);
+      await occupant;
+
+      await assert.rejects(
+        () => queued,
+        (err) => {
+          assert.match(err.message, /timed out while queued after \d+ms/);
+          assert.equal(err.timedOut, true);
+          return true;
+        }
+      );
+      assert.equal(sendCount, 1, "the expired queued turn must never reach session/send");
+      assert.equal(pool.getPoolStats().busyWorkers, 0);
+      assert.equal(pool.getPoolStats().queuedWaiters, 0);
+
+      // A generous deadline still lets the queued turn run and reports the wait.
+      const withinDeadline = await pool.runPrompt(
+        { prompt: "DEADLINE_WITHIN", cwd: tmpDir, timeoutMs: 10_000 },
+        { deadlineAt: Date.now() + 10_000 }
+      );
+      assert.match(withinDeadline.response, /ECHO:DEADLINE_WITHIN/);
+      assert.equal(withinDeadline.queueWaitMs, 0);
+      assert.equal(sendCount, 2);
+    } finally {
+      ZcodeAppServerClient.prototype.request = originalRequest;
+    }
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

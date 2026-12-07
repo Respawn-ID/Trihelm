@@ -558,12 +558,20 @@ export class WorkerPool {
   async runPrompt(args, hooks = {}) {
     if (this.disposed) throw this.disposedPoolError();
     const requestedSessionId = args?.sessionId ? String(args.sessionId) : null;
+    // Admission deadline: time spent waiting for a slot counts against the
+    // caller's overall budget, so a turn that only reaches a worker after the
+    // deadline must fail without ever launching the backend prompt.
+    const queueStart = Date.now();
     const slot = await this.acquireSlot(
       requestedSessionId,
       hooks.signal,
       hooks.onProgress
     );
-    if (this.disposed) throw this.disposedPoolError();
+    const queueWaitMs = Math.max(0, Date.now() - queueStart);
+    if (this.disposed) {
+      this.releaseSlot(slot);
+      throw this.disposedPoolError();
+    }
     const sessionConfirmed = Boolean(
       requestedSessionId &&
         slot.boundSessions.has(requestedSessionId) &&
@@ -596,12 +604,25 @@ export class WorkerPool {
       }
     };
     try {
+      if (Number.isFinite(hooks.deadlineAt) && Date.now() >= hooks.deadlineAt) {
+        // The `finally` below releases the slot; the backend prompt is never
+        // launched for an already-expired admission deadline.
+        const err = new Error(
+          `${this.label} timed out while queued after ${queueWaitMs}ms`
+        );
+        err.timedOut = true;
+        throw err;
+      }
       const res = await slot.client.runPrompt(args, {
         ...hooks,
+        queueWaitMs,
         sessionConfirmed,
         onSessionBound: bindSession,
         onSessionInvalidated: invalidateSession,
       });
+      if (res && typeof res === "object") {
+        res.queueWaitMs = queueWaitMs;
+      }
       if (res?.sessionId) {
         bindSession(res.sessionId);
       }
