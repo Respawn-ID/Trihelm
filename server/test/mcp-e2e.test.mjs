@@ -2125,6 +2125,79 @@ test("MCP stdio preserves live foreign-owner jobs, fails dead-PID orphans, and r
   }
 });
 
+test("wait-job.mjs and job_status both report failed for a cancelling record with a missing or invalid pid", async () => {
+  const tmpDir = makeTempDir("trihelm-invalid-pid-e2e-");
+  const jobsDir = path.join(tmpDir, "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const now = Date.now();
+
+  const writeRecord = (id, pidValue) => {
+    const record = {
+      jobId: id,
+      tool: "dsh_run",
+      status: "cancelling",
+      startedAt: now - 900,
+      updatedAt: now - 400,
+      timeoutMs: 1_800_000,
+      meta: {},
+      progress: { stage: "running" },
+    };
+    if (pidValue !== undefined) record.pid = pidValue;
+    fs.writeFileSync(path.join(jobsDir, `${id}.json`), JSON.stringify(record), "utf8");
+  };
+
+  const missingPidId = "job-cancelling-missing-pid";
+  const nonIntegerPidId = "job-cancelling-noninteger-pid";
+  const zeroPidId = "job-cancelling-zero-pid";
+  writeRecord(missingPidId, undefined);
+  writeRecord(nonIntegerPidId, "not-a-pid");
+  writeRecord(zeroPidId, 0);
+  const invalidIds = [missingPidId, nonIntegerPidId, zeroPidId];
+
+  // The CLI waiter must settle each orphan as `failed` (never hang until the
+  // wait ceiling) even though the record says `cancelling`.
+  const waiter = await runWaitJobCli([...invalidIds, "--timeout-ms", "5000"], {
+    JOBS_DIR: jobsDir,
+  });
+  assert.equal(waiter.code, 0, waiter.stderr);
+  const waitedBody = JSON.parse(waiter.stdout);
+  assert.equal(waitedBody.event, "completed", `wait-job did not settle: ${waiter.stderr}`);
+  const byWaiter = Object.fromEntries(waitedBody.jobs.map((job) => [job.jobId, job]));
+  for (const id of invalidIds) {
+    assert.equal(byWaiter[id].status, "failed", `${id} must be reported as failed by wait-job`);
+    assert.equal(byWaiter[id].errorInfo?.errorKind, "mcp_server_exited");
+  }
+
+  const server = startMcpServer(
+    baseEnv(tmpDir, {
+      dshBin: writeMockDsh(tmpDir, { promptDelay: 5 }),
+      zcodeBin: MOCK_ZCODE,
+      codexBin: path.join(tmpDir, "absent-codex"),
+    })
+  );
+  try {
+    await server.call("initialize", { protocolVersion: "2025-03-26" });
+    for (const id of invalidIds) {
+      const status = readPayload(
+        await server.call("tools/call", { name: "job_status", arguments: { jobId: id } })
+      );
+      assert.equal(status.status, "failed", `${id} must be reported as failed by job_status`);
+      assert.equal(status.errorInfo?.errorKind, "mcp_server_exited");
+      assert.match(status.error, /exited before this background job completed/);
+    }
+    const listed = readPayload(
+      await server.call("tools/call", { name: "job_list", arguments: {} })
+    );
+    const byId = Object.fromEntries(listed.jobs.map((job) => [job.jobId, job]));
+    for (const id of invalidIds) {
+      assert.equal(byId[id].status, "failed", `${id} must be listed as failed`);
+    }
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("MCP stdio job_cancel moves active jobs through cancelling and only settles cancelled after runner settlement", async () => {
   const tmpDir = makeTempDir("trihelm-cancelling-e2e-");
   const jobsDir = path.join(tmpDir, "jobs");
@@ -2238,6 +2311,45 @@ test("MCP stdio pruneOldJobs never deletes an active running job file", async ()
   const oldSeconds = (now - 3_600_000) / 1000;
   fs.utimesSync(activePath, oldSeconds, oldSeconds);
 
+  // Non-terminal / unreadable records must be immune to pruning regardless of
+  // mtime, even when their owner PID is dead: orphan settlement is the job of
+  // `loadFromDisk`, never of the pruner.
+  const corruptPath = path.join(jobsDir, "job-prune-corrupt.json");
+  fs.writeFileSync(corruptPath, "{ not valid json <<<", "utf8");
+  const unknownPath = path.join(jobsDir, "job-prune-unknown.json");
+  fs.writeFileSync(
+    unknownPath,
+    JSON.stringify({
+      jobId: "job-prune-unknown",
+      tool: "dsh_run",
+      pid: process.pid,
+      status: "some_future_state",
+      startedAt: now - 3_600_000,
+      updatedAt: now - 3_600_000,
+    }),
+    "utf8"
+  );
+  const orphanCancellingPath = path.join(jobsDir, "job-prune-orphan-cancelling.json");
+  fs.writeFileSync(
+    orphanCancellingPath,
+    JSON.stringify({
+      jobId: "job-prune-orphan-cancelling",
+      tool: "dsh_run",
+      pid: 999_999_999,
+      status: "cancelling",
+      startedAt: now - 3_600_000,
+      updatedAt: now - 3_600_000,
+      timeoutMs: 1_800_000,
+      meta: {},
+      progress: { stage: "running" },
+    }),
+    "utf8"
+  );
+  // Make every protected record the oldest on disk.
+  for (const p of [corruptPath, unknownPath, orphanCancellingPath]) {
+    fs.utimesSync(p, oldSeconds, oldSeconds);
+  }
+
   const server = startMcpServer(
     baseEnv(tmpDir, {
       dshBin: writeMockDsh(tmpDir, { promptDelay: 5 }),
@@ -2264,11 +2376,20 @@ test("MCP stdio pruneOldJobs never deletes an active running job file", async ()
 
     assert.ok(fs.existsSync(activePath), "active running job file was pruned");
     assert.equal(readJson(activePath).status, "running");
+    assert.ok(fs.existsSync(corruptPath), "unreadable/corrupt job file was pruned");
+    assert.ok(fs.existsSync(unknownPath), "unknown-status job file was pruned");
+    assert.ok(
+      fs.existsSync(orphanCancellingPath),
+      "non-terminal (cancelling) record with a dead owner pid was pruned"
+    );
+    assert.equal(readJson(orphanCancellingPath).status, "cancelling");
 
     const terminalFiles = fs
       .readdirSync(jobsDir)
       .filter((name) => name.startsWith("job-") && name.endsWith(".json"))
-      .filter((name) => name !== `${activeId}.json`);
+      .filter((name) => !["job-prune-active.json", "job-prune-corrupt.json", "job-prune-unknown.json", "job-prune-orphan-cancelling.json"].includes(name));
+    // 50 terminal records are kept; the protected non-terminal/unreadable files
+    // are never counted against that cap.
     assert.equal(terminalFiles.length, 50, "disk pruning must keep at most 50 terminal jobs");
   } finally {
     await server.close();
@@ -2426,6 +2547,142 @@ rl.on("line", (line) => {
   } finally {
     await server.close();
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio never attributes another turn's edits to a write turn that expired while queued", async () => {
+  const { root, repoDir } = makeTempGitRepo({ prefix: "trihelm-queued-scope-e2e-" });
+  // Turn A (HOLD_SLOT) writes a file and keeps the only DSH slot busy until
+  // the test releases it; turn B must expire in the queue without ever running.
+  const mockDsh = path.join(root, "mock-queued-scope-dsh.mjs");
+  fs.writeFileSync(
+    mockDsh,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+
+const REPO = ${JSON.stringify(repoDir)};
+const RELEASE = ${JSON.stringify(path.join(root, "release-slot"))};
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "queued-scope" } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "queued-scope-session", configOptions: [] } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = (msg.params && msg.params.prompt && msg.params.prompt[0] && msg.params.prompt[0].text) || "";
+    if (text.includes("HOLD_SLOT")) {
+      fs.writeFileSync(path.join(REPO, "other-turn.txt"), "written by the occupying turn\\n", "utf8");
+      const wait = () => {
+        if (fs.existsSync(RELEASE)) {
+          send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+          return;
+        }
+        setTimeout(wait, 20);
+      };
+      wait();
+      return;
+    }
+    fs.writeFileSync(path.join(REPO, "queued-turn.txt"), "the queued turn must never run\\n", "utf8");
+    setTimeout(() => {
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    }, 20);
+    return;
+  }
+  if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  send({ jsonrpc: "2.0", id: msg.id, result: {} });
+});
+`,
+    { mode: 0o755 }
+  );
+
+  const env = baseEnv(root, {
+    dshBin: mockDsh,
+    zcodeBin: MOCK_ZCODE,
+    codexBin: path.join(root, "absent-codex"),
+  });
+  env.DSH_MAX_CONCURRENCY = "1";
+  const server = startMcpServer(env);
+
+  try {
+    await server.call("initialize", { protocolVersion: "2025-03-26" });
+
+    // Occupy the single slot with an async write turn that edits the repo.
+    const occupying = readPayload(
+      await server.call("tools/call", {
+        name: "dsh_run",
+        arguments: {
+          prompt: "HOLD_SLOT",
+          cwd: repoDir,
+          permissionPolicy: "allow_all",
+          allowedPaths: ["src/"],
+        },
+      })
+    );
+    assert.match(occupying.jobId, /^job-/);
+    // Wait until the occupant has actually written its file (it holds the slot).
+    const occupyDeadline = Date.now() + 5_000;
+    while (!fs.existsSync(path.join(repoDir, "other-turn.txt"))) {
+      if (Date.now() > occupyDeadline) {
+        throw new Error("occupying turn never wrote its file");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+
+    // A short-budget sync write turn queues behind the occupant and must
+    // expire there. It must NOT pick up the occupant's `other-turn.txt` edit.
+    const queued = await server.call("tools/call", {
+      name: "dsh_run",
+      arguments: {
+        prompt: "QUEUED_WRITE",
+        cwd: repoDir,
+        permissionPolicy: "allow_all",
+        allowedPaths: ["src/"],
+        async: false,
+        timeoutMs: 500,
+      },
+    });
+    assert.equal(queued.result.isError, true);
+    const text = queued.result.content[0].text;
+    assert.match(text, /timed out/i);
+    assert.doesNotMatch(text, /scopeAudit/, "a queue-expired turn must carry no scopeAudit");
+    assert.doesNotMatch(text, /other-turn\.txt/, "another turn's edits must never be attributed");
+    assert.equal(
+      fs.existsSync(path.join(repoDir, "queued-turn.txt")),
+      false,
+      "the queued turn must never reach the backend"
+    );
+
+    // Release the occupant so the async job settles and the server can close.
+    fs.writeFileSync(path.join(root, "release-slot"), "1", "utf8");
+    const settled = readPayload(
+      await server.call("tools/call", {
+        name: "job_status",
+        arguments: { jobId: occupying.jobId, waitSeconds: 10 },
+      })
+    );
+    assert.equal(settled.status, "completed");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    await server.close();
   }
 });
 

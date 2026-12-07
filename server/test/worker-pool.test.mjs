@@ -51,6 +51,8 @@ const decisions = {};
 let promptId = null;
 const pending = [
   ["mismatchedSession", 9201, { sessionId: "some-other-session", toolCall: { kind: "edit", title: "edit src/ok.js", rawInput: { file_path: "src/ok.js" } } }],
+  ["missingSessionId", 9208, { toolCall: { kind: "edit", title: "edit src/app.js", rawInput: { file_path: "src/app.js" } } }],
+  ["blankSessionId", 9209, { sessionId: "   ", toolCall: { kind: "read", title: "read src/app.js", rawInput: { file_path: "src/app.js" } } }],
   ["noTargetEdit", 9202, { sessionId, toolCall: { kind: "edit", title: "edit_file", rawInput: {} } }],
   ["bashNoTarget", 9203, { sessionId, toolCall: { kind: "execute", title: "bash", rawInput: { command: "npm test" } } }],
   ["envRead", 9204, { sessionId, toolCall: { kind: "read", title: "read .env", rawInput: { file_path: ".env" } } }],
@@ -1258,7 +1260,8 @@ test("WorkerPool.runPrompt reports queueWaitMs and fails fast when deadlineAt ex
     assert.equal(Number.isFinite(immediate.queueWaitSeen), true);
 
     // Occupy the only slot, then queue a second turn behind it with an
-    // already-expired admission deadline. It must never reach the backend.
+    // already-expired admission deadline. The waiter must leave the queue and
+    // reject on its own timer, BEFORE the occupying turn releases the slot.
     const occupant = pool.runPrompt({ prompt: "OCCUPY" });
     await firstStarted;
     const deadlineAt = Date.now() - 1;
@@ -1266,20 +1269,27 @@ test("WorkerPool.runPrompt reports queueWaitMs and fails fast when deadlineAt ex
       { prompt: "NEVER_DISPATCH" },
       { deadlineAt }
     );
-    // Let the waiter register before freeing the slot.
+    // Let the waiter register before the deadline timer can observe it.
     await delay(0);
     assert.equal(pool.getPoolStats().queuedWaiters, 1);
-    finishFirst();
-    await occupant;
-
+    let occupantFinished = false;
+    occupant.then(() => {
+      occupantFinished = true;
+    });
     await assert.rejects(
       () => queued,
       (err) => {
-        assert.match(err.message, /timed out while queued after \d+ms/);
+        assert.match(err.message, /timed out while queued/);
         assert.equal(err.timedOut, true);
+        assert.ok(Number.isFinite(err.queueWaitMs) && err.queueWaitMs >= 0);
         return true;
       }
     );
+    assert.equal(occupantFinished, false, "queued waiter must not wait for the occupying turn");
+    assert.equal(pool.getPoolStats().queuedWaiters, 0, "expired waiter must leave the queue at once");
+    finishFirst();
+    await occupant;
+
     assert.equal(backendCalls, 2, "the expired queued turn must never invoke the backend");
     assert.equal(pool.getPoolStats().busyWorkers, 0, "the slot must be released after the timeout");
     assert.equal(pool.getPoolStats().queuedWaiters, 0);
@@ -1293,6 +1303,80 @@ test("WorkerPool.runPrompt reports queueWaitMs and fails fast when deadlineAt ex
     assert.equal(backendCalls, 3);
   } finally {
     finishFirst?.();
+    pool.dispose();
+  }
+});
+
+test("WorkerPool.acquireSlot enforces deadlineAt while queued without an abort signal", async () => {
+  let backendCalls = 0;
+  let releaseOccupant;
+  const occupantGate = new Promise((resolve) => {
+    releaseOccupant = resolve;
+  });
+  let markOccupantStarted;
+  const occupantStarted = new Promise((resolve) => {
+    markOccupantStarted = resolve;
+  });
+  const pool = new WorkerPool({
+    workerPrefix: "queue-deadline",
+    maxConcurrency: 1,
+    idleTimeoutMs: 10_000,
+    boundSessionIdleTimeoutMs: 20_000,
+    log: () => {},
+    createClient: () => ({
+      isRunning: () => true,
+      dispose: () => {},
+      closeSession: async () => ({ closed: true }),
+      runPrompt: async (args) => {
+        backendCalls += 1;
+        if (args.prompt === "HOLD_SLOT") {
+          markOccupantStarted();
+          await occupantGate;
+        }
+        return { backend: "stub", sessionId: `s-${args.prompt}` };
+      },
+    }),
+  });
+
+  try {
+    const occupant = pool.runPrompt({ prompt: "HOLD_SLOT" });
+    await occupantStarted;
+
+    // No abort signal at all: only the admission deadline may unblock this
+    // waiter, and it must do so well before the occupying turn finishes.
+    const queuedStartedAt = Date.now();
+    const queued = pool.runPrompt(
+      { prompt: "QUEUED_DEADLINE" },
+      { deadlineAt: Date.now() + 200 }
+    );
+    await delay(20);
+    assert.equal(pool.getPoolStats().queuedWaiters, 1);
+    assert.equal(pool.getPoolStats().busyWorkers, 1);
+
+    await assert.rejects(
+      () => queued,
+      (err) => {
+        assert.match(err.message, /timed out while queued/);
+        assert.equal(err.timedOut, true);
+        assert.ok(
+          Number.isFinite(err.queueWaitMs) && err.queueWaitMs >= 150 && err.queueWaitMs < 1_500,
+          `queueWaitMs should reflect the real queue time, got ${err.queueWaitMs}`
+        );
+        return true;
+      }
+    );
+    const queuedElapsed = Date.now() - queuedStartedAt;
+    assert.ok(queuedElapsed < 1_500, `deadline must expire promptly, took ${queuedElapsed}ms`);
+    assert.equal(pool.getPoolStats().queuedWaiters, 0, "expired waiter must be removed immediately");
+    assert.equal(pool.getPoolStats().busyWorkers, 1, "the occupying turn must still be running");
+    assert.equal(backendCalls, 1, "the queued turn must never reach the backend");
+
+    // The occupant is untouched and finishes normally once released.
+    releaseOccupant();
+    await occupant;
+    assert.equal(pool.getPoolStats().busyWorkers, 0);
+  } finally {
+    releaseOccupant?.();
     pool.dispose();
   }
 });
@@ -1324,16 +1408,20 @@ test("DSH session/request_permission binds sessionId, denies unknown-target muta
       while (Date.now() < deadline) {
         if (fs.existsSync(resultFile)) {
           decisions = JSON.parse(fs.readFileSync(resultFile, "utf8"));
-          if (Object.keys(decisions).length >= 7) break;
+          if (Object.keys(decisions).length >= 9) break;
         }
         await delay(20);
       }
       assert.ok(decisions, "the client must answer every permission request");
-      assert.equal(Object.keys(decisions).length, 7);
+      assert.equal(Object.keys(decisions).length, 9);
 
-      // 1. A permission request for a different session is denied outright.
+      // 1. A permission request for a different session is denied outright, and
+      //    so is one with a missing or blank sessionId: the binding must be
+      //    exact, never "unscoped" when the field is absent (ACP spec parity).
       assert.equal(decisions.mismatchedSession.outcome.outcome, "selected");
       assert.equal(decisions.mismatchedSession.outcome.optionId, "deny-1");
+      assert.equal(decisions.missingSessionId.outcome.optionId, "deny-1");
+      assert.equal(decisions.blankSessionId.outcome.optionId, "deny-1");
 
       // 2. Recognized mutating tools with no extractable target path are
       //    denied under explicit scope, regardless of kind or title spelling.
@@ -1364,7 +1452,12 @@ test("DSH session/request_permission binds sessionId, denies unknown-target muta
         "unknown-target mutation denial must be recorded"
       );
       assert.ok(deniedTitles.includes("read .env"), "sensitive read denial must be recorded");
-      assert.equal(result.deniedActions.length, 5);
+      assert.equal(
+        result.deniedActions.filter((entry) => /sessionId does not match/.test(entry.reason)).length,
+        3,
+        "mismatched, missing, and blank sessionId denials must be recorded"
+      );
+      assert.equal(result.deniedActions.length, 7);
     } finally {
       pool.dispose();
     }
@@ -1396,7 +1489,7 @@ test("DSH read_only turns deny sensitive .env reads under the default scope prot
       while (Date.now() < deadline) {
         if (fs.existsSync(resultFile)) {
           decisions = JSON.parse(fs.readFileSync(resultFile, "utf8"));
-          if (Object.keys(decisions).length >= 7) break;
+          if (Object.keys(decisions).length >= 9) break;
         }
         await delay(20);
       }
@@ -1406,6 +1499,10 @@ test("DSH read_only turns deny sensitive .env reads under the default scope prot
       // read_only policy denies every mutating request before scope checks.
       assert.equal(decisions.noTargetEdit.outcome.optionId, "deny-1");
       assert.equal(decisions.srcEdit.outcome.optionId, "deny-1");
+      // Session binding is checked before the permission policy: a missing or
+      // blank sessionId is denied even for an otherwise-allowed read.
+      assert.equal(decisions.missingSessionId.outcome.optionId, "deny-1");
+      assert.equal(decisions.blankSessionId.outcome.optionId, "deny-1");
     } finally {
       pool.dispose();
     }
@@ -1502,6 +1599,78 @@ rl.on("line", (line) => {
       false,
       "a deadline exhausted during session setup must not dispatch session/prompt"
     );
+  } finally {
+    pool.dispose();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("DSH cold ensureStarted is bounded by deadlineAt and signal and releases the slot immediately", async () => {
+  const tmp = makeTempDir("trihelm-p0-dsh-stalled-init-");
+  // The mock acknowledges nothing: `initialize` is left pending forever, so a
+  // cold worker can only be unblocked by the caller's deadline or abort signal.
+  const mockDsh = path.join(tmp, "stalled-init-dsh.mjs");
+  fs.writeFileSync(
+    mockDsh,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", () => {});
+setInterval(() => {}, 60_000);
+`,
+    "utf8"
+  );
+  fs.chmodSync(mockDsh, 0o755);
+
+  const pool = createDshPoolForTest(mockDsh, tmp, {
+    maxConcurrency: 1,
+    cancelGraceMs: 50,
+    killGraceMs: 200,
+  });
+  try {
+    // 1. A short admission deadline must reject promptly (far below the 30s
+    //    handshake ceiling) instead of awaiting the wedged initialize.
+    const startedAt = Date.now();
+    await assert.rejects(
+      () =>
+        pool.runPrompt(
+          { prompt: "STALLED_INIT_DEADLINE", cwd: tmp, timeoutMs: 10_000 },
+          { deadlineAt: Date.now() + 300 }
+        ),
+      (err) => {
+        assert.match(err.message, /timed out/i);
+        return true;
+      }
+    );
+    const elapsed = Date.now() - startedAt;
+    assert.ok(elapsed < 2_500, `stalled initialize must be deadline-bounded, took ${elapsed}ms`);
+    assert.equal(pool.getPoolStats().busyWorkers, 0, "slot must be released after deadline expiry");
+    assert.equal(pool.getPoolStats().queuedWaiters, 0);
+
+    // 2. An abort signal during a cold start must reject with AbortError just
+    //    as promptly and likewise free the slot for the next turn.
+    const controller = new AbortController();
+    const pending = pool.runPrompt(
+      { prompt: "STALLED_INIT_ABORT", cwd: tmp, timeoutMs: 10_000 },
+      { signal: controller.signal }
+    );
+    await delay(150);
+    assert.equal(pool.getPoolStats().busyWorkers, 1);
+    controller.abort();
+    const abortStartedAt = Date.now();
+    await assert.rejects(
+      () => pending,
+      (err) => {
+        assert.equal(err.name, "AbortError");
+        return true;
+      }
+    );
+    assert.ok(Date.now() - abortStartedAt < 2_000, "abort must unblock a stalled initialize promptly");
+    assert.equal(pool.getPoolStats().busyWorkers, 0, "slot must be released after abort");
+    assert.equal(pool.getPoolStats().queuedWaiters, 0);
+
+    // 3. The disposed uninitialized child must not linger as a running worker.
+    assert.equal(pool.getPoolStats().runningWorkers, 0);
   } finally {
     pool.dispose();
     fs.rmSync(tmp, { recursive: true, force: true });
