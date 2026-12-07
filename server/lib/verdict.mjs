@@ -603,6 +603,27 @@ export function validateVerdictObject(obj, options = {}) {
         warning: `Malformed findings[${i}]: \`fix\` must be a non-empty string.`,
       };
     }
+    // Supplied evidence fields are type-checked here so a numeric confidence or
+    // object trigger_path can never slip through as an ACCEPTED verdict.
+    // Omitting them stays valid for legacy verdicts; auditVerdictEvidence keeps
+    // emitting the missing-field warnings for those.
+    if (finding.confidence !== undefined) {
+      if (
+        typeof finding.confidence !== "string" ||
+        !/^(high|medium|low)$/i.test(finding.confidence.trim())
+      ) {
+        return {
+          ok: false,
+          warning: `Malformed findings[${i}]: \`confidence\` must be one of high, medium, low.`,
+        };
+      }
+    }
+    if (finding.trigger_path !== undefined && typeof finding.trigger_path !== "string") {
+      return {
+        ok: false,
+        warning: `Malformed findings[${i}]: \`trigger_path\` must be a string.`,
+      };
+    }
   }
 
   for (let i = 0; i < obj.unverified.length; i += 1) {

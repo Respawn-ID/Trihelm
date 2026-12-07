@@ -1693,6 +1693,104 @@ export class DagExecutor {
   }
 
   /**
+   * Short-lived cross-process mutex guarding stale-lease reclamation. Two
+   * contenders that both observe the same dead-owner `lockPath` must not both
+   * pass the identity check and unlink each other's freshly published live
+   * lock, so inspection + unlink + re-publish happens only under
+   * `${lockPath}.reclaim`. A stale reclaim file (dead PID, or unreadable for
+   * longer than the grace window) is cleaned up; a live one fails fast.
+   */
+  _acquireReclaimLock(reclaimPath, payload, dagId) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      let fd = null;
+      let created = false;
+      let writeError = null;
+      try {
+        fd = fs.openSync(reclaimPath, "wx", 0o600);
+        created = true;
+        fs.writeSync(fd, payload);
+        try {
+          fs.fsyncSync(fd);
+        } catch {
+          // fsync is best-effort on exotic filesystems.
+        }
+        return true;
+      } catch (err) {
+        if (err?.code !== "EEXIST") writeError = err;
+      } finally {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {}
+        }
+      }
+      if (writeError) {
+        if (created) {
+          try {
+            fs.unlinkSync(reclaimPath);
+          } catch {}
+        }
+        throw new Error(`DAG ${dagId} is already running`);
+      }
+
+      let stat = null;
+      try {
+        stat = fs.statSync(reclaimPath);
+      } catch (err) {
+        if (err?.code === "ENOENT") continue;
+        throw new Error(`DAG ${dagId} is already running`);
+      }
+      const owner = this._readLockOwner(reclaimPath);
+      const ownerPid = owner ? Number(owner.pid) : NaN;
+      const ownerUsable = Number.isInteger(ownerPid) && ownerPid > 0;
+      if (ownerUsable && this._isProcessAlive(ownerPid)) {
+        throw new Error(`DAG ${dagId} is already running`);
+      }
+      if (!ownerUsable) {
+        const age = Date.now() - stat.mtimeMs;
+        if (!Number.isFinite(age) || age < LOCK_UNREADABLE_GRACE_MS) {
+          throw new Error(`DAG ${dagId} is already running`);
+        }
+      }
+
+      // Re-read and compare identity before unlinking so a reclaim lock
+      // replaced by a live owner between the read and the unlink survives.
+      let currentStat = null;
+      try {
+        currentStat = fs.statSync(reclaimPath);
+      } catch (err) {
+        if (err?.code === "ENOENT") continue;
+        throw new Error(`DAG ${dagId} is already running`);
+      }
+      const currentOwner = this._readLockOwner(reclaimPath);
+      const sameInode =
+        stat && currentStat.ino === stat.ino && currentStat.dev === stat.dev;
+      const sameOwner =
+        String(currentOwner?.pid ?? "") === String(owner?.pid ?? "") &&
+        String(currentOwner?.token ?? "") === String(owner?.token ?? "");
+      if (!sameInode || !sameOwner) continue;
+      try {
+        fs.unlinkSync(reclaimPath);
+      } catch {
+        // Another contender already cleaned it up; retry acquisition.
+      }
+    }
+    throw new Error(`DAG ${dagId} is already running`);
+  }
+
+  _releaseReclaimLock(reclaimPath, token) {
+    const current = this._readLockOwner(reclaimPath);
+    if (!current) return;
+    if (Number(current.pid) !== process.pid) return;
+    if (token && current.token !== token) return;
+    try {
+      fs.unlinkSync(reclaimPath);
+    } catch {
+      // Already removed by cleanup.
+    }
+  }
+
+  /**
    * Cross-process exclusive lease backed by an OS lockfile. The in-memory
    * `activeDags`/`activeOwner` guard remains authoritative inside one process;
    * the atomically published file extends that guarantee across separate
@@ -1812,32 +1910,58 @@ export class DagExecutor {
       }
 
       // Stale: confirmed-dead PID, or an old unreadable/malformed record.
-      // Re-read and compare inode + owner identity before unlinking so a lock
-      // replaced by a live owner between the first read and the unlink is
-      // never deleted.
-      let currentStat = null;
+      // Reclaiming is serialized across processes: only the holder of
+      // `${lockPath}.reclaim` may re-check lockPath, unlink a confirmed-stale
+      // lock, and immediately publish its own temp file. Without this, two
+      // contenders both pass the identity check and the slower one unlinks the
+      // winner's fresh live lock.
+      const reclaimPath = `${lockPath}.reclaim`;
+      const reclaimToken = crypto.randomBytes(8).toString("hex");
+      this._acquireReclaimLock(
+        reclaimPath,
+        JSON.stringify({
+          pid: process.pid,
+          dagId,
+          token: reclaimToken,
+          acquiredAt: this._isoNow(),
+        }),
+        dagId
+      );
       try {
-        currentStat = fs.statSync(lockPath);
-      } catch (err) {
-        if (err?.code === "ENOENT") continue;
-        throw new Error(`DAG ${dagId} is already running`);
-      }
-      const currentOwner = this._readLockOwner(lockPath);
-      const currentPid = currentOwner ? Number(currentOwner.pid) : NaN;
-      if (Number.isInteger(currentPid) && currentPid > 0 && this._isProcessAlive(currentPid)) {
-        throw new Error(`DAG ${dagId} is already running`);
-      }
-      const sameInode =
-        stat && currentStat.ino === stat.ino && currentStat.dev === stat.dev;
-      const sameOwner =
-        String(currentOwner?.pid ?? "") === String(owner?.pid ?? "") &&
-        String(currentOwner?.token ?? "") === String(owner?.token ?? "");
-      if (!sameInode || !sameOwner) continue;
-      try {
-        fs.unlinkSync(lockPath);
-      } catch {
-        // Another contender already removed it; the next publish attempt will
-        // either win or observe a fresh owner.
+        let currentStat = null;
+        try {
+          currentStat = fs.statSync(lockPath);
+        } catch (err) {
+          if (err?.code !== "ENOENT") {
+            throw new Error(`DAG ${dagId} is already running`);
+          }
+        }
+        if (currentStat) {
+          const currentOwner = this._readLockOwner(lockPath);
+          const currentPid = currentOwner ? Number(currentOwner.pid) : NaN;
+          const currentUsable = Number.isInteger(currentPid) && currentPid > 0;
+          if (currentUsable && this._isProcessAlive(currentPid)) {
+            throw new Error(`DAG ${dagId} is already running`);
+          }
+          if (!currentUsable) {
+            const age = Date.now() - currentStat.mtimeMs;
+            if (!Number.isFinite(age) || age < LOCK_UNREADABLE_GRACE_MS) {
+              throw new Error(`DAG ${dagId} is already running`);
+            }
+          }
+          try {
+            fs.unlinkSync(lockPath);
+          } catch (err) {
+            if (err?.code !== "ENOENT") {
+              throw new Error(`DAG ${dagId} is already running`);
+            }
+          }
+        }
+        // Publish while still holding the reclaim lock so no contender can
+        // observe the gap between the unlink and the new live lock.
+        if (publish().ok) return { lockPath, token };
+      } finally {
+        this._releaseReclaimLock(reclaimPath, reclaimToken);
       }
     }
     throw new Error(`DAG ${dagId} is already running`);
@@ -3252,6 +3376,10 @@ export class DagExecutor {
 
     const diffStat = raw.diffStat ?? raw.scopeAudit?.diffStat;
     const auditViolations = raw.scopeAudit?.violations;
+    const scopeAudit =
+      raw.scopeAudit && typeof raw.scopeAudit === "object" && !Array.isArray(raw.scopeAudit)
+        ? raw.scopeAudit
+        : undefined;
     const scopeViolationsRaw =
       Array.isArray(auditViolations) && auditViolations.length > 0
         ? auditViolations
@@ -3280,6 +3408,7 @@ export class DagExecutor {
       ...(typeof raw.worktreePath === "string" ? { worktreePath: raw.worktreePath } : {}),
       ...(typeof raw.branch === "string" ? { branch: raw.branch } : {}),
       ...(diffStat !== undefined ? { diffStat } : {}),
+      ...(scopeAudit ? { scopeAudit } : {}),
       ...(Array.isArray(scopeViolations) ? { scopeViolations: [...scopeViolations] } : {}),
       ...(verdict ? { verdict } : {}),
       ...(findings ? { findings } : {}),
@@ -3305,6 +3434,38 @@ export class DagExecutor {
     for (const [key, value] of Object.entries(normalized)) {
       if (value !== undefined) nodeState[key] = value;
     }
+  }
+
+  /**
+   * Extracts partial `scopeAudit` evidence from a thrown/aborted backend error
+   * so failed and cancelled nodes keep the audit the backend already produced
+   * (runCodex/runPooledBackend attach it before surfacing the failure).
+   */
+  _scopeAuditFields(err) {
+    const audit =
+      err?.scopeAudit && typeof err.scopeAudit === "object" && !Array.isArray(err.scopeAudit)
+        ? err.scopeAudit
+        : undefined;
+    const violations = audit ? audit.violations ?? err?.scopeViolations : err?.scopeViolations;
+    if (!audit && violations === undefined) return null;
+    const fields = {};
+    if (audit) fields.scopeAudit = audit;
+    if (violations !== undefined && violations !== null) {
+      fields.scopeViolations = Array.isArray(violations)
+        ? violations.slice(0, 40)
+        : violations;
+      const count = Array.isArray(violations)
+        ? violations.length
+        : typeof violations === "string"
+          ? violations.trim()
+            ? 1
+            : 0
+          : typeof violations === "object"
+            ? Object.keys(violations).length
+            : 0;
+      if (count > 0) fields.scopeViolationCount = count;
+    }
+    return Object.keys(fields).length > 0 ? fields : null;
   }
 
   _finishTiming(nodeState) {
@@ -3461,8 +3622,19 @@ export class DagExecutor {
     return settled && activeInvocations.size === 0;
   }
 
-  async _invokeWithAbort(invoke, signal, activeInvocations = null) {
+  async _invokeWithAbort(invoke, signal, activeInvocations = null, onLateError = null) {
     const promise = Promise.resolve().then(invoke);
+    // An aborted invocation may still reject later with partial diagnostics
+    // (for example `err.scopeAudit`); forward those to the node so the terminal
+    // checkpoint written after bounded cleanup keeps them.
+    const captureLateError = (err) => {
+      if (typeof onLateError !== "function") return;
+      try {
+        onLateError(err);
+      } catch {
+        // Diagnostics must never break cancellation.
+      }
+    };
     if (activeInvocations) {
       activeInvocations.add(promise);
       const remove = () => activeInvocations.delete(promise);
@@ -3470,7 +3642,7 @@ export class DagExecutor {
     }
     if (!signal) return promise;
     if (signal.aborted) {
-      promise.catch(() => {});
+      promise.catch(captureLateError);
       return { __dagAborted: true };
     }
     return new Promise((resolve, reject) => {
@@ -3478,7 +3650,7 @@ export class DagExecutor {
       const onAbort = () => {
         if (done) return;
         done = true;
-        promise.catch(() => {});
+        promise.catch(captureLateError);
         resolve({ __dagAborted: true });
       };
       signal.addEventListener("abort", onAbort, { once: true });
@@ -3589,9 +3761,15 @@ export class DagExecutor {
               isAsync,
             }),
           signal,
-          activeInvocations
+          activeInvocations,
+          (lateError) => {
+            const lateAudit = this._scopeAuditFields(lateError);
+            if (lateAudit) this._applyNormalized(nodeState, lateAudit);
+          }
         );
       } catch (err) {
+        const auditFields = this._scopeAuditFields(err);
+        if (auditFields) this._applyNormalized(nodeState, auditFields);
         if (signal?.aborted || isAbortError(err, signal)) {
           this._cancelNode(state, nodeSpec, nodeState, "DAG execution cancelled.");
           return;
@@ -3687,6 +3865,8 @@ export class DagExecutor {
             : typeof rawResult?.parseWarning === "string"
               ? rawResult.parseWarning
               : undefined;
+        let consistencyWarning;
+        let evidenceWarnings;
         // Defense in depth: a caller that injects a parsedVerdict directly must
         // still pass the same strict nested-item validation as the parser.
         if (parsedVerdict && parseWarning === undefined) {
@@ -3694,7 +3874,38 @@ export class DagExecutor {
           if (!validation.ok) {
             parseWarning = `Malformed parsed verdict: ${validation.warning}`;
             parsedVerdict = undefined;
+          } else {
+            // validateVerdictObject downgrades an ACCEPTED verdict carrying
+            // critical/high findings to REJECTED. The gate must honor the
+            // validated verdict, not the original object, or the downgrade is
+            // silently discarded and downstream nodes run on bad work.
+            if (validation.verdict && typeof validation.verdict === "object") {
+              parsedVerdict = validation.verdict;
+            }
+            if (typeof validation.consistencyWarning === "string") {
+              consistencyWarning = validation.consistencyWarning;
+            }
+            if (Array.isArray(validation.evidenceWarnings)) {
+              evidenceWarnings = validation.evidenceWarnings
+                .slice(0, 20)
+                .map((warning) => truncateText(String(warning), 500));
+            }
           }
+        }
+        // Persist the validated verdict and its diagnostics so a downgraded
+        // rejection is visible in the DAG result/checkpoint.
+        if (parsedVerdict?.verdict) normalized.verdict = parsedVerdict.verdict;
+        if (consistencyWarning) {
+          normalized.verdictConsistencyWarning = truncateText(consistencyWarning, 1000);
+        }
+        if (evidenceWarnings && evidenceWarnings.length > 0) {
+          const merged = Array.isArray(normalized.verdictEvidenceWarnings)
+            ? [...normalized.verdictEvidenceWarnings]
+            : [];
+          for (const warning of evidenceWarnings) {
+            if (!merged.includes(warning)) merged.push(warning);
+          }
+          normalized.verdictEvidenceWarnings = merged.slice(0, 20);
         }
         if (parsedVerdict?.verdict !== "ACCEPTED" || parseWarning !== undefined) {
           const rejected = parsedVerdict?.verdict === "REJECTED";
@@ -3724,6 +3935,8 @@ export class DagExecutor {
         }
       }
       if (failure?.error) {
+        const failureAudit = this._scopeAuditFields(failure.error);
+        if (failureAudit) this._applyNormalized(nodeState, failureAudit);
         const info =
           failure.info && typeof failure.info === "object"
             ? failure.info
@@ -3781,6 +3994,8 @@ export class DagExecutor {
     if (state.__finalized) return;
     const nodeState = state.nodes[nodeSpec.id];
     if (!nodeState) return;
+    const auditFields = this._scopeAuditFields(err);
+    if (auditFields) this._applyNormalized(nodeState, auditFields);
     if (isAbortError(err, undefined)) {
       this._cancelNode(state, nodeSpec, nodeState, "DAG execution cancelled.");
       return;
@@ -3818,6 +4033,12 @@ export class DagExecutor {
       view.scopeViolations = Array.isArray(nodeState.scopeViolations)
         ? [...nodeState.scopeViolations]
         : nodeState.scopeViolations;
+    }
+    if (nodeState.scopeViolationCount !== undefined) {
+      view.scopeViolationCount = nodeState.scopeViolationCount;
+    }
+    if (nodeState.scopeAudit !== undefined) {
+      view.scopeAudit = nodeState.scopeAudit;
     }
     if (nodeState.verdict !== undefined) view.verdict = nodeState.verdict;
     if (nodeState.verdictEvidenceWarnings !== undefined) {

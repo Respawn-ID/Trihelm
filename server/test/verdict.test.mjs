@@ -276,6 +276,53 @@ test("validateVerdictObject rejects malformed nested items even for ACCEPTED ver
   }
 });
 
+test("validateVerdictObject rejects non-string confidence and trigger_path types", () => {
+  const base = {
+    verdict: "ACCEPTED",
+    summary: "All checks passed",
+    commands_run: [],
+    unverified: [],
+  };
+
+  const numericConfidence = validateVerdictObject({
+    ...base,
+    findings: [finding({ confidence: 123 })],
+  });
+  assert.equal(numericConfidence.ok, false);
+  assert.match(numericConfidence.warning, /Malformed findings\[0\].*confidence/);
+
+  const bogusConfidence = validateVerdictObject({
+    ...base,
+    findings: [finding({ confidence: "certain" })],
+  });
+  assert.equal(bogusConfidence.ok, false);
+  assert.match(bogusConfidence.warning, /Malformed findings\[0\].*confidence/);
+
+  const objectTriggerPath = validateVerdictObject({
+    ...base,
+    findings: [finding({ trigger_path: {} })],
+  });
+  assert.equal(objectTriggerPath.ok, false);
+  assert.match(objectTriggerPath.warning, /Malformed findings\[0\].*trigger_path/);
+
+  // Legacy verdicts that omit both fields stay structurally valid; the
+  // evidence audit keeps emitting the missing-field warnings separately.
+  const legacy = validateVerdictObject({
+    ...base,
+    findings: [finding({ severity: "low", confidence: undefined, trigger_path: undefined })],
+  });
+  assert.equal(legacy.ok, true);
+  assert.equal(legacy.verdict.verdict, "ACCEPTED");
+
+  const legacyParsed = parseVerdictResponse(
+    JSON.stringify({
+      ...base,
+      findings: [finding({ severity: "low", confidence: undefined, trigger_path: undefined })],
+    })
+  );
+  assert.equal(legacyParsed.ok, true);
+});
+
 test("VERDICT_OUTPUT_SCHEMA exposes confidence/trigger_path and stays strict-schema valid", () => {
   const itemSchema = VERDICT_OUTPUT_SCHEMA.properties.findings.items;
   assert.equal(itemSchema.additionalProperties, false);
@@ -696,29 +743,38 @@ test("strictEvidence requires confidence and trigger_path on blocking findings",
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
-test("invalid confidence values always warn, even outside strict mode", () => {
+test("invalid confidence values are rejected structurally and still warned by the evidence audit", () => {
   const { root, repoDir } = makeTempRepo();
   try {
+    // The structural validator now rejects a supplied-but-invalid confidence
+    // instead of letting it through as ACCEPTED.
     const invalidString = parseVerdict(
       verdictWith([finding({ severity: "low", confidence: "invalid" })]),
       { cwd: repoDir }
     );
-    assert.equal(invalidString.ok, true);
-    assert.match(invalidString.evidenceWarnings.join("\n"), /invalid confidence/i);
+    assert.equal(invalidString.ok, false);
+    assert.match(invalidString.warning, /Malformed findings\[0\].*confidence/);
 
     const invalidNumber = parseVerdict(
       verdictWith([finding({ severity: "low", confidence: 5 })]),
       { cwd: repoDir }
     );
-    assert.equal(invalidNumber.ok, true);
-    assert.match(invalidNumber.evidenceWarnings.join("\n"), /invalid confidence/i);
+    assert.equal(invalidNumber.ok, false);
+    assert.match(invalidNumber.warning, /Malformed findings\[0\].*confidence/);
 
-    // Legacy tolerant callers still see the invalid-value warning.
+    // The evidence audit still warns on invalid values when called directly.
+    const warnings = auditVerdictEvidence(
+      [finding({ severity: "low", confidence: "invalid" })],
+      { cwd: repoDir }
+    );
+    assert.match(warnings.join("\n"), /invalid confidence/i);
+
+    // Legacy tolerant callers also reject the malformed payload.
     const tolerant = parseVerdictResponse(
       JSON.stringify(verdictWith([finding({ severity: "low", confidence: "nope" })]))
     );
-    assert.equal(tolerant.ok, true);
-    assert.match(tolerant.evidenceWarnings.join("\n"), /invalid confidence/i);
+    assert.equal(tolerant.ok, false);
+    assert.match(tolerant.warning, /Malformed findings\[0\].*confidence/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
