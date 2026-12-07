@@ -85,6 +85,7 @@ const DEFAULT_ASYNC_TIMEOUT_MS = 1_800_000; // 30 min for deep reasoning / large
 const MAX_WAIT_SECONDS = 120; // cap long-poll at 2 min
 const MAX_TEXT_CHARS = 120_000;
 const MAX_PERSISTED_JOBS = 50;
+const CANCEL_SETTLE_GRACE_MS = 10_000; // bounded fallback if a wedged runner never settles
 
 function log(...args) {
   process.stderr.write(`[codex-dsh-orchestrator] ${args.join(" ")}\n`);
@@ -114,6 +115,21 @@ function createAbortError(message = "Aborted") {
   const err = new Error(message);
   err.name = "AbortError";
   return err;
+}
+
+/**
+ * Cross-process liveness probe used to decide whether an on-disk `running` /
+ * `cancelling` job still has a live owner. `process.kill(pid, 0)` performs
+ * permission and existence checks without signalling the process.
+ */
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
 }
 
 function applyAcceptanceToPrompt(prompt, acceptance) {
@@ -437,6 +453,12 @@ async function runCodex(args, { signal, onProgress, isAsync = false } = {}) {
         `Codex timed out after ${timeoutMs}ms${isAsync ? "" : " (use async: true for long-running reasoning tasks)"}`
       );
     }
+    if (beforeSnapshot && outErr && typeof outErr === "object") {
+      try {
+        const partialScopeAudit = auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig);
+        if (partialScopeAudit) outErr.scopeAudit = partialScopeAudit;
+      } catch {}
+    }
     if (activeThreadId && outErr && typeof outErr === "object" && !outErr.threadId) {
       outErr.threadId = activeThreadId;
     }
@@ -726,10 +748,21 @@ async function runPooledBackend({
     permissionPolicy,
   };
 
-  const payload = await pool.runPrompt(effectiveArgs, {
-    ...hooks,
-    scopeConfig,
-  });
+  let payload;
+  try {
+    payload = await pool.runPrompt(effectiveArgs, {
+      ...hooks,
+      scopeConfig,
+    });
+  } catch (err) {
+    if (beforeSnapshot && err && typeof err === "object") {
+      try {
+        const partialScopeAudit = auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig);
+        if (partialScopeAudit) err.scopeAudit = partialScopeAudit;
+      } catch {}
+    }
+    throw err;
+  }
 
   const rawResponse =
     backend === "zcode" ? payload.response || "" : payload.response;
@@ -969,7 +1002,7 @@ function recommendDagPool({ taskType = "general", preference = "balanced", cwd }
 
 function createDagWorktree({ repoCwd, name, symlinkDirs, copyEnv }, ctx = {}) {
   return worktreeCreateAsync(
-    { repoCwd, name, symlinkDirs, copyEnv },
+    { repoCwd, name, symlinkDirs, copyEnv: Boolean(copyEnv) },
     { signal: ctx?.signal, timeoutMs: ctx?.timeoutMs }
   );
 }
@@ -1250,11 +1283,13 @@ class JobManager {
       updatedAt: job.updatedAt,
       finishedAt: job.finishedAt,
       timeoutMs: job.timeoutMs,
+      deadlineAt: job.deadlineAt || null,
       meta: job.meta,
       progress: job.progress,
       result: job.result,
       error: job.error,
       errorInfo: job.errorInfo || null,
+      scopeAudit: job.scopeAudit || null,
     };
   }
 
@@ -1292,10 +1327,21 @@ class JobManager {
         .map((f) => {
           const full = path.join(this.jobsDir, f);
           const stat = fs.statSync(full);
-          return { full, mtimeMs: stat.mtimeMs };
+          let active = false;
+          try {
+            const data = JSON.parse(fs.readFileSync(full, "utf8"));
+            active =
+              (data.status === "running" || data.status === "cancelling") &&
+              Boolean(data.pid) &&
+              isPidAlive(data.pid);
+          } catch {}
+          return { full, mtimeMs: stat.mtimeMs, active };
         })
         .sort((a, b) => b.mtimeMs - a.mtimeMs);
-      for (const stale of files.slice(MAX_PERSISTED_JOBS)) {
+      // Never delete a live job: only terminal records (or dead-PID orphans)
+      // beyond the persisted-job cap are eligible for pruning.
+      const terminalFiles = files.filter((entry) => !entry.active);
+      for (const stale of terminalFiles.slice(MAX_PERSISTED_JOBS)) {
         try {
           fs.unlinkSync(stale.full);
         } catch {}
@@ -1309,10 +1355,27 @@ class JobManager {
     if (!fs.existsSync(target)) return null;
     try {
       const data = JSON.parse(fs.readFileSync(target, "utf8"));
-      if (data.status === "running" && data.pid !== process.pid) {
-        data.status = "failed";
-        data.finishedAt = data.finishedAt || Date.now();
-        data.error = "MCP server restarted before this background job completed.";
+      if (
+        (data.status === "running" || data.status === "cancelling") &&
+        data.pid !== process.pid
+      ) {
+        if (!data.pid || !isPidAlive(data.pid)) {
+          data.status = "failed";
+          data.finishedAt = data.finishedAt || Date.now();
+          data.updatedAt = data.finishedAt;
+          data.error = "MCP server process exited before this background job completed.";
+          data.errorInfo =
+            data.errorInfo || {
+              errorKind: "mcp_server_exited",
+              backend: "orchestrator",
+              retryable: false,
+              reportBeforeFallback: true,
+            };
+        } else {
+          // A different live MCP server owns this job. Preserve its real state
+          // instead of failing a perfectly healthy background turn.
+          data.foreignOwner = true;
+        }
       }
       return data;
     } catch {
@@ -1344,6 +1407,7 @@ class JobManager {
     const timeoutMs = resolveTimeoutMs(args, true);
     const controller = new AbortController();
     const now = Date.now();
+    const deadlineAt = now + timeoutMs;
 
     const job = {
       jobId,
@@ -1353,6 +1417,9 @@ class JobManager {
       updatedAt: now,
       finishedAt: null,
       timeoutMs,
+      deadlineAt,
+      timedOut: false,
+      cancelRequested: false,
       meta: {
         cwd: args?.cwd || process.cwd(),
         taskId: args?.taskId || null,
@@ -1367,10 +1434,12 @@ class JobManager {
       result: null,
       error: null,
       errorInfo: null,
+      scopeAudit: null,
       controller,
       waiters: [],
       progressSubscribers: new Set(),
       lastPersistMs: 0,
+      cancelSettleTimer: null,
     };
 
     this.jobs.set(jobId, job);
@@ -1387,39 +1456,65 @@ class JobManager {
       }
     };
 
+    // Single admission deadline for the whole job. The runner may also enforce
+    // its own backend timeout, but this timer guarantees the job is aborted
+    // even if a runner forgets to arm one.
+    const admissionTimer = setTimeout(() => {
+      if (job.status !== "running") return;
+      job.timedOut = true;
+      job.updatedAt = Date.now();
+      const timeoutErr = new Error(`${tool} timed out after ${timeoutMs}ms`);
+      timeoutErr.timedOut = true;
+      try {
+        controller.abort(timeoutErr);
+      } catch {}
+    }, timeoutMs);
+    admissionTimer.unref?.();
+
+    const clearCancelSettleTimer = () => {
+      if (job.cancelSettleTimer) {
+        clearTimeout(job.cancelSettleTimer);
+        job.cancelSettleTimer = null;
+      }
+    };
+
+    const settle = (status, { error = null, errorInfo = null, result = null } = {}) => {
+      if (TERMINAL_STATES.has(job.status)) return false;
+      job.status = status;
+      job.error = error;
+      job.errorInfo = errorInfo;
+      if (result !== null) job.result = result;
+      job.finishedAt = Date.now();
+      job.updatedAt = job.finishedAt;
+      job.progress = { ...(job.progress || {}), stage: status };
+      this.broadcastProgress(job, job.progress);
+      this.persist(job);
+      this.notifyWaiters(job);
+      this.pruneOldJobs();
+      return true;
+    };
+
     Promise.resolve()
-      .then(() => runnerFn({ signal: controller.signal, onProgress, isAsync: true }))
+      .then(() =>
+        runnerFn({ signal: controller.signal, onProgress, isAsync: true, deadlineAt })
+      )
       .then((res) => {
-        if (job.status === "cancelled") return;
-        job.status = "completed";
-        job.finishedAt = Date.now();
-        job.updatedAt = job.finishedAt;
-        job.progress = { ...(job.progress || {}), stage: "completed" };
-        const rec = DAG_JOB_TOOLS.has(tool)
-          ? null
-          : telemetry.recordCall({
-              tool,
-              args,
-              ok: true,
-              durationMs: job.finishedAt - job.startedAt,
-              usage: res?.usage || null,
-              result: res,
-            });
-        job.result = attachTelemetryOutcome(res, rec);
-        this.broadcastProgress(job, job.progress);
-        this.persist(job);
-        this.notifyWaiters(job);
-        this.pruneOldJobs();
-      })
-      .catch((err) => {
-        if (job.status === "cancelled" || err?.name === "AbortError") {
-          job.status = "cancelled";
-          job.error = job.error || "Job cancelled";
-          job.errorInfo = classifyBackendError(err, tool);
-        } else {
-          job.status = "failed";
-          job.error = err?.message || String(err);
-          const errInfo = classifyBackendError(err, tool);
+        if (TERMINAL_STATES.has(job.status)) return;
+        if (job.cancelRequested || job.status === "cancelling") {
+          settle("cancelled", {
+            error: job.error || "Cancelled by orchestrator",
+            errorInfo: classifyBackendError(createAbortError("Cancelled by orchestrator"), tool),
+          });
+          return;
+        }
+        // DAG jobs own their graph-level timeout and return a structured
+        // result after bounded child cleanup; honor that result instead of
+        // overriding it with the admission deadline.
+        if (job.timedOut && !DAG_JOB_TOOLS.has(tool)) {
+          const timeoutMessage = `${tool} timed out after ${timeoutMs}ms`;
+          const timeoutErr = new Error(timeoutMessage);
+          timeoutErr.timedOut = true;
+          const errInfo = classifyBackendError(timeoutErr, tool);
           const rec = DAG_JOB_TOOLS.has(tool)
             ? null
             : telemetry.recordCall({
@@ -1429,14 +1524,72 @@ class JobManager {
                 durationMs: Date.now() - job.startedAt,
                 errorInfo: errInfo,
               });
-          job.errorInfo = rec?.loopStatus ? { ...errInfo, loopWarning: rec.loopStatus } : errInfo;
+          settle("failed", {
+            error: timeoutMessage,
+            errorInfo: rec?.loopStatus ? { ...errInfo, loopWarning: rec.loopStatus } : errInfo,
+          });
+          return;
         }
-        job.finishedAt = Date.now();
-        job.updatedAt = job.finishedAt;
-        this.broadcastProgress(job, { ...(job.progress || {}), stage: job.status });
-        this.persist(job);
-        this.notifyWaiters(job);
-        this.pruneOldJobs();
+        const rec = DAG_JOB_TOOLS.has(tool)
+          ? null
+          : telemetry.recordCall({
+              tool,
+              args,
+              ok: true,
+              durationMs: Date.now() - job.startedAt,
+              usage: res?.usage || null,
+              result: res,
+            });
+        settle("completed", { result: attachTelemetryOutcome(res, rec) });
+      })
+      .catch((err) => {
+        if (TERMINAL_STATES.has(job.status)) return;
+        if (err?.scopeAudit) job.scopeAudit = err.scopeAudit;
+        if (job.timedOut || err?.timedOut) {
+          const timeoutMessage = `${tool} timed out after ${timeoutMs}ms`;
+          const preserve = /timed?\s*out/i.test(err?.message || "");
+          const finalMessage = preserve ? err.message : timeoutMessage;
+          const errInfo = classifyBackendError(finalMessage, tool);
+          const rec = DAG_JOB_TOOLS.has(tool)
+            ? null
+            : telemetry.recordCall({
+                tool,
+                args,
+                ok: false,
+                durationMs: Date.now() - job.startedAt,
+                errorInfo: errInfo,
+              });
+          settle("failed", {
+            error: finalMessage,
+            errorInfo: rec?.loopStatus ? { ...errInfo, loopWarning: rec.loopStatus } : errInfo,
+          });
+          return;
+        }
+        if (job.cancelRequested || job.status === "cancelling" || err?.name === "AbortError") {
+          settle("cancelled", {
+            error: job.error || "Cancelled by orchestrator",
+            errorInfo: classifyBackendError(err, tool),
+          });
+          return;
+        }
+        const errInfo = classifyBackendError(err, tool);
+        const rec = DAG_JOB_TOOLS.has(tool)
+          ? null
+          : telemetry.recordCall({
+              tool,
+              args,
+              ok: false,
+              durationMs: Date.now() - job.startedAt,
+              errorInfo: errInfo,
+            });
+        settle("failed", {
+          error: err?.message || String(err),
+          errorInfo: rec?.loopStatus ? { ...errInfo, loopWarning: rec.loopStatus } : errInfo,
+        });
+      })
+      .finally(() => {
+        clearTimeout(admissionTimer);
+        clearCancelSettleTimer();
       });
 
     return {
@@ -1445,6 +1598,7 @@ class JobManager {
       status: "running",
       startedAt: new Date(now).toISOString(),
       timeoutMs,
+      deadlineAt,
       waitCommand: `node ${JSON.stringify(WAIT_JOB_SCRIPT)} ${jobId}`,
       hint: "For zero-token reactive wakeup, launch `waitCommand` via background run_command (WaitMsBeforeAsync: 500, NotificationTimeoutSeconds: 600); or poll with job_status(jobId, waitSeconds). Cancel anytime with job_cancel(jobId).",
     };
@@ -1462,6 +1616,9 @@ class JobManager {
       finishedAt: data.finishedAt ? new Date(data.finishedAt).toISOString() : null,
       meta: data.meta,
       progress: data.progress,
+      ...(data.deadlineAt ? { deadlineAt: data.deadlineAt } : {}),
+      ...(data.scopeAudit ? { scopeAudit: data.scopeAudit } : {}),
+      ...(data.foreignOwner ? { foreignOwner: true } : {}),
     };
     if (includeResult) {
       if (data.status === "completed") out.result = data.result;
@@ -1527,6 +1684,17 @@ class JobManager {
     if (!job) {
       const disk = this.loadFromDisk(jobId);
       if (!disk) throw new Error(`Unknown jobId: ${jobId}`);
+      if (
+        disk.foreignOwner &&
+        (disk.status === "running" || disk.status === "cancelling")
+      ) {
+        return {
+          jobId,
+          cancelled: false,
+          status: disk.status,
+          reason: `Job is still active in another MCP process (pid=${disk.pid}).`,
+        };
+      }
       return {
         jobId,
         cancelled: false,
@@ -1542,16 +1710,49 @@ class JobManager {
         reason: `Job is already ${job.status}.`,
       };
     }
-    job.status = "cancelled";
+    if (job.status === "cancelling") {
+      return {
+        jobId,
+        cancelled: true,
+        status: "cancelling",
+        reason: "Cancellation already in progress; waiting for runner to settle.",
+      };
+    }
+
+    // Signal cancellation, but keep the job non-terminal until the runner
+    // actually unwinds. This prevents waiters from waking while work is still
+    // mutating files.
+    job.cancelRequested = true;
+    job.status = "cancelling";
     job.error = "Cancelled by orchestrator";
-    job.finishedAt = Date.now();
-    job.updatedAt = job.finishedAt;
+    job.updatedAt = Date.now();
+    this.persist(job);
     try {
       job.controller.abort(createAbortError("Cancelled by orchestrator"));
     } catch {}
-    this.persist(job);
-    this.notifyWaiters(job);
-    return { jobId, cancelled: true, status: "cancelled" };
+
+    if (job.cancelSettleTimer) {
+      clearTimeout(job.cancelSettleTimer);
+    }
+    job.cancelSettleTimer = setTimeout(() => {
+      job.cancelSettleTimer = null;
+      if (job.status !== "cancelling") return;
+      // Safety fallback for a wedged runner that never settles after abort.
+      job.status = "cancelled";
+      job.error = job.error || "Cancelled by orchestrator";
+      job.errorInfo =
+        job.errorInfo || classifyBackendError(createAbortError("Cancelled by orchestrator"), job.tool);
+      job.finishedAt = Date.now();
+      job.updatedAt = job.finishedAt;
+      job.progress = { ...(job.progress || {}), stage: "cancelled" };
+      this.broadcastProgress(job, job.progress);
+      this.persist(job);
+      this.notifyWaiters(job);
+      this.pruneOldJobs();
+    }, CANCEL_SETTLE_GRACE_MS);
+    job.cancelSettleTimer.unref?.();
+
+    return { jobId, cancelled: true, status: "cancelling" };
   }
 
   list({ status, limit = 20 } = {}) {
@@ -1575,9 +1776,9 @@ class JobManager {
       items = items.filter((j) => j.status === status);
     }
     items.sort((a, b) => {
-      const aRun = a.status === "running" ? 1 : 0;
-      const bRun = b.status === "running" ? 1 : 0;
-      if (aRun !== bRun) return bRun - aRun;
+      const aActive = a.status === "running" || a.status === "cancelling" ? 1 : 0;
+      const bActive = b.status === "running" || b.status === "cancelling" ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive;
       return (b.startedAt || 0) - (a.startedAt || 0);
     });
 
@@ -1746,6 +1947,18 @@ function shouldRunAsync(toolName, toolArgs) {
 }
 
 /**
+ * Compact a partial scope audit for error payloads: only surface it when the
+ * failed turn actually changed files or violated the configured scope.
+ */
+function summarizeScopeAudit(scopeAudit) {
+  if (!scopeAudit || typeof scopeAudit !== "object") return null;
+  const changedFiles = Array.isArray(scopeAudit.changedFiles) ? scopeAudit.changedFiles : [];
+  const violations = Array.isArray(scopeAudit.violations) ? scopeAudit.violations : [];
+  if (changedFiles.length === 0 && violations.length === 0) return null;
+  return { changedFiles, violations };
+}
+
+/**
  * Shared dispatch path for the four model backends. Validates first (so bad
  * arguments never consume a cooldown), then either starts a durable async job
  * or executes synchronously with telemetry and loop detection.
@@ -1765,9 +1978,26 @@ async function dispatchBackendTool({
     return jobManager.start(toolName, toolArgs, (hooks) => runner(toolArgs, hooks));
   }
 
+  const syncTimeoutMs = resolveTimeoutMs(toolArgs, false);
+  const deadlineAt = Date.now() + syncTimeoutMs;
+  const controller = new AbortController();
+  const timeoutErr = new Error(`${toolName} timed out after ${syncTimeoutMs}ms`);
+  timeoutErr.timedOut = true;
+  const admissionTimer = setTimeout(() => {
+    try {
+      controller.abort(timeoutErr);
+    } catch {}
+  }, syncTimeoutMs);
+  admissionTimer.unref?.();
+
   const t0 = Date.now();
   try {
-    const payload = await runner(toolArgs, { onProgress });
+    const payload = await runner(toolArgs, {
+      signal: controller.signal,
+      onProgress,
+      isAsync: false,
+      deadlineAt,
+    });
     const rec = telemetry.recordCall({
       tool: toolName,
       args: toolArgs,
@@ -1779,7 +2009,24 @@ async function dispatchBackendTool({
     attachTelemetryOutcome(payload, rec);
     return payload;
   } catch (err) {
-    const errInfo = classifyBackendError(err, toolName);
+    // If the admission deadline fired, surface the timeout rather than a
+    // generic abort produced by a runner reacting to the signal.
+    let outErr = err;
+    const priorScopeAudit =
+      outErr && typeof outErr === "object" ? outErr.scopeAudit : null;
+    const admissionReason = controller.signal.aborted ? controller.signal.reason : null;
+    if (
+      admissionReason?.timedOut &&
+      (!outErr || outErr.name === "AbortError" || !/timed?\s*out/i.test(outErr.message || ""))
+    ) {
+      outErr = admissionReason;
+      if (priorScopeAudit && !outErr.scopeAudit) outErr.scopeAudit = priorScopeAudit;
+    }
+    const errInfo = classifyBackendError(outErr, toolName);
+    const scopeAudit = summarizeScopeAudit(
+      outErr && typeof outErr === "object" ? outErr.scopeAudit : null
+    );
+    if (scopeAudit) errInfo.scopeAudit = scopeAudit;
     const rec = telemetry.recordCall({
       tool: toolName,
       args: toolArgs,
@@ -1788,9 +2035,14 @@ async function dispatchBackendTool({
       errorInfo: errInfo,
     });
     if (rec?.loopStatus) {
-      err.errorInfo = { ...errInfo, loopWarning: rec.loopStatus };
+      errInfo.loopWarning = rec.loopStatus;
     }
-    throw err;
+    if (outErr && typeof outErr === "object") {
+      outErr.errorInfo = errInfo;
+    }
+    throw outErr;
+  } finally {
+    clearTimeout(admissionTimer);
   }
 }
 
@@ -2272,7 +2524,7 @@ const TOOLS = [
         repoCwd: { type: "string", description: "Absolute path inside the main git repository." },
         name: { type: "string", description: "Short descriptive track name, for example api-validation or ui-refactor." },
         baseRef: { type: "string", description: "Git ref to branch from (default HEAD)." },
-        copyEnv: { type: "boolean", description: "Copy non-template environment files from main repo root (default true)." },
+        copyEnv: { type: "boolean", description: "Copy non-template environment files from main repo root (default false)." },
         symlinkDirs: {
           type: "array",
           items: { type: "string" },
@@ -2371,7 +2623,7 @@ const TOOLS = [
       properties: {
         status: {
           type: "string",
-          enum: ["running", "completed", "failed", "cancelled"],
+          enum: ["running", "cancelling", "completed", "failed", "cancelled"],
           description: "Optional status filter.",
         },
         limit: {
@@ -2531,7 +2783,7 @@ async function handleMcpRequest(msg) {
       } else if (name === "zcode_close") {
         payload = await zcodePool.closeSession(toolArgs.sessionId);
       } else if (name === "worktree_create") {
-        payload = worktreeCreate(toolArgs);
+        payload = worktreeCreate({ ...toolArgs, copyEnv: toolArgs?.copyEnv === true });
       } else if (name === "worktree_list") {
         payload = worktreeList(toolArgs);
       } else if (name === "worktree_cleanup") {
@@ -2566,11 +2818,15 @@ async function handleMcpRequest(msg) {
   } catch (err) {
     if (method === "tools/call") {
       const errInfo = classifyBackendError(err, params?.name || "");
+      let text = formatMcpErrorText(errInfo);
+      if (errInfo.scopeAudit) {
+        text += `\n\nscopeAudit: ${JSON.stringify(errInfo.scopeAudit, null, 2)}`;
+      }
       sendResult(id, {
         content: [
           {
             type: "text",
-            text: formatMcpErrorText(errInfo),
+            text,
           },
         ],
         isError: true,
