@@ -552,9 +552,12 @@ export function evaluateZcodePermission(params, turn) {
 
   if (scopeMustApply) {
     const mutatingOrShell = MUTATING_TOOL_NAMES.has(toolKey);
-    if (mutatingOrShell && paths.length === 0) {
+    // Only explicit allowedPaths/forbiddenPaths make pathless shell/mutating
+    // commands (e.g. `java Main`, `npm test`) unverifiable; default `allow_all`
+    // turns with only sensitive-file protection must keep working.
+    if (mutatingOrShell && paths.length === 0 && explicitScope) {
       return denial(
-        `Blocked by scope policy (no_target_paths: ${toolName} is mutating/shell and exposed no determinable target paths under the active workspace restrictions)`
+        `Blocked by scope policy (no_target_paths: ${toolName} is mutating/shell and exposed no determinable target paths under explicit scope restrictions)`
       );
     }
     const denied = denyForScope();

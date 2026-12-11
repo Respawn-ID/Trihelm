@@ -568,6 +568,52 @@ test("ZcodeAppServerPool enforces allowedPaths/forbiddenPaths for allow_all perm
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+test("evaluateZcodePermission allows pathless Bash under default allow_all while keeping sensitive-file protection", () => {
+  const defaultScope = resolveScopeConfig({});
+  const turn = {
+    turnActive: true,
+    sessionId: "sess-default",
+    cwd: "/tmp/zcode-java-project",
+    permissionPolicy: "allow_all",
+    scopeConfig: defaultScope,
+  };
+
+  const javaRun = zcodeProtocol.evaluateZcodePermission(
+    {
+      sessionId: "sess-default",
+      toolName: "Bash",
+      input: { command: "java Main" },
+    },
+    turn
+  );
+  assert.equal(javaRun.allow, true);
+
+  const envWrite = zcodeProtocol.evaluateZcodePermission(
+    {
+      sessionId: "sess-default",
+      toolName: "Write",
+      input: { file_path: ".env" },
+    },
+    turn
+  );
+  assert.equal(envWrite.allow, false);
+  assert.match(envWrite.reason, /scope policy/i);
+
+  const explicitScopeTurn = {
+    ...turn,
+    scopeConfig: resolveScopeConfig({ allowedPaths: ["src/"] }),
+  };
+  const explicitPathless = zcodeProtocol.evaluateZcodePermission(
+    {
+      sessionId: "sess-default",
+      toolName: "Bash",
+      input: { command: "java Main" },
+    },
+    explicitScopeTurn
+  );
+  assert.equal(explicitPathless.allow, false);
+  assert.match(explicitPathless.reason, /no_target_paths/);
+});
 test("ZcodeAppServerPool keeps resumable sessionId/workerId on prompt failure and timeout", async () => {
   const tmpDir = makeTempDir("trihelm-zcode-resume-");
   const pool = createPool(MOCK_ZCODE, tmpDir);
