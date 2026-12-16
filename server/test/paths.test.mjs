@@ -5,6 +5,8 @@ import path from "node:path";
 import test from "node:test";
 
 import {
+  buildRuntimePath,
+  resolveClaudeBin,
   resolveZcodeBin,
   resolveZcodeBuiltinConfig,
   resolveZcodeSpawnSpec,
@@ -228,6 +230,192 @@ test("paths.mjs prefers Windows .cjs/.js/.exe over .cmd during ZCode discovery",
       resolveZcodeBin({ env, platform: "win32", homeDir: path.join(tmp, "home") }),
       path.join(winBin, "zcode.cmd")
     );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("paths.mjs resolves Claude bin via env override, PATH lookup, platform fallbacks, and safe default", () => {
+  const tmp = makeTempDir("trihelm-claude-paths-");
+  try {
+    const binDir = path.join(tmp, "bin");
+    const fakeHome = path.join(tmp, "home");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(fakeHome, { recursive: true });
+    const pathClaude = path.join(binDir, "claude");
+    fs.writeFileSync(pathClaude, "#!/bin/sh\n", { mode: 0o755 });
+
+    // 1. Explicit CLAUDE_BIN wins over everything, even if it does not exist.
+    assert.equal(
+      resolveClaudeBin({
+        env: { CLAUDE_BIN: "  /custom/claude  ", PATH: binDir },
+        platform: "darwin",
+        homeDir: fakeHome,
+      }),
+      "/custom/claude"
+    );
+    assert.equal(
+      resolveClaudeBin({
+        env: { CLAUDE_BIN: "/custom/win-claude.exe", PATH: "" },
+        platform: "win32",
+        homeDir: fakeHome,
+      }),
+      "/custom/win-claude.exe"
+    );
+
+    // 2. PATH lookup wins before any fallback candidates.
+    assert.equal(
+      resolveClaudeBin({ env: { PATH: binDir }, platform: "darwin", homeDir: fakeHome }),
+      pathClaude
+    );
+    assert.equal(
+      resolveClaudeBin({ env: { PATH: binDir }, platform: "linux", homeDir: fakeHome }),
+      pathClaude
+    );
+
+    // 3. Platform fallback candidates (custom existsSync keeps this deterministic
+    // regardless of what is installed on the host machine).
+    const onlyExists = (...allowed) => (p) => allowed.includes(p);
+
+    const homeLocal = path.join(fakeHome, ".local", "bin", "claude");
+    assert.equal(
+      resolveClaudeBin({
+        env: { PATH: "" },
+        platform: "darwin",
+        homeDir: fakeHome,
+        existsSync: onlyExists(homeLocal, "/opt/homebrew/bin/claude"),
+      }),
+      homeLocal
+    );
+
+    const brewClaude = "/opt/homebrew/bin/claude";
+    assert.equal(
+      resolveClaudeBin({
+        env: { PATH: "" },
+        platform: "darwin",
+        homeDir: fakeHome,
+        existsSync: onlyExists(brewClaude, "/usr/local/bin/claude"),
+      }),
+      brewClaude
+    );
+
+    const usrLocalClaude = "/usr/local/bin/claude";
+    assert.equal(
+      resolveClaudeBin({
+        env: { PATH: "" },
+        platform: "linux",
+        homeDir: fakeHome,
+        existsSync: onlyExists(usrLocalClaude),
+      }),
+      usrLocalClaude
+    );
+
+    const claudeLocal = path.join(fakeHome, ".claude", "local", "claude");
+    assert.equal(
+      resolveClaudeBin({
+        env: { PATH: "" },
+        platform: "darwin",
+        homeDir: fakeHome,
+        existsSync: onlyExists(claudeLocal),
+      }),
+      claudeLocal
+    );
+
+    // Windows fallbacks use LOCALAPPDATA / APPDATA (or home-derived defaults).
+    const localAppData = path.join(tmp, "AppData", "Local");
+    const winPrograms = path.join(localAppData, "Programs", "claude", "claude.exe");
+    assert.equal(
+      resolveClaudeBin({
+        env: { PATH: "", LOCALAPPDATA: localAppData },
+        platform: "win32",
+        homeDir: fakeHome,
+        existsSync: onlyExists(winPrograms),
+      }),
+      winPrograms
+    );
+    const appData = path.join(tmp, "AppData", "Roaming");
+    const winNpm = path.join(appData, "npm", "claude.cmd");
+    assert.equal(
+      resolveClaudeBin({
+        env: { PATH: "", LOCALAPPDATA: localAppData, APPDATA: appData },
+        platform: "win32",
+        homeDir: fakeHome,
+        existsSync: onlyExists(winNpm),
+      }),
+      winNpm
+    );
+
+    // 4. Safe bare default when nothing exists.
+    const emptyHome = path.join(tmp, "empty-home");
+    fs.mkdirSync(emptyHome, { recursive: true });
+    assert.equal(
+      resolveClaudeBin({
+        env: { PATH: "" },
+        platform: "darwin",
+        homeDir: emptyHome,
+        existsSync: () => false,
+      }),
+      "claude"
+    );
+    assert.equal(
+      resolveClaudeBin({
+        env: { PATH: "" },
+        platform: "win32",
+        homeDir: emptyHome,
+        existsSync: () => false,
+      }),
+      "claude"
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("paths.mjs buildRuntimePath prepends the resolved Claude bin directory", () => {
+  const tmp = makeTempDir("trihelm-runtime-path-");
+  try {
+    const fakeHome = path.join(tmp, "home");
+    const claudeDir = path.join(tmp, "custom-tools");
+    const claudeBin = path.join(claudeDir, "claude");
+
+    const withClaude = buildRuntimePath({
+      env: { PATH: "/usr/bin:/bin" },
+      platform: "darwin",
+      homeDir: fakeHome,
+      extraDirs: ["/custom/bin", "/usr/bin"],
+      claudeBin,
+    });
+    const parts = withClaude.split(":");
+    assert.equal(parts[0], claudeDir, "Claude bin directory is prepended first");
+    assert.equal(parts[1], "/custom/bin");
+    assert.equal(parts.filter((p) => p === "/usr/bin").length, 1);
+    assert.ok(parts.includes("/bin"));
+    assert.ok(parts.includes(path.join(fakeHome, ".local", "bin")));
+    assert.equal(new Set(parts).size, parts.length, "no duplicate PATH entries");
+
+    // A bare command name (no path separator) does not contribute a directory.
+    const bare = buildRuntimePath({
+      env: { PATH: "/usr/bin" },
+      platform: "darwin",
+      homeDir: fakeHome,
+      claudeBin: "claude",
+    });
+    const bareParts = bare.split(":");
+    assert.equal(bareParts[0], "/usr/bin");
+    assert.ok(!bareParts.includes("."));
+
+    // Windows uses ";" separators and adds the claude dir first.
+    const winClaudeDir = path.join(tmp, "win-tools");
+    const winClaude = path.join(winClaudeDir, "claude.cmd");
+    const winBuilt = buildRuntimePath({
+      env: { PATH: "C:\\Windows\\System32" },
+      platform: "win32",
+      homeDir: fakeHome,
+      claudeBin: winClaude,
+    });
+    const winParts = winBuilt.split(";");
+    assert.equal(winParts[0], winClaudeDir);
+    assert.ok(winParts.includes("C:\\Windows\\System32"));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
