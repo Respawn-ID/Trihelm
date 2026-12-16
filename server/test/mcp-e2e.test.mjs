@@ -2345,7 +2345,8 @@ test("MCP stdio E2E: cc_run runs verdict/read-only/write turns, records real tok
     assert.equal(verdict.verdictMode, true);
     assert.equal(verdict.permissionPolicy, "read_only");
     assert.equal(verdict.parsedVerdict.verdict, "ACCEPTED");
-    assert.equal(verdict.usage.inputTokens, 120);
+    assert.equal(verdict.usage.inputTokens, 150);
+    assert.equal(verdict.usage.uncachedInputTokens, 120);
     assert.equal(verdict.usage.cachedInputTokens, 30);
     assert.equal(verdict.usage.outputTokens, 45);
     assert.equal(verdict.usage.costUsd, 0.0123);
@@ -2428,7 +2429,7 @@ test("MCP stdio E2E: cc_run runs verdict/read-only/write turns, records real tok
     const bucket = finalStatus.telemetry.todayByModel["cc:claude-sonnet-mock"];
     assert.ok(bucket, "expected cc:claude-sonnet-mock telemetry bucket");
     assert.equal(bucket.calls, 3);
-    assert.equal(bucket.inputTokens, 360);
+    assert.equal(bucket.inputTokens, 450);
     assert.equal(bucket.cachedInputTokens, 90);
     assert.equal(bucket.outputTokens, 135);
     assert.equal(finalStatus.telemetry.todayCallsByPool.cc, 3);

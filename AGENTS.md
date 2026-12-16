@@ -4,10 +4,11 @@ This file is written for **AI coding agents** (Antigravity, Claude Code, Codex, 
 
 > **Repository role**: Trihelm is a portable multi-model orchestration plugin + MCP server (`codex-dsh-orchestrator`) for **Antigravity**. It installs into `~/.gemini/config/plugins/codex-dsh-orchestrator` and registers its MCP server cleanly in `~/.gemini/config/mcp_config.json`.
 
-## What's New in v1.8.3
+## What's New in v1.9.0
 
-- **Soft-disable ZCode (`ZCODE_DISABLED=1`) & DSH 1M-context promotion**: Added `ZCODE_DISABLED=1` (alias `TRIHELM_DISABLE_ZCODE=1`) to cleanly pause ZCode with zero subprocess spawning and automatic router/DAG exclusion while keeping the code ready for one-line re-enable. Promoted DSH (DeepSeek 1214) to `largeContext: true` to handle 1M-context work, and added a guard against auto-enabling GPT-6.3 Astra `persistent` mode (user opt-in only with larger `timeoutMs`).
-- **GPT-6.3 Astra & DeepSeek 1214 support (`v1.8.2`)**: Updated Codex specialist routing and tool schemas to `gpt-6.3-astra` (including the `persistent` reasoning effort level while keeping `gpt-6.2-sol` as the daily workhorse), added `xhigh` reasoning effort and graceful `1214` snapshot fallback matching to `dsh_run`, and fixed ZCode default `allow_all` handling of pathless Bash commands (such as `java`/`javac`).
+- **Zero-dependency Claude Code 3-worker parallel pool (`cc_run` / `cc_close`)**: Added `server/lib/cc-pool.mjs` driving local `claude -p --output-format stream-json --verbose` across up to 3 concurrent workers (`CC_MAX_CONCURRENCY`), with `--resume` session continuity, pre-execution `forbiddenPaths` deny overlays (`--settings`), physical read-only `--tools Read,Grep,Glob` + `--json-schema` structured verdicts (`verdictMode: true`), real-time progress streaming, exact 4-metric token accounting (`input`, `cacheRead`, `output`, `thinking`), first-class adaptive router & DAG integration (`backend: "cc"`), and `CLAUDE_BIN` auto-detection in `install.mjs`.
+- **Symmetric soft-disable switches (`DSH_DISABLED=1`, `CC_DISABLED=1`, `ZCODE_DISABLED=1`)**: Added `DSH_DISABLED=1` (alias `TRIHELM_DISABLE_DSH`) and `CC_DISABLED=1` (alias `TRIHELM_DISABLE_CC`) mirroring `ZCODE_DISABLED=1` — skipping subprocess spawning completely and automatically excluding disabled pools from routing and DAG execution while keeping code ready for one-line re-enable.
+- **GPT-6.3 Astra & DeepSeek 1214 support (`v1.8.2`–`v1.8.3`)**: Codex specialist routing uses `gpt-6.3-astra` (with `persistent` strictly user-opt-in only and `gpt-6.2-sol` as daily workhorse), and all L1A pools (`cc`, `dsh`, `zcode`) support 1M-context routing.
 - **Multi-objective weighted routing (`preference`)**: `orchestrator_status` accepts `preference` = `balanced` (default) / `quality` / `fast` / `economy` and now scores pool candidates on expected success, end-to-end effective duration (including rework), direct-rework evidence, and relative cost. Each candidate exposes its `breakdown` + `metrics`. Tune cost pressure with `DSH_COST_WEIGHT` / `ZCODE_COST_WEIGHT`; set optional soft daily call budgets with `DSH_DAILY_SOFT_CALLS` / `ZCODE_DAILY_SOFT_CALLS` (budgets bias scoring only, never hard-block dispatch). Invalid preferences fail fast with a clear error.
 - **Lightweight DAG orchestration (`dag_run` / `dag_resume`)**: Describe a multi-stage or 2–4-track graph once and let Trihelm schedule it with real dependency/parallelism limits. Nodes are `worker` (pooled DSH/ZCode/Codex turns with normal cooldown + telemetry), `shell` (zero-LLM local commands for tests/builds), and `review` (fresh read-only cross-family verdict). Results are compact and checkpointed; `dag_resume` supports local re-planning via `patchNodes`, `addNodes`, `rewireDependencies`, and `skipNodes` without re-running completed nodes. A quota/cooldown hit pauses as `paused_quota` with `reportBeforeFallback: true` (report to the user before patching backends).
 - **Evidence-checked verdicts (`verdictMode: true`)**: Every finding carries `confidence` (`high` / `medium` / `low`) and `trigger_path` (call path, condition, or minimal reproduction). Verdict parsing grounds cited files and 1-based line ranges against the repository `cwd` and reports `evidenceWarnings` (surfaced as `verdictEvidenceWarnings` on job payloads) for missing files, directories, paths escaping `cwd`, out-of-range or inverted line ranges, and blocking findings that are low-confidence or missing a trigger path—without deleting the original findings.
@@ -65,15 +66,16 @@ This automatically:
 *(Optional cleanup: if you cloned into `${TMPDIR:-/tmp}/trihelm-install`, you may remove that temporary clone after `node install.mjs` succeeds, since all runtime files are now copied into `~/.gemini/config/plugins/codex-dsh-orchestrator`.)*
 
 ### Step 5 · Handoff & Post-Install Verification
-1. Tell the user to **restart Antigravity (or reload MCP servers)** so the `codex-dsh-orchestrator` MCP server starts with all 15 tools.
+1. Tell the user to **restart Antigravity (or reload MCP servers)** so the `codex-dsh-orchestrator` MCP server starts with all 17 tools.
 2. In Antigravity, link the plugin page directly as:
    `[Trihelm](customization://codex-dsh-orchestrator)`
    *(Important: always key `customization://` on the directory name `codex-dsh-orchestrator`, never `Trihelm`.)*
 3. Summarize which optional backends were detected:
+   - **Claude Code CLI (`claude`)**: ready if `FOUND`; powers the 3-worker `cc_run` / `cc_close` pool (default L1A coding/1M-context pool with physical read-only `--tools` + `--json-schema` verdicts and exact token telemetry).
    - **Codex CLI**: ready if `FOUND`; otherwise tell the user they can install Codex CLI and sign in to enable `gpt-6.2-sol`, `gpt-6.3-astra`, `codex_review`, and ChatGPT built-in `image_gen`.
-   - **DeepSeek Harness (`dsh`)**: ready if `FOUND`; otherwise tell the user they can install DeepSeek Harness to enable the 3-worker DSH ACP coding pool.
-   - **ZCode (`zcode`)**: ready if `FOUND`; otherwise tell the user they can install ZCode to enable the 3-worker `app-server` coding pool (`zcode_run`, 1M-context GLM models, preferring a GLM routing group like `group/glm` when configured). On macOS, the `ZCode.app` bundle path is detected automatically.
-4. Once Antigravity reloads, verify live health by calling the MCP tool `orchestrator_status` and confirming `version: "1.8.3"` (the response also exposes the `routing` recommendations).
+   - **DeepSeek Harness (`dsh`)**: ready if `FOUND`; optional 3-worker DSH ACP coding pool (soft-disable via `DSH_DISABLED=1`).
+   - **ZCode (`zcode`)**: ready if `FOUND`; optional 3-worker `app-server` coding pool (soft-disable via `ZCODE_DISABLED=1`).
+4. Once Antigravity reloads, verify live health by calling the MCP tool `orchestrator_status` and confirming `version: "1.9.0"` (the response also exposes `cc`, `dsh`, `zcode`, `codex`, and `routing` recommendations).
 
 ---
 

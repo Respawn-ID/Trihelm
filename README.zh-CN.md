@@ -10,14 +10,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.8.3"><img src="https://img.shields.io/badge/version-v1.8.3-2563eb" alt="Version v1.8.3" /></a>
+  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.9.0"><img src="https://img.shields.io/badge/version-v1.9.0-2563eb" alt="Version v1.9.0" /></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A518-339933" alt="Node.js >= 18" />
-  <img src="https://img.shields.io/badge/MCP%20%E5%B7%A5%E5%85%B7-15-7c3aed" alt="15 个 MCP 工具" />
+  <img src="https://img.shields.io/badge/MCP%20%E5%B7%A5%E5%85%B7-17-7c3aed" alt="17 个 MCP 工具" />
   <img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT 协议" />
 </p>
 
 <p align="center">
-  以 <strong>Antigravity</strong> 作为总控，按任务难度与模型特长自动调度本地 <strong>DeepSeek Harness（DSH）</strong>、<strong>ZCode</strong>（<code>app-server</code>，支持 1M 上下文）、<strong>Codex CLI</strong>（Sol / Astra 与 ChatGPT 内置生图）以及 Antigravity 内建模型——集成 Git Worktree 并行隔离、多目标加权路由、轻量 DAG 编排、带证据核对的独立复查与零轮询异步唤醒。
+  以 <strong>Antigravity</strong> 作为总控，按任务难度与模型特长自动调度本地 <strong>Claude Code CLI</strong>（<code>cc_run</code> 3 路并发池）、可选的 <strong>DeepSeek Harness（DSH）</strong> 与 <strong>ZCode</strong>（支持 <code>DSH_DISABLED=1</code> / <code>ZCODE_DISABLED=1</code> 软停用）、<strong>Codex CLI</strong>（Sol / Astra 与 ChatGPT 内置生图）以及 Antigravity 内建模型——集成 Git Worktree 并行隔离、多目标加权路由、轻量 DAG 编排、带证据核对的独立复查与零轮询异步唤醒。
 </p>
 
 ---
@@ -35,15 +35,17 @@ flowchart TB
   Main -->|"跨家族独立复查 / 生图修图"| Review["Codex Sol（gpt-6.2-sol）<br/>verdictMode + 证据核验"]
   Main -->|"连卡 2 次 / 深层疑难死锁"| L2["Codex Astra（gpt-6.3-astra）<br/>低频只读诊断"]
 
-  subgraph Pools["Git Worktree 隔离 · 共用 WorkerPool 底座"]
-    L1A --> DSH["DSH ACP 池（3 路并发）<br/>dsh_run / dsh_close（DeepSeek 1214 · 1M 上下文）"]
-    L1A -.->|"可选 / ZCODE_DISABLED=1 软停用"| ZCode["ZCode App-Server 池（暂时停用）<br/>zcode_run / zcode_close"]
-    DAG --> DSH
-    DAG --> ZCode
+  subgraph Pools["Git Worktree 隔离 · 并发工作池"]
+    L1A --> CC["Claude Code 并发池（3 路）<br/>cc_run / cc_close（加固 CLI · 精确 Token）"]
+    L1A -.->|"可选 / DSH_DISABLED=1 软停用"| DSH["DSH ACP 池（软停用）<br/>dsh_run / dsh_close"]
+    L1A -.->|"可选 / ZCODE_DISABLED=1 软停用"| ZCode["ZCode App-Server 池（软停用）<br/>zcode_run / zcode_close"]
+    DAG --> CC
+    DAG -.-> DSH
+    DAG -.-> ZCode
     DAG --> Review
   end
 
-  DSH & ZCode -->|"范围核查 + 本地实跑测试 + 证据复核"| Main
+  CC & DSH & ZCode -->|"范围核查 + 本地实跑测试 + 证据复核"| Main
 ```
 
 ---
@@ -69,9 +71,9 @@ node install.mjs
 零依赖安装脚本会自动完成：
 1. 将插件本体、图标（`assets/logo.png`）、自主路由规则和编排技能安装到 `~/.gemini/config/plugins/codex-dsh-orchestrator`；
 2. 在 `server/` 中安装唯一运行依赖 `@openai/codex-sdk`；
-3. 自动探测本机的 `node`、`codex`、`dsh`、`zcode` 路径，将 `codex-dsh-orchestrator` 安全合并进 `~/.gemini/config/mcp_config.json`，完整保留你已有的其他 MCP 配置。
+3. 自动探测本机的 `node`、`claude`、`codex`、`dsh`、`zcode` 路径，将 `codex-dsh-orchestrator` 安全合并进 `~/.gemini/config/mcp_config.json`，完整保留你已有的其他 MCP 配置。
 
-> **为什么注册在全局 `mcp_config.json`？** 这样可以绕开 Antigravity 插件内置 MCP 加载器偶尔丢失工具参数定义的问题，保证全部 15 个工具稳定可用。
+> **为什么注册在全局 `mcp_config.json`？** 这样可以绕开 Antigravity 插件内置 MCP 加载器偶尔丢失工具参数定义的问题，保证全部 17 个工具稳定可用。
 
 重启 Antigravity（或重载 MCP Server）后，在对话里问一句 **“检查编排器状态”** 即可验活。
 
@@ -84,13 +86,13 @@ node install.mjs
 | 层级 | 使用模型 / 工具 | 负责场景 |
 | :--- | :--- | :--- |
 | **L0 · 主控** | **Antigravity 主模型**（如 Gemini 4 Neon） | 方案拆解、读代码、改文档配置、30 行以内的单文件微调、跑本地测试、审查 `git diff` 并依次合并代码。 |
-| **L1A · 编码、1M 大上下文与重构主力** | **DSH（`dsh_run`，DeepSeek 1214 · 1M）** *（ZCode 暂通过 `ZCODE_DISABLED=1` 软停用）* | 涉及 `≥ 2` 个文件或 `> 30` 行的功能、修 Bug、中重度重构、1M 整仓大上下文、算法与单元测试统一走 DSH 3 路并发池。升级后的 **DeepSeek 1214** 具备原生 1M 上下文、并行工具调用与 `xhigh` 档位，可承担更复杂的重构、算法与跨家族复查以节省 Sol / Opus 额度。ZCode 保留底层代码，移除 `ZCODE_DISABLED` 即可随时恢复。 |
-| **L1B · 初版前端与高危架构重构** | **内建 Claude Opus 5.5** | 初版前端视觉设计与极高难度架构重构。在非 Opus 会话里会先一句话询问是否切换；常规及中重度重构与视觉定型后的增改交给 DSH（1214）省额度。 |
-| **复查与生图主力** | **Codex Sol（`gpt-6.2-sol`）** | 负责 DSH 改动的跨家族代码复查（`verdictMode`）、跨文件排错、DSH 缺额时的兜底编码，以及优先调用 **ChatGPT 内置 `image_gen`** 生图/修图/抠图（支持本地参考图 `images`）。 |
-| **L2 · 低频攻坚** | **Codex Astra（`gpt-6.3-astra`）** | 严格控频，仅用于极难算法、久攻不下的并发死锁或连卡 2 次后的单次只读诊断（`persistent` 档位严禁自动启用，仅用户点名并配 2–4 小时超时），落地实现和后续复查交回 DSH / Sol。 |
+| **L1A · 编码、1M 大上下文与重构主力** | **Claude Code（`cc_run`，3 路并发池）** *（DSH / ZCode 暂通过 `DSH_DISABLED=1` / `ZCODE_DISABLED=1` 软停用）* | 涉及 `≥ 2` 个文件或 `> 30` 行的功能、修 Bug、中重度重构、1M 整仓大上下文、算法与单元测试统一走 CC 3 路并发池。自动沿用你本机配置（如 DeepSeek 1214、LSP、Context7），写任务事前将 `forbiddenPaths` 注入临时 `permissions.deny`，只读审查物理限制 `--tools Read,Grep,Glob` + `--json-schema`，并回传精确的 4 项 Token 账单。DSH 与 ZCode 保留底层代码，删掉开关即可随时恢复。 |
+| **L1B · 初版前端与高危架构重构** | **内建 Claude Opus 5.5** | 初版前端视觉设计与极高难度架构重构。在非 Opus 会话里会先一句话询问是否切换；常规及中重度重构与视觉定型后的增改交给 CC（`cc_run`）省额度。 |
+| **复查与生图主力** | **Codex Sol（`gpt-6.2-sol`）** | 负责 CC 改动的跨家族代码复查（`verdictMode`）、跨文件排错、CC 缺额时的兜底编码，以及优先调用 **ChatGPT 内置 `image_gen`** 生图/修图/抠图（支持本地参考图 `images`）。 |
+| **L2 · 低频攻坚** | **Codex Astra（`gpt-6.3-astra`）** | 严格控频，仅用于极难算法、久攻不下的并发死锁或连卡 2 次后的单次只读诊断（`persistent` 档位严禁自动启用，仅用户点名并配 2–4 小时超时），落地实现和后续复查交回 CC / Sol。 |
 
 **跨家族复查与额度透明保护：**
-- 中高风险改动必须换**不同家族模型**开全新只读会话复查（DSH 写 → Codex Sol 审；Neon / Opus / Codex Sol 写 → DSH DeepSeek 1214 或 Codex Sol 审）。
+- 中高风险改动必须换**不同家族模型**开全新只读会话复查（CC 写 → Codex Sol 审；Neon / Opus / Codex Sol 写 → CC `read_only` + `verdictMode` 或 Codex Sol 审）。
 - **绝不静默切通道**：限流（冷却 3 分钟）、额度耗尽（冷却 30 分钟）、登录失效（仅提示不锁死）均自动拦截，并第一时间一句话说明报错与备选方案，等你确认后再切。
 
 ---
@@ -129,9 +131,10 @@ node install.mjs
 
 - **必需**：Antigravity、**Node.js ≥ 18**、**Git**。
 - **外部后端按需安装（只装其中任意几个也能正常运行，`orchestrator_status` 会并行探测各后端状态）**：
+  - **Claude Code CLI（`claude`）**：零依赖 3 路并发池（`cc_run` / `cc_close`，`server/lib/cc-pool.mjs`），沿用 `~/.claude/settings.json`，支持事前 `forbiddenPaths` 拦截、物理只读 `--tools` + `--json-schema` 审查与精确 4 项 Token 统计。
   - **Codex CLI（`codex`）**：登录 ChatGPT 账号，启用 `gpt-6.2-sol`、`gpt-6.3-astra`、`codex_review` 和 ChatGPT 生图/修图。
-  - **DeepSeek Harness（`dsh`）**：3 路 ACP 并发池（`dsh_run`），默认沿用你在 DSH 里选好的模型（如 DeepSeek 1214），并自动映射官方名、快照名（`1214`）与路由组名。
-  - **ZCode（`zcode`）**：3 路 `app-server` 并发池（`zcode_run`），支持 1M 上下文 GLM 模型（如 `group/glm`）；在 `PATH` 中或 macOS `/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs` 下均可自动识别。
+  - **DeepSeek Harness（`dsh`）**：可选 3 路 ACP 并发池（`dsh_run`，可通过 `DSH_DISABLED=1` 软停用）。
+  - **ZCode（`zcode`）**：可选 3 路 `app-server` 并发池（`zcode_run`，可通过 `ZCODE_DISABLED=1` 软停用）。
 
 ### 安装脚本常用参数
 
@@ -146,23 +149,25 @@ node install.mjs --uninstall                     # 干净卸载（保留其他 M
 node install.mjs --uninstall --purge-data        # 卸载并清理本地任务与统计数据
 ```
 
-如需固定默认模型，可在 `~/.gemini/config/mcp_config.json` 的 `codex-dsh-orchestrator.env` 中配置（不设则自动沿用各工具本机当前模型）：
-- **DSH**：`DSH_DEFAULT_PROVIDER`、`DSH_DEFAULT_MODEL`、`DSH_MAX_CONCURRENCY`、`DSH_COST_WEIGHT`、`DSH_DAILY_SOFT_CALLS`
+如需固定默认模型或开关后端，可在 `~/.gemini/config/mcp_config.json` 的 `codex-dsh-orchestrator.env` 中配置：
+- **Claude Code（`cc`）**：`CLAUDE_BIN`、`CC_DISABLED`（设为 `"1"` 可软停用 CC）、`CC_MAX_CONCURRENCY`（1～6，默认 3）、`CC_COST_WEIGHT`、`CC_DAILY_SOFT_CALLS`
+- **DSH**：`DSH_DISABLED`（设为 `"1"` 可软停用 DSH，零进程启动且自动退出路由与 DAG）、`DSH_DEFAULT_PROVIDER`、`DSH_DEFAULT_MODEL`、`DSH_MAX_CONCURRENCY`、`DSH_COST_WEIGHT`、`DSH_DAILY_SOFT_CALLS`
 - **ZCode**：`ZCODE_DISABLED`（设为 `"1"` 可软停用 ZCode，零进程启动且自动退出路由与 DAG）、`ZCODE_DEFAULT_PROVIDER`、`ZCODE_DEFAULT_MODEL`、`ZCODE_MAX_CONCURRENCY`、`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`、`ZCODE_COST_WEIGHT`、`ZCODE_DAILY_SOFT_CALLS`
 
 `*_COST_WEIGHT` 和 `*_DAILY_SOFT_CALLS` 只接受正数。软预算只用来影响 `preference` 的排序，不会阻止调用；填 0、负数或非数字会被安全忽略。
 
 ---
 
-## 提供的 15 个 MCP 工具
+## 提供的 17 个 MCP 工具
 
 | 分类 | 工具 | 核心能力 |
 | :--- | :--- | :--- |
-| **状态与推荐** | `orchestrator_status` | 并行检查各后端连通性、并发池负载、冷却状态，以及按 `taskType` / `preference` 给出的自适应多目标推荐。 |
+| **状态与推荐** | `orchestrator_status` | 并行检查各后端（`cc`、`codex`、`dsh`、`zcode`）连通性、并发池负载、冷却状态，以及按 `taskType` / `preference` 给出的自适应多目标推荐。 |
 | **DAG 编排** | `dag_run`、`dag_resume` | 多阶段/并行的 `worker` + 零模型 `shell` + 只读 `review` 节点，自动隔离 Worktree，支持 `patchNodes` / `addNodes` / `rewireDependencies` / `skipNodes` 断点续跑。 |
+| **Claude Code 池** | `cc_run`、`cc_close` | 零依赖 3 路 CLI 并发池、`--resume` 续聊、事前 `forbiddenPaths` deny 拦截、物理只读 `--tools` + `--json-schema` 复查、精确 4 项 Token 账单与异步后台。 |
 | **Codex / 复查 / 生图** | `codex_run`、`codex_review` | 支持 `verdictMode`、`taskType`、`images`、路径护栏、`taskId`/`acceptance` 与异步后台。 |
-| **DeepSeek Harness** | `dsh_run`、`dsh_close` | 3 路 ACP 并发池、会话亲和、`verdictMode`、`taskType`、实时路径拦截与异步后台。 |
-| **ZCode** | `zcode_run`、`zcode_close` | 3 路 `app-server` 并发池、1M 上下文 GLM、`verdictMode`、`taskType`、实时路径拦截与异步后台。 |
+| **DeepSeek Harness** | `dsh_run`、`dsh_close` | 可选 3 路 ACP 并发池、会话亲和、`verdictMode`、`taskType`、实时路径拦截与异步后台（可用 `DSH_DISABLED=1` 软停用）。 |
+| **ZCode** | `zcode_run`、`zcode_close` | 可选 3 路 `app-server` 并发池、1M 上下文 GLM、`verdictMode`、`taskType`、实时路径拦截与异步后台（可用 `ZCODE_DISABLED=1` 软停用）。 |
 | **Git 并行隔离** | `worktree_create`、`worktree_list`、`worktree_cleanup` | 独立并行分支、`copyEnv`、`symlinkDirs` 与无重复的合并冲突预检。 |
 | **异步后台任务** | `job_status`、`job_cancel`、`job_list` | 30 分钟长任务持久化管理，配合 `server/wait-job.mjs` 实现零轮询自动唤醒；`dag_run` / `dag_resume` 也走这套。 |
 
@@ -181,6 +186,7 @@ trihelm/
     ├── index.mjs               # MCP 服务端与统一调度主流程
     ├── wait-job.mjs            # 零轮询事件唤醒脚本
     ├── lib/
+    │   ├── cc-pool.mjs         # 零依赖 Claude Code CLI 并发池
     │   ├── worker-pool.mjs     # 共用并发池底座
     │   ├── dsh-pool.mjs        # DeepSeek Harness ACP 客户端与池
     │   ├── zcode-pool.mjs      # ZCode app-server 客户端与池
@@ -194,7 +200,7 @@ trihelm/
     │   ├── errors.mjs          # 报错与额度/限流分类
     │   ├── output.mjs          # 日志折叠与超长输出落盘
     │   └── paths.mjs           # 跨平台路径与配置探测
-    └── test/                   # 251 项单元、集成、通用性与端到端测试
+    └── test/                   # 284 项单元、集成、通用性与端到端测试
 ```
 
 本地运行全套测试：

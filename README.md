@@ -10,14 +10,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.8.3"><img src="https://img.shields.io/badge/version-v1.8.3-2563eb" alt="Version v1.8.3" /></a>
+  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.9.0"><img src="https://img.shields.io/badge/version-v1.9.0-2563eb" alt="Version v1.9.0" /></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A518-339933" alt="Node.js >= 18" />
-  <img src="https://img.shields.io/badge/MCP%20tools-15-7c3aed" alt="15 MCP Tools" />
+  <img src="https://img.shields.io/badge/MCP%20tools-17-7c3aed" alt="17 MCP Tools" />
   <img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" />
 </p>
 
 <p align="center">
-  Turn <strong>Antigravity</strong> into a single controller that routes coding, large-context refactors, image generation, and independent cross-family code reviews across local <strong>DeepSeek Harness (DSH)</strong>, <strong>ZCode</strong> (<code>app-server</code>), <strong>Codex CLI</strong> (Sol / Astra), and Antigravity's built-in models — with isolated Git worktrees, adaptive multi-objective routing, lightweight DAG orchestration, evidence-checked verdicts, and zero-polling async wakeups.
+  Turn <strong>Antigravity</strong> into a single controller that routes coding, large-context refactors, image generation, and independent cross-family code reviews across local <strong>Claude Code CLI</strong> (<code>cc_run</code> 3-worker pool), optional <strong>DeepSeek Harness (DSH)</strong> &amp; <strong>ZCode</strong> (soft-disableable via <code>DSH_DISABLED=1</code> / <code>ZCODE_DISABLED=1</code>), <strong>Codex CLI</strong> (Sol / Astra), and Antigravity's built-in models — with isolated Git worktrees, adaptive multi-objective routing, lightweight DAG orchestration, evidence-checked verdicts, and zero-polling async wakeups.
 </p>
 
 ---
@@ -35,15 +35,17 @@ flowchart TB
   Main -->|"Independent Cross-Family Review / Image Gen"| Review["Codex Sol (gpt-6.2-sol)<br/>verdictMode + Evidence Audit"]
   Main -->|"2-Failure Escalation / Hard Deadlocks"| L2["Codex Astra (gpt-6.3-astra)<br/>Read-Only Diagnosis"]
 
-  subgraph Pools["Isolated Git Worktrees · Shared WorkerPool Base"]
-    L1A --> DSH["DSH ACP Pool (3 workers)<br/>dsh_run / dsh_close (DeepSeek 1214 · 1M Context)"]
-    L1A -.->|"Optional / ZCODE_DISABLED=1 to pause"| ZCode["ZCode App-Server Pool (3 workers)<br/>zcode_run / zcode_close (Temporarily Paused)"]
-    DAG --> DSH
-    DAG --> ZCode
+  subgraph Pools["Isolated Git Worktrees · Pooled Worker Runtimes"]
+    L1A --> CC["Claude Code Pool (3 workers)<br/>cc_run / cc_close (Hardened CLI · Stream JSON · Exact Tokens)"]
+    L1A -.->|"Optional / DSH_DISABLED=1 to pause"| DSH["DSH ACP Pool (3 workers)<br/>dsh_run / dsh_close (Soft-Disabled)"]
+    L1A -.->|"Optional / ZCODE_DISABLED=1 to pause"| ZCode["ZCode App-Server Pool (3 workers)<br/>zcode_run / zcode_close (Soft-Disabled)"]
+    DAG --> CC
+    DAG -.-> DSH
+    DAG -.-> ZCode
     DAG --> Review
   end
 
-  DSH & ZCode -->|"Scope Audit + Local Tests + Grounded Verdict"| Main
+  CC & DSH & ZCode -->|"Scope Audit + Local Tests + Grounded Verdict"| Main
 ```
 
 ---
@@ -69,9 +71,9 @@ node install.mjs
 The zero-dependency installer automatically:
 1. Installs the **Trihelm** plugin (`plugin.json`, `assets/logo.png`, `rules/`, `skills/`, `server/`) to `~/.gemini/config/plugins/codex-dsh-orchestrator`.
 2. Installs the single runtime dependency (`@openai/codex-sdk`) inside `server/`.
-3. Auto-detects `node`, `codex`, `dsh`, and `zcode` on your system and merges `codex-dsh-orchestrator` into `~/.gemini/config/mcp_config.json` while preserving all existing MCP servers.
+3. Auto-detects `node`, `claude`, `codex`, `dsh`, and `zcode` on your system and merges `codex-dsh-orchestrator` into `~/.gemini/config/mcp_config.json` while preserving all existing MCP servers.
 
-> **Why `~/.gemini/config/mcp_config.json`?** Registering globally avoids an Antigravity plugin-bundled MCP loader issue where tool parameter schemas can drop to `null`, ensuring all 15 MCP tools load cleanly.
+> **Why `~/.gemini/config/mcp_config.json`?** Registering globally avoids an Antigravity plugin-bundled MCP loader issue where tool parameter schemas can drop to `null`, ensuring all 17 MCP tools load cleanly.
 
 Restart Antigravity (or reload MCP servers), then run a quick check:
 
@@ -86,13 +88,13 @@ Trihelm applies routing automatically (`rules/AGENTS.md` + `skills/orchestrate-r
 | Tier | Model / Backend | Best Used For |
 | :--- | :--- | :--- |
 | **L0 · Controller** | **Antigravity Main Model** (e.g., Gemini 4 Neon) | Planning, codebase reading, docs/config edits, single-file tweaks `< 30` lines, local test execution, `git diff` review, and sequential merges. |
-| **L1A · Coding, 1M Context & Refactors** | **DSH (`dsh_run`, DeepSeek 1214 · 1M)** *(ZCode temporarily paused via `ZCODE_DISABLED=1`)* | Default 3-worker ACP pool for features, bugfixes, mid-to-heavy refactors, algorithms, 1M repo-wide edits, and unit tests (`>= 2` files or `> 30` lines). Parallel tool calling + `xhigh` support absorb tougher work and cross-family reviews to save Sol/Opus quota. ZCode remains built-in behind `ZCODE_DISABLED=1` for one-line re-enable whenever needed. |
-| **L1B · Aesthetic UI & High-Stakes Refactors** | **Built-in Claude Opus 5.5** | First-pass frontend visual design and high-stakes architectural refactors. In non-Opus sessions, asks in one line before switching; routine and mid-heavy follow-ups return to DSH (1214). |
-| **Review & Image Gen** | **Codex Sol (`gpt-6.2-sol`)** | Daily cross-family `verdictMode` reviews for DSH changes, cross-file debugging, fallback coding when DSH is depleted, and priority raster image generation/editing via ChatGPT built-in `image_gen` (`images: [...]`). |
-| **L2 · Escalation Only** | **Codex Astra (`gpt-6.3-astra`)** | Throttled specialist for frontier algorithms, deep unresolved deadlocks, or 2-failure escalations (single `read-only` diagnosis; `persistent` is strictly user-opt-in with extended `timeoutMs`; implementation returns to DSH/Sol). |
+| **L1A · Coding, 1M Context & Refactors** | **Claude Code (`cc_run`, 3-worker CLI pool)** *(DSH & ZCode soft-disabled via `DSH_DISABLED=1` / `ZCODE_DISABLED=1`)* | Default 3-worker hardened CLI pool for features, bugfixes, mid-to-heavy refactors, algorithms, 1M repo-wide edits, and unit tests (`>= 2` files or `> 30` lines). Inherits your configured model (e.g., DeepSeek 1214), LSPs, and Context7; enforces pre-execution `forbiddenPaths` deny overlays, physical read-only `--tools Read,Grep,Glob` + `--json-schema` verdicts, and exact 4-metric token telemetry. DSH & ZCode remain built-in behind one-line soft switches. |
+| **L1B · Aesthetic UI & High-Stakes Refactors** | **Built-in Claude Opus 5.5** | First-pass frontend visual design and high-stakes architectural refactors. In non-Opus sessions, asks in one line before switching; routine and mid-heavy follow-ups return to CC (`cc_run`). |
+| **Review & Image Gen** | **Codex Sol (`gpt-6.2-sol`)** | Daily cross-family `verdictMode` reviews for CC changes, cross-file debugging, fallback coding when CC is depleted, and priority raster image generation/editing via ChatGPT built-in `image_gen` (`images: [...]`). |
+| **L2 · Escalation Only** | **Codex Astra (`gpt-6.3-astra`)** | Throttled specialist for frontier algorithms, deep unresolved deadlocks, or 2-failure escalations (single `read-only` diagnosis; `persistent` is strictly user-opt-in with extended `timeoutMs`; implementation returns to CC/Sol). |
 
 **Cross-Family Verification & Quota Safety:**
-- Medium/high-risk changes are verified by a **different model family** in a fresh read-only context (DSH → Codex Sol; Neon / Opus / Codex Sol → DSH DeepSeek 1214 or Codex Sol).
+- Medium/high-risk changes are verified by a **different model family** in a fresh read-only context (CC → Codex Sol; Neon / Opus / Codex Sol → CC `read_only` + `verdictMode` or Codex Sol).
 - **Never silent-switch on quota errors:** rate limits (`3m`), quota exhaustion (`30m`), and auth errors (`advisory`) are tracked in cooldowns, reported in one line with ranked fallback options, and paused for your confirmation.
 
 ---
@@ -131,9 +133,10 @@ Trihelm applies routing automatically (`rules/AGENTS.md` + `skills/orchestrate-r
 
 - **Required**: Antigravity, **Node.js ≥ 18**, **Git**.
 - **Optional Backends** (install any subset; missing backends degrade gracefully and `orchestrator_status` probes all backends concurrently):
+  - **Claude Code CLI (`claude`)** — zero-dependency 3-worker CLI pool (`cc_run` / `cc_close`, `server/lib/cc-pool.mjs`), inheriting `~/.claude/settings.json` with pre-execution `forbiddenPaths` deny overlays, physical read-only `--tools Read,Grep,Glob` + `--json-schema` verdicts, and exact 4-metric token telemetry.
   - **Codex CLI (`codex`)** — signed in with ChatGPT for `gpt-6.2-sol`, `gpt-6.3-astra`, `codex_review`, and ChatGPT `image_gen`.
-  - **DeepSeek Harness (`dsh`)** — pooled ACP worker engine (`dsh_run`, default 3 workers). Inherits your active DSH model (e.g., DeepSeek 1214) or auto-maps official, snapshot (`1214`), and routing-group names.
-  - **ZCode (`zcode`)** — pooled `app-server --stdio` engine (`zcode_run`, default 3 workers) supporting 1M-context GLM models (e.g., `group/glm`). Auto-detected from `PATH` or macOS `/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs`.
+  - **DeepSeek Harness (`dsh`)** — optional pooled ACP worker engine (`dsh_run`, default 3 workers; soft-disable with `DSH_DISABLED=1`).
+  - **ZCode (`zcode`)** — optional pooled `app-server --stdio` engine (`zcode_run`, default 3 workers; soft-disable with `ZCODE_DISABLED=1`).
 
 ### Installer Options
 
@@ -149,22 +152,24 @@ node install.mjs --uninstall --purge-data        # Uninstall and delete saved jo
 ```
 
 Optional environment overrides inside `codex-dsh-orchestrator.env` in `~/.gemini/config/mcp_config.json`:
-- **DSH**: `DSH_DEFAULT_PROVIDER`, `DSH_DEFAULT_MODEL`, `DSH_MAX_CONCURRENCY`, `DSH_COST_WEIGHT`, `DSH_DAILY_SOFT_CALLS`
+- **Claude Code (`cc`)**: `CLAUDE_BIN`, `CC_DISABLED` (set `"1"` to soft-disable CC), `CC_MAX_CONCURRENCY` (1–6, default 3), `CC_COST_WEIGHT`, `CC_DAILY_SOFT_CALLS`
+- **DSH**: `DSH_DISABLED` (set `"1"` to soft-disable DSH with zero subprocess spawning and automatic router/DAG exclusion), `DSH_DEFAULT_PROVIDER`, `DSH_DEFAULT_MODEL`, `DSH_MAX_CONCURRENCY`, `DSH_COST_WEIGHT`, `DSH_DAILY_SOFT_CALLS`
 - **ZCode**: `ZCODE_DISABLED` (set `"1"` to soft-disable ZCode with zero subprocess spawning and automatic router/DAG exclusion), `ZCODE_DEFAULT_PROVIDER`, `ZCODE_DEFAULT_MODEL`, `ZCODE_MAX_CONCURRENCY`, `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`, `ZCODE_COST_WEIGHT`, `ZCODE_DAILY_SOFT_CALLS`
 
 `*_COST_WEIGHT` and `*_DAILY_SOFT_CALLS` accept positive numbers. Soft call budgets are a scoring signal for `preference` routing; they do not block calls. Invalid/zero/negative values are ignored safely.
 
 ---
 
-## MCP Tools (15 Total)
+## MCP Tools (17 Total)
 
 | Category | Tools | Key Features |
 | :--- | :--- | :--- |
-| **Diagnostics & Routing** | `orchestrator_status` | Parallel backend health probes, pool stats, telemetry summary, cooldowns, and adaptive `routing` recommendations (optional `taskType` + `preference`). |
+| **Diagnostics & Routing** | `orchestrator_status` | Parallel backend health probes (`cc`, `codex`, `dsh`, `zcode`), pool stats, telemetry summary, cooldowns, and adaptive `routing` recommendations (optional `taskType` + `preference`). |
 | **DAG Orchestration** | `dag_run`, `dag_resume` | Multi-stage/parallel `worker` + zero-LLM `shell` + read-only `review` nodes, auto-worktree isolation, checkpointed resume with `patchNodes`/`addNodes`/`rewireDependencies`/`skipNodes`, `preference`, async jobs. |
+| **Claude Code Pool** | `cc_run`, `cc_close` | Zero-dependency 3-worker CLI pool, `--resume` session continuity, pre-execution `forbiddenPaths` deny overlays, physical read-only `--tools` + `--json-schema` `verdictMode`, exact 4-metric tokens, `async`. |
 | **Codex / Review / Image** | `codex_run`, `codex_review` | `verdictMode`, `taskType`, `images`, `allowedPaths`/`forbiddenPaths`, `taskId`/`acceptance`, `async`. |
-| **DeepSeek Harness** | `dsh_run`, `dsh_close` | Pooled ACP workers, session affinity, `verdictMode`, `taskType`, real-time scope enforcement, `async`. |
-| **ZCode** | `zcode_run`, `zcode_close` | Pooled `app-server` workers, 1M-context GLM support, `verdictMode`, `taskType`, real-time scope enforcement, `async`. |
+| **DeepSeek Harness** | `dsh_run`, `dsh_close` | Optional pooled ACP workers, session affinity, `verdictMode`, `taskType`, real-time scope enforcement, `async` (soft-disable via `DSH_DISABLED=1`). |
+| **ZCode** | `zcode_run`, `zcode_close` | Optional pooled `app-server` workers, 1M-context GLM support, `verdictMode`, `taskType`, real-time scope enforcement, `async` (soft-disable via `ZCODE_DISABLED=1`). |
 | **Git Worktrees** | `worktree_create`, `worktree_list`, `worktree_cleanup` | Isolated parallel branches, `copyEnv`, `symlinkDirs`, non-redundant `potentialConflicts` check. |
 | **Async Jobs** | `job_status`, `job_cancel`, `job_list` | Durable 30-min background execution paired with `server/wait-job.mjs` event-driven wakeup; also covers `dag_run` / `dag_resume`. |
 
@@ -183,6 +188,7 @@ trihelm/
     ├── index.mjs               # MCP stdio server & unified dispatch pipeline
     ├── wait-job.mjs            # Zero-token event-driven async job waiter
     ├── lib/
+    │   ├── cc-pool.mjs         # Zero-dependency Claude Code CLI parallel pool
     │   ├── worker-pool.mjs     # Shared hardened concurrency pool base
     │   ├── dsh-pool.mjs        # DeepSeek Harness ACP client & pool
     │   ├── zcode-pool.mjs      # ZCode app-server client & pool
@@ -196,7 +202,7 @@ trihelm/
     │   ├── errors.mjs          # Error & quota/rate-limit classifier
     │   ├── output.mjs          # Log compaction & oversized output spillover
     │   └── paths.mjs           # Cross-platform binary & config discovery
-    └── test/                   # 251 automated unit, integration, portability & E2E tests
+    └── test/                   # 284 automated unit, integration, portability & E2E tests
 ```
 
 Run the full test suite locally:

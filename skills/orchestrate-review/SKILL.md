@@ -2,21 +2,21 @@
 name: orchestrate-review
 description: >-
   Autonomous multi-model orchestration playbook for Antigravity (Gemini 4 Neon /
-  built-in Claude Opus 5.5), pooled DeepSeek Harness (dsh via ACP, DeepSeek
-  1214 1M context), local Codex CLI (GPT-6.3 Astra / GPT-6.2 Sol), and optional
-  ZCode (temporarily paused via `ZCODE_DISABLED=1`): pre-flight complexity
-  triage (L0/L1A/L1B/L2), parallel worktree fan-out, 2-failure escalation, brief
-  contracts with path ownership guardrails, 30-min async job tracking,
-  deterministic checks, adaptive routing telemetry (`taskType`), multi-objective
-  weighting (`preference`), lightweight `dag_run` / `dag_resume` DAG
-  orchestration with zero-LLM shell nodes and local re-planning,
+  built-in Claude Opus 5.5), pooled Claude Code CLI (`cc_run`, 3-worker pool),
+  local Codex CLI (GPT-6.3 Astra / GPT-6.2 Sol), and optional DSH / ZCode
+  (soft-disabled via `DSH_DISABLED=1` / `ZCODE_DISABLED=1`): pre-flight
+  complexity triage (L0/L1A/L1B/L2), parallel worktree fan-out, 2-failure
+  escalation, brief contracts with path ownership guardrails, 30-min async job
+  tracking, deterministic checks, adaptive routing telemetry (`taskType`),
+  multi-objective weighting (`preference`), lightweight `dag_run` / `dag_resume`
+  DAG orchestration with zero-LLM shell nodes and local re-planning,
   evidence-checked fresh-context structured Verdict cross-verification, and
   verify-before-rework triage.
 ---
 
-# 主控自主路由、多模型协作与验收规范（Trihelm v1.8.3）
+# 主控自主路由、多模型协作与验收规范（Trihelm v1.9.0）
 
-Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派单、Worktree 隔离与串行合并、失败升级、确定性检查与独立复查）**，统筹本机 **DeepSeek Harness（`dsh` 3 槽并发池，DeepSeek 1214 原生 1M 上下文 + 并行工具调用）**、**Codex CLI（`GPT-6.3 Astra` / `GPT-6.2 Sol`）** 以及 **Antigravity 本体模型（Gemini 4 Neon / 内建 Claude Opus 5.5）**（ZCode 目前因表现不佳已通过 `ZCODE_DISABLED=1` 暂时软停用，保留代码随时可恢复）。
+Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派单、Worktree 隔离与串行合并、失败升级、确定性检查与独立复查）**，统筹本机 **Claude Code CLI（`cc_run` 3 路并发池，默认沿用本机配置如 DeepSeek 1214 1M 上下文 + LSP + Context7 + `permissions.deny`）**、**Codex CLI（`GPT-6.3 Astra` / `GPT-6.2 Sol`）** 以及 **Antigravity 本体模型（Gemini 4 Neon / 内建 Claude Opus 5.5）**（DSH 与 ZCode 已通过 `DSH_DISABLED=1` / `ZCODE_DISABLED=1` 软停用，保留底层代码随时可一键恢复）。
 
 > **自主触发原则**：无需等用户点名具体后端，收到任务后直接按下方路由决策树自主分派，并在外派前用**一句话简报路由理由**；若用户明确指定模型或要求“你自己直接写”，立即服从用户覆盖。
 
@@ -26,7 +26,7 @@ Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派
 
 > **v1.8.0 新增**：池子推荐改为多目标加权，可在 `orchestrator_status` / `dag_run` / `dag_resume` 传 `preference: "balanced" | "quality" | "fast" | "economy"`，服务端会把成功率、返工后的端到端耗时和相对成本放在一起比较，并给出每个候选的 `breakdown` 与 `metrics`。新增 `dag_run` / `dag_resume`：把“2～4 条并行实现 → 本地 `shell` 校验 → 跨家族只读 `review`”写成一张 DAG 一次跑完；中途失败或额度暂停时用 `dag_resume` 就地改节点、加节点或跳过误报，已完成的节点不会重跑。
 
-> **v1.8.3 更新**：新增 `ZCODE_DISABLED=1` 软停用开关（零进程启动、自动退出路由与 DAG，保留底层代码随时可恢复）；**DSH（DeepSeek 1214）** 全面接管含 1M 大上下文在内的 L1A 主力（`WORKER_PROFILES.dsh.capabilities.largeContext = true`）；**GPT-6.3 Astra** 新增 `persistent` 防烧额度硬约束（严禁主控自动启用，仅用户明确要求且同步调大 `timeoutMs` 至 2–4 小时时才允许使用）。
+> **v1.9.0 更新**：新增零依赖 **Claude Code 3 路并发池（`cc_run` / `cc_close`，`server/lib/cc-pool.mjs`）**——写任务自动将 `forbiddenPaths` 注入临时 `permissions.deny` 做事前硬拦截，只读/复查模式强制 `--tools Read,Grep,Glob` + `--json-schema` 物理只读与结构化输出，并把精确的 4 项 Token 账单写入遥测；同时新增与 `ZCODE_DISABLED=1` 对称的 **`DSH_DISABLED=1`** / **`CC_DISABLED=1`** 软停用开关（零子进程启动，自动退出路由与 DAG），让主力 L1A 聚焦在单一高效率执行池上。
 
 ---
 
@@ -34,21 +34,21 @@ Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派
 
 | 层级 | 执行方 / 工具 | 默认模型 / 通道 | 核心甜点场景 | 避坑边界 |
 | :--- | :--- | :--- | :--- | :--- |
-| **L0 · 总控/直通（严守边界）** | **Antigravity 主控** | **Gemini 4 Neon (High)**（日常默认）或内建 **Opus 5.5** | 仓库全局测绘、拆单排兵、深度 Code Audit、文档/配置微调、**单文件小改（<30 行）**、终审与串行合并 | **严禁主控顺手接管多文件编码**：只要涉及 ≥2 个文件或 >30 行常规代码/单测，即使代码已读在上下文里，也默认先派给 DSH（L1A），不要主控硬写白烧额度 |
-| **L1A · 唯一默认编码、1M 大上下文与重构主力（DSH）** | `dsh_run` / `dsh_close` | **DeepSeek Harness 默认模型（DeepSeek 1214 · 1M 上下文）**（3 路 ACP 并发池；默认不硬写 `provider`/`model`，自动沿用本机 DSH 默认模型，兼容 `deepseek-flash` / `deepseek-v4.1-flash-1214` / `deepseek-v4-pro` 与 `auto/*` 路由名自动映射） | **默认硬触发 + 全面接管 L1A**：覆盖 ≥2 个文件或 >30 行的功能、Bug 修复、**中重度多文件重构、1M 整仓大上下文、较难算法实现、跨模块排错、批量单测与跨家族只读复查**；2～3 条独立轨道在 DSH 3 槽并发池配合 Worktree 并行跑；**保质量默认 `high`**（更难重构/算法/高危复查可用 `xhigh`，不支持时平滑跳过；只读查代码/样板/小改文档/简单单测用 `low`） | 仅当属于 L1B（初版美学前端/极高危架构级重构）、用户明确要求主控自己写、或 DSH 额度空/不可用时才绕过 |
-| **ZCode（暂时停用，可一键恢复）** | `zcode_run` / `zcode_close` | `ZCODE_DISABLED=1` 软禁用 | 当前因表现不佳**暂停默认派发**；保留底层 `zcode-pool.mjs` 代码，待模型表现恢复后移除 `mcp_config.json` 中的 `ZCODE_DISABLED` 即可重新启用 | 默认不主动派发，也不纳入跨家族复查 |
-| **L1B · 初版美学前端 & 极高危架构重构（额度较紧）** | **Antigravity 本体**（不调独立本地 `claude` CLI） | **内建 Claude Opus 5.5**（**初版前端美学通常优先**，无额度时由 **Gemini 4 Neon** 接手；默认 `medium` 档） | **初版美学前端/UI 视觉与交互设计（Opus 审美好）**、极高难度跨包架构级重构、复杂组件状态工程、要求一次 merge-ready 的核心主干 | 当前会话为 Gemini 4 Neon 遇到初版美学前端时，**先一句话通知并询问用户：切内建 Opus 5.5 负责（优先），还是直接由 Neon（本体）接手（Opus 没额度时直接由 Neon 扛，不交给 DSH 画初版视觉）**；常规及中重度重构、视觉定型后的常规增补和单测交给 DSH (1214) 省额度；不把默认配额兜底甩给 Opus |
-| **L1C · Codex 日常高频主力** | `codex_review` / `codex_run` | **GPT-6.2 Sol**（日常默认 `medium`；复杂排障/高危验收 `high`） | **Codex 侧默认首选**：DSH 改动的高风险 PR/Diff 独立交叉复查（高检出、低误报）、常规跨文件 Bug 排查、常规设计复核、轻量/中等编码及 DSH 兜底 | Neon / Opus 改动的常规跨家族复查可由升级后的 DSH (1214) 分担以省 Sol 额度；疑难排障先让 Sol (`high`) 或 Neon 攻关，确实解不动再升 Astra 6.3 |
+| **L0 · 总控/直通（严守边界）** | **Antigravity 主控** | **Gemini 4 Neon (High)**（日常默认）或内建 **Opus 5.5** | 仓库全局测绘、拆单排兵、深度 Code Audit、文档/配置微调、**单文件小改（<30 行）**、终审与串行合并 | **严禁主控顺手接管多文件编码**：只要涉及 ≥2 个文件或 >30 行常规代码/单测，即使代码已读在上下文里，也默认先派给 CC（`cc_run`, L1A），不要主控硬写白烧额度 |
+| **L1A · 唯一默认编码、1M 大上下文与重构主力（Claude Code）** | `cc_run` / `cc_close` | **Claude Code CLI 3 路并发池（默认沿用本机配置，如 DeepSeek 1214 · 1M 上下文）** | **默认硬触发 + 全面接管 L1A**：覆盖 ≥2 个文件或 >30 行的功能、Bug 修复、**中重度多文件重构、1M 整仓大上下文、较难算法实现、跨模块排错、批量单测与跨家族只读复查**；2～3 条独立轨道在 3 槽并发池配合 Worktree 并行跑；**保质量默认 `high`**，只读查代码/样板/简单单测用 `low` | 仅当属于 L1B（初版美学前端/极高危架构级重构）、用户明确要求主控自己写、或 CC 额度空/不可用时才绕过 |
+| **DSH & ZCode（软停用，可一键恢复）** | `dsh_run` / `zcode_run` | `DSH_DISABLED=1` / `ZCODE_DISABLED=1` 软禁用 | 避免在同一基座模型上维护多套重复执行外壳，当前默认软停用（零进程启动）；保留全部底层池代码，移除 `mcp_config.json` 中对应开关即可随时恢复 | 默认不主动派发，也不纳入跨家族复查 |
+| **L1B · 初版美学前端 & 极高危架构重构（额度较紧）** | **Antigravity 本体** | **内建 Claude Opus 5.5**（**初版前端美学通常优先**，无额度时由 **Gemini 4 Neon** 接手；默认 `medium` 档） | **初版美学前端/UI 视觉与交互设计（Opus 审美好）**、极高难度跨包架构级重构、复杂组件状态工程、要求一次 merge-ready 的核心主干 | 当前会话为 Gemini 4 Neon 遇到初版美学前端时，**先一句话通知并询问用户：切内建 Opus 5.5 负责（优先），还是直接由 Neon（本体）接手（Opus 没额度时直接由 Neon 扛）**；常规及中重度重构、视觉定型后的常规增补和单测交给 CC (`cc_run`) 省额度；不把默认配额兜底甩给 Opus |
+| **L1C · Codex 日常高频主力** | `codex_review` / `codex_run` | **GPT-6.2 Sol**（日常默认 `medium`；复杂排障/高危验收 `high`） | **Codex 侧默认首选**：CC 改动的高风险 PR/Diff 独立交叉复查（高检出、低误报）、常规跨文件 Bug 排查、常规设计复核、轻量/中等编码及 CC 兜底 | Neon / Opus 改动的常规跨家族复查可由 CC (`read_only` + `verdictMode: true`) 分担以省 Sol 额度；疑难排障先让 Sol (`high`) 或 Neon 攻关，确实解不动再升 Astra 6.3 |
 | **图像生成/编辑（优先）** | `codex_run`（内置 `$imagegen` / `image_gen`） | **ChatGPT 图像模型**（经 **GPT-6.2 Sol**, `low`/`medium` 调度，无需 `OPENAI_API_KEY`） | **所有位图生成与编辑首选**（照片、插画、UI 概念图、产品图、透明背景抠图、风格迁移），优先于 Antigravity 内建 `image-generator` | 绝不为此消耗 Astra 6.3 额度；传参考图/待修图用 `images: [...]`；项目素材通过 `workspace-write` + `allowedPaths` 落盘到工作区（或由主控从 `~/.codex/generated_images/` 复制）；仅当 ChatGPT 图像通道出错/配额空（先一句话汇报）或用户点名时再降级至内建 `image-generator` |
-| **L2 · 低频重型外脑（严格控频）** | `codex_run`（`async: true`） | **GPT-6.3 Astra**（`high` / `xhigh` / `max` / `ultra`；`persistent` 严禁自动启用） | **低频高门槛触发**：仅限前沿科研/数学/极难算法、Neon + Sol (`high`) 仍无法定位的跨服务并发/性能死锁、或连续失败 ≥ 2 次后的升级 | **严控调用频次**：日常审查/常规排障一律先用 DSH (1214) / Sol；确需调用时把精简上下文攒齐一次 `read-only` 问透，落地与复核交回 DSH/Sol，禁止零碎反复调 Astra 或做大段重写；**绝不自动开 `persistent`**（极易 ~35 分钟烧光 5 小时额度且常超 30 分钟默认超时，仅用户点名时可开并同步把 `timeoutMs` 设到 2–4 小时） |
+| **L2 · 低频重型外脑（严格控频）** | `codex_run`（`async: true`） | **GPT-6.3 Astra**（`high` / `xhigh` / `max` / `ultra`；`persistent` 严禁自动启用） | **低频高门槛触发**：仅限前沿科研/数学/极难算法、Neon + Sol (`high`) 仍无法定位的跨服务并发/性能死锁、或连续失败 ≥ 2 次后的升级 | **严控调用频次**：日常审查/常规排障一律先用 CC (`cc_run`) / Sol；确需调用时把精简上下文攒齐一次 `read-only` 问透，落地与复核交回 CC/Sol，禁止零碎反复调 Astra 或做大段重写；**绝不自动开 `persistent`**（极易 ~35 分钟烧光 5 小时额度且常超 30 分钟默认超时，仅用户点名时可开并同步把 `timeoutMs` 设到 2–4 小时） |
 
-### L1A 派单与并发规则（DSH 1214 主力）
+### L1A 派单与并发规则（Claude Code 3 路并发主力）
 
-当前 ZCode 已通过 `ZCODE_DISABLED=1` 暂时停用，L1A 编码、重构、1M 大上下文和单测统一走 **DSH（`dsh_run`）**：
+当前 DSH 与 ZCode 均通过 `DSH_DISABLED=1` / `ZCODE_DISABLED=1` 软停用，L1A 编码、重构、1M 大上下文和单测统一走 **Claude Code（`cc_run`）**：
 
-1. **单任务**：常规多文件改动、修 Bug、重构、算法、1M 整仓阅读/修改、批量单测均直接走 **`dsh_run`**（派单前先看 `orchestrator_status` 确认 DSH 未冷却且未满载——`busyWorkers >= maxConcurrency` 表示池内 worker 全在忙，支持 1–6 路并发）。
-2. **2～3 条独立轨道**：每条轨道单独 `worktree_create`，同时并发派发给 **DSH 3 槽并发池** 的多个 worker，各自隔离目录与 `allowedPaths`。
-3. **DSH 额度空/冷却时**：先一句话通知用户，首选推荐 **Codex Sol (`gpt-6.2-sol`)** 接手（不自动启用已停用的 ZCode，除非用户明确要求临时恢复）。
+1. **单任务**：常规多文件改动、修 Bug、重构、算法、1M 整仓阅读/修改、批量单测均直接走 **`cc_run`**（派单前先看 `orchestrator_status` 确认 CC 未冷却且未满载——`busyWorkers >= maxConcurrency` 表示池内 worker 全在忙，支持 1–6 路并发）。
+2. **2～3 条独立轨道**：每条轨道单独 `worktree_create`，同时并发派发给 **CC 3 槽并发池** 的多个 worker，各自隔离目录与 `allowedPaths`（写任务自动把 `forbiddenPaths` 注入临时 `permissions.deny`）。
+3. **CC 额度空/冷却时**：先一句话通知用户，首选推荐 **Codex Sol (`gpt-6.2-sol`)** 接手（不自动启用已软停用的 DSH/ZCode，除非用户明确要求恢复）。
 
 ### 自适应路由统计与 `taskType`（v1.7.0+）
 
@@ -70,7 +70,7 @@ Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派
 - `fast`：更看重端到端完成速度；
 - `economy`：更看重相对成本和每日软预算。
 
-速度依据的是**返工后的端到端有效耗时**，成本依据池子的相对 `costWeight` 和当天的软预算压力；这些只是排序权重，不会硬性拦住派单。用 `DSH_COST_WEIGHT` / `ZCODE_COST_WEIGHT` 调整相对成本，用 `DSH_DAILY_SOFT_CALLS` / `ZCODE_DAILY_SOFT_CALLS` 设每日软预算。偏好值写错会在 MCP 入口直接报 `Invalid preference`，不会带着错误参数去探测后端。
+速度依据的是**返工后的端到端有效耗时**，成本依据池子的相对 `costWeight` 和当天的软预算压力；这些只是排序权重，不会硬性拦住派单。用 `CC_COST_WEIGHT` / `DSH_COST_WEIGHT` / `ZCODE_COST_WEIGHT` 调整相对成本，用 `CC_DAILY_SOFT_CALLS` / `DSH_DAILY_SOFT_CALLS` / `ZCODE_DAILY_SOFT_CALLS` 设每日软预算。偏好值写错会在 MCP 入口直接报 `Invalid preference`，不会带着错误参数去探测后端。
 
 ### DAG 编排：`dag_run` / `dag_resume`（v1.8.0）
 
@@ -89,13 +89,13 @@ const run = await dag_run({
   autoWorktree: true,
   async: true,
   nodes: [
-    { id: "api", kind: "worker", backend: "dsh", taskType: "feature",
+    { id: "api", kind: "worker", backend: "cc", taskType: "feature",
       prompt: "实现 API 幂等修复", allowedPaths: ["src/api/**"] },
     // 每条并行 worktree 都在自己的 workspace 内做确定性校验和只读复查。
     { id: "api-test", kind: "shell", dependsOn: ["api"], argv: ["npm", "test"] },
     { id: "api-review", kind: "review", backend: "codex", dependsOn: ["api-test"],
       prompt: "只读复查 API 轨道，确认测试与 allowedPaths" },
-    { id: "ui", kind: "worker", backend: "dsh", taskType: "feature",
+    { id: "ui", kind: "worker", backend: "cc", taskType: "feature",
       prompt: "实现设置页交互", allowedPaths: ["src/ui/**"] },
     { id: "ui-test", kind: "shell", dependsOn: ["ui"], argv: ["npm", "test"] },
     { id: "ui-review", kind: "review", backend: "codex", dependsOn: ["ui-test"],
@@ -124,7 +124,7 @@ const run = await dag_run({
 
 | 模型 / 工具 | 轻量 / 查代码 / 标准单测 | 日常主力（默认甜点） | 复杂排障 / 高危验收 | 极限逃生舱（必配 `async: true`） |
 | :--- | :--- | :--- | :--- | :--- |
-| **DSH (`dsh_run`)**<br>*DeepSeek 1214 · 1M 上下文* | `low`（只读查代码、机械样板、小改文档配置、简单单测） | **`high`**（多文件功能、非平凡修 Bug、1M 大上下文与重构默认档，保完工质量；防发散靠逐文件落盘约束与默认异步，不降档伤质量） | **`xhigh`**（支持该档位的 1214 复杂重构/算法/高危复查；不支持时自动跳过）<br>**`high`**（常规复杂排障） | **`max`**（并发/安全关键逻辑或长程复杂模块攻坚，自动异步） |
+| **Claude Code (`cc_run`)**<br>*DeepSeek 1214 · 1M 上下文* | `low`（只读查代码、机械样板、小改文档配置、简单单测） | **`high`**（多文件功能、非平凡修 Bug、1M 大上下文与重构默认档，配合工具管控与 `CLAUDE.md` 兼顾质量与速度） | **`xhigh`**（复杂重构/算法/高危复查）<br>**`high`**（常规复杂排障） | **`max`**（并发/安全关键逻辑或长程复杂模块攻坚，自动异步） |
 | **Codex Sol（日常首选）**<br>*`gpt-6.2-sol` · `codex_review` / `codex_run`* | `low`（快速扫查） | **`medium`**（日常 PR / `verdictMode` 验收、轻量常规编码） | **`high`**（常规复杂排障、跨文件设计复核、高风险验收——先于 Astra 6.3 使用） | 确实攻不下再升 Astra 6.3 |
 | **Codex Astra（低频控频）**<br>*`gpt-6.3-astra` · `codex_run` (`async: true`)* | 严禁用于日常轻活/常规审查 | **`high`**（仅高门槛算法/重型架构，攒齐上下文单次调用） | **`xhigh`**（Neon + Sol 仍未解决的跨服务死锁、2 次失败级联诊断） | **`max` / `ultra`**（罕见逃生舱，必配 `read-only` + `async: true`）；**`persistent` 严禁自动启用**（仅用户明确点名且同步设置 2–4 小时 `timeoutMs`） |
 | **Antigravity 主控**<br>*Gemini 4 Neon / 内建 Opus 5.5* | Neon `medium` / `low`<br>Opus 5.5 `low` | **Neon `high`**<br>**Opus 5.5 `medium`** | Neon `high`→`xhigh`<br>Opus 5.5 `high`（Debug）/ `xhigh`（跨包大重构） | Neon `xhigh`<br>Opus 5.5 `max`（慎用，防跑成超长任务） |
@@ -133,7 +133,7 @@ const run = await dag_run({
 
 ## 三、标准 4 段派单契约（写代码任务必带）
 
-向 `dsh_run`、`zcode_run` 或 `codex_run` 派发修改任务时，Prompt 必须明确以下 4 段，并同步通过工具参数传入 `allowedPaths` / `forbiddenPaths` 做硬校验：
+向 `cc_run`、`dsh_run`、`zcode_run` 或 `codex_run` 派发修改任务时，Prompt 必须明确以下 4 段，并同步通过工具参数传入 `allowedPaths` / `forbiddenPaths` 做硬校验：
 
 ```text
 Owns (allowed paths): <明确可改的相对路径列表>
@@ -143,10 +143,10 @@ Done when: <必须通过的验证命令> passes and <可观测结果>.
 Report: 列出改动文件、实际执行命令的最后 10-20 行输出；凡未实测项必须标 "not measured"。同一障碍尝试超 2 次立即停止并向主控汇报。
 ```
 
-**DSH 派发示例**（默认不传 `provider` / `model`，自动沿用本机已配置的 DSH 默认模型）：
+**CC 派发示例**（默认不传 `model`，自动沿用本机 `~/.claude/settings.json` 配置）：
 
 ```js
-const job = await dsh_run({
+const job = await cc_run({
   cwd: worktreePath,
   taskId: "api-idempotency-fix",
   taskType: "bugfix",            // feature / bugfix / test / refactor / large_context / review
@@ -154,20 +154,19 @@ const job = await dsh_run({
   prompt: "按上面四段契约修复幂等键冲突，并补 3 条单测。",
   allowedPaths: ["src/api/**", "test/api/**"],
   forbiddenPaths: [".env*", ".git/"],
-  permissionPolicy: "allow_all", // 写任务必须显式允许编辑，且服务端会自动默认走 async (30min)
-  reasoningEffort: "high",       // 真实编码/修 Bug/1M 大上下文默认 high 保质量；难题/高危复查可用 xhigh；机械样板/极简单测用 low
+  permissionPolicy: "allow_all", // 写任务必须显式允许编辑，服务端自动注入 forbiddenPaths deny 并默认 async (30min)
+  reasoningEffort: "high",
   async: true
 });
 
-// 异步任务不会直接返回 sessionId：先等待并确认任务真正完成，再从结果里取 sessionId。
 const completed = await job_status({ jobId: job.jobId, waitSeconds: 30 });
 if (completed.status !== "completed") {
-  throw new Error(`DSH job ${job.jobId} did not complete: ${completed.status}`);
+  throw new Error(`CC job ${job.jobId} did not complete: ${completed.status}`);
 }
 const sessionId = completed.result.sessionId;
 
-// 收尾：必须以对象参数释放该 DSH 会话
-await dsh_close({ sessionId });
+// 收尾：释放追踪会话
+await cc_close({ sessionId });
 ```
 
 ---
@@ -199,9 +198,9 @@ await dsh_close({ sessionId });
    - 哪个后端/模型额度空或限流（附原因摘要）+ 当前进度；
    - 建议的接棒选项（按高配额优先排序），等用户确认后再切通道继续。
 3. **推荐接棒顺序（不把较紧的内建 Opus 5.5 作为常规默认第一兜底，需要时再选项列出）**：
-   - **DSH (`DeepSeek 1214`) 额度空** → 首选推荐 **Codex Sol (`gpt-6.2-sol`, `medium`)** 接手编码/单测（排在 Gemini 4 Neon / 较紧的 Opus 5.5 前面；仅当用户明确同意时才临时解除 `ZCODE_DISABLED` 启用 ZCode）。
-   - **Codex Astra (`gpt-6.3-astra`) 额度空** → 诊断/架构首选推荐 **Gemini 4 Neon (`high`/`xhigh`)**；偏实现推荐 **DSH (DeepSeek 1214, `xhigh`/`max`)**；若涉及复杂重构/架构也一并列出 **内建 Opus 5.5** 供选择（备注额度较紧）。
-   - **Codex Sol (`gpt-6.2-sol`) 额度空** → 换不同模型交叉复查：DSH 写的代码由 **Gemini 4 Neon** 主控亲自深度复核；主控写的代码推荐 **DSH (`read_only` + `verdictMode: true`)** 审。
+   - **CC (`cc_run`, DeepSeek 1214) 额度空** → 首选推荐 **Codex Sol (`gpt-6.2-sol`, `medium`)** 接手编码/单测（排在 Gemini 4 Neon / 较紧的 Opus 5.5 前面；DSH/ZCode 保持软停用，仅用户要求时恢复）。
+   - **Codex Astra (`gpt-6.3-astra`) 额度空** → 诊断/架构首选推荐 **Gemini 4 Neon (`high`/`xhigh`)**；偏实现推荐 **CC (`cc_run`, `xhigh`/`max`)**；若涉及复杂重构/架构也一并列出 **内建 Opus 5.5** 供选择（备注额度较紧）。
+   - **Codex Sol (`gpt-6.2-sol`) 额度空** → 换不同模型交叉复查：CC 写的代码由 **Gemini 4 Neon** 主控亲自深度复核；主控写的代码推荐 **CC (`read_only` + `verdictMode: true`)** 审。
    - **Antigravity 主控当前模型额度空** → 提示用户在顶部切换可用内置模型（Neon ↔ Opus 5.5，保留上下文），或在活跃 `/swarm` 中获用户批准后调用 `swarm(action: "model")` 切换。
 
 ---
@@ -233,11 +232,11 @@ await dsh_close({ sessionId });
 
      | 代码由谁写 | 首选复查方 | 备选 |
      | :--- | :--- | :--- |
-     | **DSH** (`dsh_run`, DeepSeek 1214) | **Codex Sol** (`gpt-6.2-sol`, `medium`/`high`, `verdictMode: true`) | **Gemini 4 Neon** 主控深度复查 |
-     | **内建 Neon / Opus 5.5** | **DSH** (`dsh_run`, DeepSeek 1214, `read_only` + `verdictMode: true`) | **Codex Sol** (`medium`/`high`) |
-     | **Codex Sol** | **DSH** (`dsh_run`, DeepSeek 1214, `read_only` + `verdictMode: true`) | 仅极端安全/并发核心才动用 **Astra 6.3** (`gpt-6.3-astra`, `read-only`) |
+     | **CC** (`cc_run`, DeepSeek 1214) | **Codex Sol** (`gpt-6.2-sol`, `medium`/`high`, `verdictMode: true`) | **Gemini 4 Neon** 主控深度复查 |
+     | **内建 Neon / Opus 5.5** | **CC** (`cc_run`, `read_only` + `verdictMode: true`，物理只读 + `--json-schema`) | **Codex Sol** (`medium`/`high`) |
+     | **Codex Sol** | **CC** (`cc_run`, `read_only` + `verdictMode: true`) | 仅极端安全/并发核心才动用 **Astra 6.3** (`gpt-6.3-astra`, `read-only`) |
 
-     DSH 写的高风险代码由 **Codex Sol**（`codex_run(model: "gpt-6.2-sol", verdictMode: true)`，日常 `medium` / 高风险 `high`，或 `codex_review`）独立复查；主控写的代码优先由升级后的 **DSH (DeepSeek 1214)** 复查以节省 Sol 额度；极高风险核心改动再按上表升级复查。
+     CC 写的高风险代码由 **Codex Sol**（`codex_run(model: "gpt-6.2-sol", verdictMode: true)`，日常 `medium` / 高风险 `high`，或 `codex_review`）独立复查；主控写的代码优先由 **CC (`cc_run`, `read_only` + `verdictMode: true`)** 复查以节省 Sol 额度；极高风险核心改动再按上表升级复查。
 4. **返工前先核实证据（verify-before-rework）**：复查结果里每条问题都带 `confidence`（`high`/`medium`/`low`）和 `trigger_path`（具体调用路径、触发条件或最小复现）。服务端会拿文件路径和行号去仓库里核对，对不上就在 `evidenceWarnings`（任务结果里的 `verdictEvidenceWarnings`）中列出原因，同时完整保留原始结论：
    - 文件不存在、指向目录、路径越出工作目录、行号超过文件长度、行范围倒着写；
    - 高危问题却标了 `confidence: "low"`，或者根本没有 `trigger_path`。
@@ -249,14 +248,14 @@ await dsh_close({ sessionId });
    - `evidenceWarnings` 既不是“代码一定有问题”的结论，也不是可以随手丢掉的噪音：核实后要么带着证据返工，要么记录成误报。
 5. **交付或返工（汇报一律说人话）**：向用户汇报进度、报错和最终结果时直接说人话，不堆“门控/门禁/断言/爆炸半径/异构裁决”这类黑话，讲清楚改了什么、跑没跑通、有没有问题即可；`REJECTED` 则复用原实现方 `sessionId`/`threadId` 附带核实过的问题清单返工。
 
-### 2. 多模块真并行写模式（Git Worktree + DSH 3 槽并发池）
+### 2. 多模块真并行写模式（Git Worktree + CC 3 槽并发池）
 当任务可清晰拆分为 2～3 个互不重叠的独立模块（如 `@api`、`@ui`、`@tests`）时：
 1. **建隔离区**：调用 `worktree_create(repoCwd, name, symlinkDirs: [...])` 获取独立 `worktreePath` 与 `orch/*` 分支（默认不复制 `.env*`，仅在用户明确需要时再传 `copyEnv: true`）。
-2. **真并行派发**：将各自 `worktreePath` 作为 `cwd`、各自模块路径作为 `allowedPaths`，并发派发多路 `dsh_run(..., async: true)`（需要时可辅以 `codex_run(..., async: true)`），互不抢同一个 `cwd`。
+2. **真并行派发**：将各自 `worktreePath` 作为 `cwd`、各自模块路径作为 `allowedPaths`，并发派发多路 `cc_run(..., async: true)`（需要时可辅以 `codex_run(..., async: true)`），互不抢同一个 `cwd`。
 3. **独立验收**：各轨道在对应 `worktreePath` 内先跑确定性测试，再按上方对照表换另一个模型做 `verdictMode: true` 只读复查。
 4. **冲突预检 + 主控串行合并与清理**：合并前先调用 `worktree_list(repoCwd)` 检查 `mergeWithMain` 和 `potentialConflicts`（已提交的干净分支走只读 `git merge-tree` 真冲突检查，有未提交改动时自动退回文件名重合检查，绝不重复报两套）；**绝不让子 Agent 自动解合并冲突**；由主控在主仓库逐一审 diff 并串行合并/cherry-pick，最后调用 `worktree_cleanup(repoCwd, worktreePath, deleteBranch: true)` 清理现场。
 
 ### 3. 会话卫生
-- **返工**：复用原实现方的 `sessionId`（DSH / ZCode 并发池按亲和路由回原进程）或 `threadId`（Codex）。
+- **返工**：复用原实现方的 `sessionId`（CC `--resume` / DSH / ZCode）或 `threadId`（Codex）。
 - **验收**：永远开新会话（`verdictMode: true` 强制拒绝传 `sessionId`/`threadId`）。
-- **收尾**：任务结束后调用 `dsh_close({ sessionId })` 或 `zcode_close({ sessionId })` 释放会话；清理已合并的临时 Worktree。
+- **收尾**：任务结束后调用 `cc_close({ sessionId })`（或 `dsh_close` / `zcode_close`）释放会话；清理已合并的临时 Worktree。
