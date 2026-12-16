@@ -13,7 +13,7 @@ function isExistingFile(filePath) {
 
 export function findInPath(
   names,
-  { env = process.env, platform = process.platform } = {}
+  { env = process.env, platform = process.platform, exts: extsOverride = null } = {}
 ) {
   const pathVar = env?.PATH || env?.Path || "";
   if (!pathVar) return null;
@@ -26,7 +26,9 @@ export function findInPath(
 
   const candidates = Array.isArray(names) ? names : [names];
   const exts =
-    platform === "win32"
+    Array.isArray(extsOverride)
+      ? extsOverride
+      : platform === "win32"
       ? (env?.PATHEXT || ".EXE;.CMD;.BAT;.COM")
           .split(";")
           .map((e) => e.trim())
@@ -103,7 +105,7 @@ export function resolveClaudeBin({
   platform = process.platform,
   homeDir = os.homedir(),
   existsSync = fs.existsSync,
-  pathEnv = env?.PATH,
+  pathEnv = env?.PATH ?? env?.Path,
 } = {}) {
   const explicit = env?.CLAUDE_BIN?.trim();
   if (explicit) return explicit;
@@ -112,9 +114,12 @@ export function resolveClaudeBin({
     findInPath(names, {
       env: { ...env, PATH: pathEnv ?? "", Path: pathEnv ?? "" },
       platform,
+      // cc-pool spawns with shell:false, so Windows .cmd/.bat shims are not
+      // executable directly; only native executables are valid candidates.
+      ...(platform === "win32" ? { exts: [".exe"] } : {}),
     });
   const fromPath = findWithPath(
-    platform === "win32" ? ["claude.exe", "claude.cmd", "claude"] : ["claude"]
+    platform === "win32" ? ["claude.exe", "claude"] : ["claude"]
   );
   if (fromPath) return fromPath;
 
@@ -142,11 +147,6 @@ export function resolveClaudeBin({
             "claude.exe"
           ),
           path.join(homeDir, ".local", "bin", "claude.exe"),
-          path.join(
-            env?.APPDATA || path.join(homeDir, "AppData", "Roaming"),
-            "npm",
-            "claude.cmd"
-          ),
         ]
       : [
           path.join(homeDir, ".local", "bin", "claude"),

@@ -321,7 +321,8 @@ test("paths.mjs resolves Claude bin via env override, PATH lookup, platform fall
       claudeLocal
     );
 
-    // Windows fallbacks use LOCALAPPDATA / APPDATA (or home-derived defaults).
+    // Windows fallbacks use LOCALAPPDATA (or home-derived defaults) and only
+    // native executables; .cmd shims are not spawnable with shell:false.
     const localAppData = path.join(tmp, "AppData", "Local");
     const winPrograms = path.join(localAppData, "Programs", "claude", "claude.exe");
     assert.equal(
@@ -342,7 +343,35 @@ test("paths.mjs resolves Claude bin via env override, PATH lookup, platform fall
         homeDir: fakeHome,
         existsSync: onlyExists(winNpm),
       }),
-      winNpm
+      "claude"
+    );
+
+    // Windows PATH discovery honors env.Path and skips .cmd shims.
+    const winBin = path.join(tmp, "win-bin");
+    fs.mkdirSync(winBin, { recursive: true });
+    const winClaudeExe = path.join(winBin, "claude.exe");
+    fs.writeFileSync(winClaudeExe, "mock", "utf8");
+    fs.writeFileSync(path.join(winBin, "claude.cmd"), "mock", "utf8");
+    assert.equal(
+      resolveClaudeBin({
+        env: { Path: winBin },
+        platform: "win32",
+        homeDir: fakeHome,
+        existsSync: () => false,
+      }),
+      winClaudeExe
+    );
+    const cmdOnlyDir = path.join(tmp, "win-cmd-only");
+    fs.mkdirSync(cmdOnlyDir, { recursive: true });
+    fs.writeFileSync(path.join(cmdOnlyDir, "claude.cmd"), "mock", "utf8");
+    assert.equal(
+      resolveClaudeBin({
+        env: { PATH: cmdOnlyDir },
+        platform: "win32",
+        homeDir: fakeHome,
+        existsSync: () => false,
+      }),
+      "claude"
     );
 
     // 4. Safe bare default when nothing exists.

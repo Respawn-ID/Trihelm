@@ -68,7 +68,46 @@ log({
 
 const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
 
-if (prompt.includes("ERROR_RESULT")) {
+if (prompt.includes("UTF8_SPLIT")) {
+  const sessionId = "sess-utf8";
+  const line =
+    JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      session_id: sessionId,
+      result: "FINAL:中文回复完成",
+      usage: { input_tokens: 3, output_tokens: 4 },
+    }) + "\\n";
+  const buf = Buffer.from(line, "utf8");
+  const marker = Buffer.from("中", "utf8");
+  const idx = buf.indexOf(marker);
+  const splitAt = idx >= 0 ? idx + 1 : Math.floor(buf.length / 2);
+  process.stdout.write(buf.subarray(0, splitAt));
+  setTimeout(() => {
+    process.stdout.write(buf.subarray(splitAt));
+    process.exit(0);
+  }, 20);
+} else if (prompt.includes("ERRORS_ARRAY")) {
+  emit({ type: "system", subtype: "init", session_id: "sess-errors", model: "claude-test-model" });
+  emit({
+    type: "result",
+    subtype: "error_during_execution",
+    is_error: true,
+    errors: ["rate limit reached", 123, "   "],
+    result: "",
+    session_id: "sess-errors",
+  });
+  process.exit(0);
+} else if (prompt.includes("NO_RESULT")) {
+  emit({ type: "system", subtype: "init", session_id: "sess-noresult", model: "claude-test-model" });
+  emit({
+    type: "assistant",
+    session_id: "sess-noresult",
+    message: { model: "claude-test-model", content: [{ type: "text", text: "partial output" }] },
+  });
+  process.exit(0);
+} else if (prompt.includes("ERROR_RESULT")) {
   emit({ type: "system", subtype: "init", session_id: "sess-error", model: "claude-test-model" });
   emit({
     type: "result",
@@ -78,14 +117,16 @@ if (prompt.includes("ERROR_RESULT")) {
     session_id: "sess-error",
   });
   process.exit(0);
-}
-
-if (prompt.includes("EXIT_NONZERO")) {
+} else if (prompt.includes("EXIT_NONZERO")) {
   process.stderr.write("fake claude crashed hard\\n");
   process.exit(2);
-}
-
-if (prompt.includes("HANG")) {
+} else if (prompt.includes("STUBBORN")) {
+  process.on("SIGTERM", () => {
+    log({ kind: "stubborn-sigterm-ignored", prompt });
+  });
+  log({ kind: "stubborn", prompt });
+  setTimeout(() => process.exit(0), 600);
+} else if (prompt.includes("HANG")) {
   log({ kind: "hang", prompt });
   setInterval(() => {}, 1000);
 } else {
@@ -225,14 +266,17 @@ test("extractClaudeUsage extracts token metrics, thinking fallbacks, and total c
     usage: {
       input_tokens: 100,
       cache_read_input_tokens: 40,
+      cache_creation_input_tokens: 25,
       output_tokens: 55,
       output_tokens_details: { thinking_tokens: 12 },
     },
     total_cost_usd: 0.25,
   });
   assert.deepEqual(full, {
-    inputTokens: 100,
+    inputTokens: 165,
+    uncachedInputTokens: 100,
     cachedInputTokens: 40,
+    cacheCreationInputTokens: 25,
     outputTokens: 55,
     thinkingTokens: 12,
     costUsd: 0.25,
@@ -240,7 +284,12 @@ test("extractClaudeUsage extracts token metrics, thinking fallbacks, and total c
 
   // modelUsage[].thinkingTokens fallback when output_tokens_details is absent.
   const modelFallback = extractClaudeUsage({
-    usage: { input_tokens: 5, cache_read_input_tokens: 2, output_tokens: 9 },
+    usage: {
+      input_tokens: 5,
+      cached_input_tokens: 2,
+      cacheCreationInputTokens: 3,
+      output_tokens: 9,
+    },
     modelUsage: {
       "model-a": { thinkingTokens: 7 },
       "model-b": { thinkingTokens: 3 },
@@ -249,22 +298,28 @@ test("extractClaudeUsage extracts token metrics, thinking fallbacks, and total c
     total_cost_usd: 0.5,
   });
   assert.equal(modelFallback.thinkingTokens, 10);
-  assert.equal(modelFallback.inputTokens, 5);
+  assert.equal(modelFallback.inputTokens, 10);
+  assert.equal(modelFallback.uncachedInputTokens, 5);
   assert.equal(modelFallback.cachedInputTokens, 2);
+  assert.equal(modelFallback.cacheCreationInputTokens, 3);
   assert.equal(modelFallback.outputTokens, 9);
   assert.equal(modelFallback.costUsd, 0.5);
 
   // Missing / malformed inputs degrade to zeros and null cost.
   assert.deepEqual(extractClaudeUsage(null), {
     inputTokens: 0,
+    uncachedInputTokens: 0,
     cachedInputTokens: 0,
+    cacheCreationInputTokens: 0,
     outputTokens: 0,
     thinkingTokens: 0,
     costUsd: null,
   });
   assert.deepEqual(extractClaudeUsage({ usage: { input_tokens: -3, output_tokens: "abc" } }), {
     inputTokens: 0,
+    uncachedInputTokens: 0,
     cachedInputTokens: 0,
+    cacheCreationInputTokens: 0,
     outputTokens: 0,
     thinkingTokens: 0,
     costUsd: null,
@@ -385,8 +440,10 @@ test("ClaudeCodePool parses stream-json, emits onProgress, forwards --resume, an
     assert.equal(first.toolCalls[0].name, "Read");
     assert.equal(first.toolCalls[0].status, "completed");
     assert.deepEqual(first.usage, {
-      inputTokens: 11,
+      inputTokens: 18,
+      uncachedInputTokens: 11,
       cachedInputTokens: 7,
+      cacheCreationInputTokens: 0,
       outputTokens: 23,
       thinkingTokens: 5,
       costUsd: 0.0123,
@@ -437,7 +494,6 @@ test("ClaudeCodePool read-only mode, outputSchema, structured_output fallback, a
     const readOnly = await pool.runTurn({
       prompt: "TAG:readonly",
       outputSchema: schema,
-      isolateMcp: true,
     });
     assert.deepEqual(readOnly.structuredOutput, null);
     assert.equal(readOnly.response, "FINAL:TAG:readonly");
@@ -452,29 +508,53 @@ test("ClaudeCodePool read-only mode, outputSchema, structured_output fallback, a
     });
     assert.equal(structured.response, JSON.stringify(structured.structuredOutput));
 
+    const explicitNoIsolate = await pool.runTurn({
+      prompt: "TAG:no-mcp-isolation",
+      isolateMcp: false,
+      forbiddenPaths: ["secret/**"],
+    });
+    assert.equal(explicitNoIsolate.response, "FINAL:TAG:no-mcp-isolation");
+
     const logs = readLog(logFile).filter((entry) => entry.kind === "run");
-    assert.equal(logs.length, 2);
+    assert.equal(logs.length, 3);
 
     const args = logs[0].args;
     const toolsIdx = args.indexOf("--tools");
     assert.ok(toolsIdx !== -1, "--tools passed in read-only mode");
     assert.equal(args[toolsIdx + 1], "Read,Grep,Glob");
-    assert.ok(!args.includes("--settings"), "read-only mode does not pass --settings");
+    const settingsIdx = args.indexOf("--settings");
+    assert.ok(settingsIdx !== -1, "read-only mode always passes --settings to disable hooks");
+    assert.equal(logs[0].settingsExisted, true, "read-only settings file exists during execution");
+    assert.deepEqual(JSON.parse(logs[0].settingsContent), { disableAllHooks: true });
+    assert.equal(fs.existsSync(logs[0].settingsPath), false, "read-only settings file removed");
     const schemaIdx = args.indexOf("--json-schema");
     assert.ok(schemaIdx !== -1, "--json-schema passed");
     assert.deepEqual(JSON.parse(args[schemaIdx + 1]), schema);
     const mcpIdx = args.indexOf("--mcp-config");
-    assert.ok(args.includes("--strict-mcp-config"));
+    assert.ok(args.includes("--strict-mcp-config"), "read-only isolates MCP by default");
     assert.equal(args[mcpIdx + 1], '{"mcpServers":{}}');
     const permIdx = args.indexOf("--permission-mode");
     assert.equal(args[permIdx + 1], "bypassPermissions");
 
-    // Second turn without isolateMcp must not include MCP isolation flags.
+    // Second read-only turn without isolateMcp also isolates MCP by default
+    // and disables hooks.
     const args2 = logs[1].args;
-    assert.ok(!args2.includes("--strict-mcp-config"));
-    assert.ok(!args2.includes("--mcp-config"));
-    assert.ok(!args2.includes("--settings"));
+    assert.ok(args2.includes("--strict-mcp-config"));
+    assert.ok(args2.includes("--mcp-config"));
+    assert.ok(args2.includes("--settings"));
+    assert.deepEqual(JSON.parse(logs[1].settingsContent), { disableAllHooks: true });
     assert.ok(args2.includes("--tools"));
+
+    // Explicit isolateMcp: false opts out of MCP isolation, while hooks stay
+    // disabled and forbiddenPaths still produce deny rules.
+    const args3 = logs[2].args;
+    assert.ok(!args3.includes("--strict-mcp-config"));
+    assert.ok(!args3.includes("--mcp-config"));
+    assert.ok(args3.includes("--settings"));
+    assert.deepEqual(JSON.parse(logs[2].settingsContent), {
+      disableAllHooks: true,
+      permissions: { deny: ["Edit(secret/**)", "Write(secret/**)"] },
+    });
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -514,6 +594,10 @@ test("ClaudeCodePool write mode with forbiddenPaths writes a temporary deny sett
           "Write(tests/**)",
           "Edit(.env)",
           "Write(.env)",
+          "Read(.env)",
+          "Read(.env.*)",
+          "Read(**/.env)",
+          "Read(**/.env.*)",
         ],
       },
     });
@@ -522,7 +606,8 @@ test("ClaudeCodePool write mode with forbiddenPaths writes a temporary deny sett
     assert.equal(fs.existsSync(entry.settingsPath), false, "settings file removed");
     assert.equal(fs.existsSync(path.dirname(entry.settingsPath)), false, "temp dir removed");
 
-    // allow_all without forbiddenPaths does not create a settings file.
+    // allow_all without forbiddenPaths still denies reading sensitive files
+    // by default.
     const noForbidden = await pool.runTurn({
       prompt: "TAG:write-nodeny",
       permissionPolicy: "allow_all",
@@ -531,7 +616,26 @@ test("ClaudeCodePool write mode with forbiddenPaths writes a temporary deny sett
     assert.equal(noForbidden.permissionPolicy, "allow_all");
     const logs2 = readLog(logFile).filter((entry) => entry.kind === "run");
     assert.equal(logs2.length, 2);
-    assert.ok(!logs2[1].args.includes("--settings"));
+    const settingsIdx2 = logs2[1].args.indexOf("--settings");
+    assert.ok(settingsIdx2 !== -1);
+    assert.deepEqual(JSON.parse(logs2[1].settingsContent), {
+      permissions: {
+        deny: ["Read(.env)", "Read(.env.*)", "Read(**/.env)", "Read(**/.env.*)"],
+      },
+    });
+    assert.equal(fs.existsSync(logs2[1].settingsPath), false);
+
+    // allowSensitiveFiles: true with no forbiddenPaths needs no settings file.
+    const sensitiveAllowed = await pool.runTurn({
+      prompt: "TAG:write-sensitive",
+      permissionPolicy: "allow_all",
+      forbiddenPaths: [],
+      allowSensitiveFiles: true,
+    });
+    assert.equal(sensitiveAllowed.permissionPolicy, "allow_all");
+    const logs3 = readLog(logFile).filter((entry) => entry.kind === "run");
+    assert.equal(logs3.length, 3);
+    assert.ok(!logs3[2].args.includes("--settings"));
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -605,7 +709,8 @@ test("ClaudeCodePool rejects is_error result events and non-zero exits with desc
       (err) => {
         assert.match(err.message, /Claude Code reported an error/);
         assert.match(err.message, /fake claude reported an error/);
-        assert.equal(err.result, "fake claude reported an error");
+        assert.match(err.message, /error_during_execution/);
+        assert.match(err.result, /fake claude reported an error/);
         return true;
       }
     );
@@ -667,9 +772,9 @@ test("ClaudeCodePool closeSession and dispose work cleanly", async () => {
     assert.equal(pool.getPoolStats().busyWorkers, 1);
     assert.equal(pool.getPoolStats().queuedWaiters, 1);
 
-    pool.dispose();
-    await hangingRejection;
-    await queuedRejection;
+    const disposeDone = pool.dispose();
+    assert.equal(typeof disposeDone?.then, "function", "dispose returns a promise");
+    await Promise.all([hangingRejection, queuedRejection, disposeDone]);
     assert.equal(pool.getPoolStats().busyWorkers, 0);
     assert.equal(pool.getPoolStats().queuedWaiters, 0);
     assert.equal(pool.getPoolStats().boundSessions, 0);
@@ -681,6 +786,295 @@ test("ClaudeCodePool closeSession and dispose work cleanly", async () => {
         return true;
       }
     );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ClaudeCodePool waits for child exit before releasing slot and deleting temp settings dir", async () => {
+  const tmp = makeTempDir("trihelm-cc-wait-exit-");
+  try {
+    const logFile = path.join(tmp, "wait.log");
+    const script = writeFakeClaude(tmp, logFile);
+    const events = [];
+    const settingsByPrompt = new Map();
+    const closeAtByPrompt = new Map();
+    let active = 0;
+    let maxActive = 0;
+    const pool = new ClaudeCodePool({
+      claudeBin: script,
+      maxConcurrency: 1,
+      killGraceMs: 2_000,
+      env: { ...process.env },
+      spawnImpl: (bin, args, spawnOptions) => {
+        const prompt = args[args.indexOf("-p") + 1];
+        const settingsIdx = args.indexOf("--settings");
+        if (settingsIdx !== -1) settingsByPrompt.set(prompt, args[settingsIdx + 1]);
+        const child = spawn(process.execPath, [script, ...args], spawnOptions);
+        events.push({ kind: "spawn", prompt, at: Date.now() });
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        child.on("close", () => {
+          active -= 1;
+          const at = Date.now();
+          closeAtByPrompt.set(prompt, at);
+          events.push({ kind: "close", prompt, at });
+        });
+        return child;
+      },
+    });
+
+    // Timeout: STUBBORN ignores SIGTERM and self-exits at ~600ms, so the
+    // turn must not reject or free its slot before the child actually closes.
+    const first = pool.runTurn({ prompt: "STUBBORN timeout", timeoutMs: 300 });
+    const second = pool.runTurn({ prompt: "TAG:second", timeoutMs: 5_000 });
+    let rejectAt = null;
+    const firstRejection = assert.rejects(
+      () => first,
+      (err) => {
+        rejectAt = Date.now();
+        assert.equal(err.code, "CC_TIMEOUT");
+        assert.match(err.message, /timed out after 300ms/);
+        return true;
+      }
+    );
+    await delay(450);
+    assert.equal(
+      events.filter((event) => event.kind === "spawn").length,
+      1,
+      "second turn does not spawn while the first child is still alive"
+    );
+    const settingsPath = settingsByPrompt.get("STUBBORN timeout");
+    assert.ok(settingsPath, "read-only turn wrote a temp settings file");
+    assert.equal(
+      fs.existsSync(path.dirname(settingsPath)),
+      true,
+      "temp settings dir survives until the child exits"
+    );
+    await firstRejection;
+    const firstCloseAt = closeAtByPrompt.get("STUBBORN timeout");
+    assert.ok(firstCloseAt !== null && firstCloseAt !== undefined);
+    assert.ok(rejectAt >= firstCloseAt, "timeout rejects only after the child closes");
+    assert.equal(
+      fs.existsSync(path.dirname(settingsPath)),
+      false,
+      "temp settings dir removed after child exit"
+    );
+    const secondResult = await second;
+    assert.match(secondResult.response, /TAG:second/);
+    assert.equal(maxActive, 1, "never more than one child at a time");
+    const secondSpawn = events.find(
+      (event) => event.kind === "spawn" && event.prompt.includes("TAG:second")
+    );
+    assert.ok(secondSpawn && secondSpawn.at >= firstCloseAt, "second spawn happens after first child exit");
+
+    // Abort follows the same wait-for-exit contract.
+    const controller = new AbortController();
+    const abortTurn = pool.runTurn({
+      prompt: "STUBBORN abort",
+      timeoutMs: 30_000,
+      signal: controller.signal,
+    });
+    let abortRejectAt = null;
+    const abortRejection = assert.rejects(
+      () => abortTurn,
+      (err) => {
+        abortRejectAt = Date.now();
+        assert.equal(err.name, "AbortError");
+        return true;
+      }
+    );
+    // Wait until the stubborn child has installed its SIGTERM handler before
+    // aborting, so the kill signal is actually ignored rather than racing startup.
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      if (readLog(logFile).some((entry) => entry.kind === "stubborn" && entry.prompt === "STUBBORN abort")) break;
+      await delay(10);
+    }
+    controller.abort();
+    await delay(200);
+    const abortSettingsPath = settingsByPrompt.get("STUBBORN abort");
+    assert.ok(abortSettingsPath);
+    assert.equal(
+      fs.existsSync(path.dirname(abortSettingsPath)),
+      true,
+      "aborted turn keeps temp dir while child is still alive"
+    );
+    await abortRejection;
+    const abortCloseAt = closeAtByPrompt.get("STUBBORN abort");
+    assert.ok(abortCloseAt !== null && abortCloseAt !== undefined);
+    assert.ok(abortRejectAt >= abortCloseAt, "abort rejects only after the child closes");
+    assert.equal(fs.existsSync(path.dirname(abortSettingsPath)), false);
+    assert.equal(pool.getPoolStats().busyWorkers, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ClaudeCodePool enforces deadlineAt while queued and skips onBeforeExecute for expired/aborted turns", async () => {
+  const tmp = makeTempDir("trihelm-cc-deadline-");
+  try {
+    const logFile = path.join(tmp, "deadline.log");
+    const script = writeFakeClaude(tmp, logFile);
+    const spawnedPrompts = [];
+    const hookCalls = [];
+    const pool = new ClaudeCodePool({
+      claudeBin: script,
+      maxConcurrency: 1,
+      env: { ...process.env },
+      spawnImpl: (bin, args, spawnOptions) => {
+        const prompt = args[args.indexOf("-p") + 1];
+        spawnedPrompts.push(prompt);
+        return spawn(process.execPath, [script, ...args], spawnOptions);
+      },
+    });
+
+    const blocker = pool.runTurn({ prompt: "SLEEP:300", timeoutMs: 5_000 });
+    const expired = pool.runTurn({
+      prompt: "TAG:expired",
+      deadlineAt: Date.now() + 60,
+      timeoutMs: 5_000,
+      onBeforeExecute: () => hookCalls.push("expired"),
+    });
+    const queuedController = new AbortController();
+    const aborted = pool.runTurn({
+      prompt: "TAG:aborted",
+      timeoutMs: 5_000,
+      signal: queuedController.signal,
+      onBeforeExecute: () => hookCalls.push("aborted"),
+    });
+    const expiredRejection = assert.rejects(
+      () => expired,
+      (err) => {
+        assert.equal(err.code, "CC_TIMEOUT");
+        assert.match(err.message, /timed out/i);
+        return true;
+      }
+    );
+    const abortedRejection = assert.rejects(
+      () => aborted,
+      (err) => {
+        assert.equal(err.name, "AbortError");
+        return true;
+      }
+    );
+    setTimeout(() => queuedController.abort(), 40);
+    await expiredRejection;
+    await abortedRejection;
+    await assert.rejects(
+      () =>
+        pool.runTurn({
+          prompt: "TAG:past-deadline",
+          deadlineAt: Date.now() - 10,
+          onBeforeExecute: () => hookCalls.push("past"),
+        }),
+      (err) => {
+        assert.equal(err.code, "CC_TIMEOUT");
+        return true;
+      }
+    );
+    assert.deepEqual(hookCalls, [], "onBeforeExecute never runs for queue-expired/aborted turns");
+
+    const blockerResult = await blocker;
+    assert.match(blockerResult.response, /SLEEP:300/);
+    assert.deepEqual(spawnedPrompts, ["SLEEP:300"], "expired/aborted queued turns never spawn");
+    assert.equal(pool.getPoolStats().busyWorkers, 0);
+    assert.equal(pool.getPoolStats().queuedWaiters, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ClaudeCodePool runs onBeforeExecute after admission and before spawn; hook failures clean up", async () => {
+  const tmp = makeTempDir("trihelm-cc-hook-");
+  try {
+    const logFile = path.join(tmp, "hook.log");
+    const script = writeFakeClaude(tmp, logFile);
+    const events = [];
+    let spawnCount = 0;
+    const pool = new ClaudeCodePool({
+      claudeBin: script,
+      maxConcurrency: 1,
+      env: { ...process.env },
+      spawnImpl: (bin, args, spawnOptions) => {
+        const prompt = args[args.indexOf("-p") + 1];
+        events.push(`spawn:${prompt}`);
+        spawnCount += 1;
+        return spawn(process.execPath, [script, ...args], spawnOptions);
+      },
+    });
+
+    const first = pool.runTurn({ prompt: "SLEEP:120" });
+    const second = pool.runTurn({
+      prompt: "TAG:hooked",
+      onBeforeExecute: () => {
+        events.push("hook");
+      },
+    });
+    await Promise.all([first, second]);
+    assert.deepEqual(events, ["spawn:SLEEP:120", "hook", "spawn:TAG:hooked"]);
+
+    const before = spawnCount;
+    await assert.rejects(
+      () =>
+        pool.runTurn({
+          prompt: "TAG:hook-throws",
+          onBeforeExecute: () => {
+            throw new Error("snapshot failed");
+          },
+        }),
+      /snapshot failed/
+    );
+    assert.equal(spawnCount, before, "hook failure does not spawn a child");
+    assert.equal(pool.getPoolStats().busyWorkers, 0);
+    assert.equal(pool.getPoolStats().queuedWaiters, 0);
+    const healthy = await pool.runTurn({ prompt: "TAG:after-hook-error" });
+    assert.match(healthy.response, /TAG:after-hook-error/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ClaudeCodePool decodes split multibyte UTF-8 chunks and rejects clean exits without a result event", async () => {
+  const tmp = makeTempDir("trihelm-cc-utf8-");
+  try {
+    const logFile = path.join(tmp, "utf8.log");
+    const script = writeFakeClaude(tmp, logFile);
+    const pool = makePool(tmp, script);
+
+    const split = await pool.runTurn({ prompt: "TAG:UTF8_SPLIT" });
+    assert.equal(split.response, "FINAL:中文回复完成");
+    assert.ok(!split.response.includes("\uFFFD"), "no replacement characters from split UTF-8");
+
+    await assert.rejects(
+      () => pool.runTurn({ prompt: "TAG:NO_RESULT" }),
+      (err) => {
+        assert.match(err.message, /Claude Code exited cleanly without a terminal result event/);
+        return true;
+      }
+    );
+    assert.equal(pool.getPoolStats().busyWorkers, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ClaudeCodePool preserves result.errors[] diagnostics on is_error results", async () => {
+  const tmp = makeTempDir("trihelm-cc-errors-array-");
+  try {
+    const logFile = path.join(tmp, "errors-array.log");
+    const script = writeFakeClaude(tmp, logFile);
+    const pool = makePool(tmp, script);
+
+    await assert.rejects(
+      () => pool.runTurn({ prompt: "TAG:ERRORS_ARRAY" }),
+      (err) => {
+        assert.match(err.message, /Claude Code reported an error/);
+        assert.match(err.message, /rate limit reached/);
+        assert.match(err.result, /rate limit reached/);
+        return true;
+      }
+    );
+    assert.equal(pool.getPoolStats().busyWorkers, 0);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
