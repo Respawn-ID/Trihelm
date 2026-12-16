@@ -74,9 +74,19 @@ const DSH_DISABLED = /^(1|true|yes|on)$/i.test(
 const CC_DISABLED = /^(1|true|yes|on)$/i.test(
   String(process.env.CC_DISABLED || process.env.TRIHELM_DISABLE_CC || "").trim()
 );
+const isWin32ClaudeShim = (p, platform = process.platform) =>
+  platform === "win32" && typeof p === "string" && /\.(cmd|bat)$/i.test(p.trim());
+
 function ccBinaryExists() {
-  if (!CLAUDE_BIN) return false;
-  if (CLAUDE_BIN === "claude") return Boolean(findInPath(["claude"], { env: process.env }));
+  if (!CLAUDE_BIN || isWin32ClaudeShim(CLAUDE_BIN)) return false;
+  if (CLAUDE_BIN === "claude") {
+    return Boolean(
+      findInPath(process.platform === "win32" ? ["claude.exe", "claude"] : ["claude"], {
+        env: process.env,
+        ...(process.platform === "win32" ? { exts: [".exe"] } : {}),
+      })
+    );
+  }
   return fs.existsSync(CLAUDE_BIN);
 }
 // Soft-disable switch for the ZCode backend. `ZCODE_DISABLED=1` (or the
@@ -825,6 +835,11 @@ function validateCcArgs(args) {
       "Claude Code backend is disabled (CC_DISABLED=1). Remove CC_DISABLED from mcp_config.json env to re-enable."
     );
   }
+  if (isWin32ClaudeShim(CLAUDE_BIN)) {
+    throw new Error(
+      `Unsupported Windows Claude Code shim (${CLAUDE_BIN}): configure CLAUDE_BIN to a native executable (e.g. claude.exe).`
+    );
+  }
   if (!args?.prompt || typeof args.prompt !== "string") {
     throw new Error("`prompt` (string) is required.");
   }
@@ -892,7 +907,7 @@ async function runCcTurn(
           ? verdictPrep.outputSchema
           : null,
       forbiddenPaths: scopeConfig.forbiddenPaths,
-      isolateMcp: Boolean(args.isolateMcp || verdictPrep.active),
+      isolateMcp: verdictPrep.active ? true : args.isolateMcp,
       allowSensitiveFiles: Boolean(args.allowSensitiveFiles),
       deadlineAt: effectiveDeadlineAt,
       onBeforeExecute: () => {
@@ -903,7 +918,7 @@ async function runCcTurn(
       onProgress,
     });
   } catch (err) {
-    if (beforeSnapshot !== null && err && typeof err === "object") {
+    if (beforeSnapshot !== null && err && typeof err === "object" && err.preSpawn !== true) {
       try {
         const partialScopeAudit = auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig);
         if (partialScopeAudit) err.scopeAudit = partialScopeAudit;
@@ -926,12 +941,34 @@ async function runCcTurn(
   };
   if (verdictPrep.active) {
     payload.verdictMode = true;
-    const hasStructured =
+    const hasPlainStructured =
       result.structuredOutput &&
-      typeof result.structuredOutput === "object";
-    const parsed = hasStructured
-      ? validateVerdictObject(result.structuredOutput, { cwd, strictEvidence: true })
-      : parseVerdictResponse(rawResponse, { cwd, strictEvidence: true });
+      typeof result.structuredOutput === "object" &&
+      !Array.isArray(result.structuredOutput);
+    let parsed = null;
+    let structuredWarning = null;
+    if (hasPlainStructured) {
+      const structuredParsed = validateVerdictObject(result.structuredOutput, {
+        cwd,
+        strictEvidence: true,
+      });
+      if (structuredParsed.ok) {
+        parsed = structuredParsed;
+      } else {
+        structuredWarning = structuredParsed.warning;
+      }
+    }
+    if (!parsed) {
+      const proseParsed = parseVerdictResponse(rawResponse, { cwd, strictEvidence: true });
+      if (proseParsed.ok) {
+        parsed = proseParsed;
+      } else {
+        parsed = {
+          ok: false,
+          warning: structuredWarning || proseParsed.warning,
+        };
+      }
+    }
     if (parsed.ok) {
       payload.parsedVerdict = parsed.verdict;
       if (parsed.consistencyWarning) {

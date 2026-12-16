@@ -227,42 +227,46 @@ function install(opts) {
   const zcodeBuiltinFound = isFile(resolvedZcodeBuiltin);
 
   const serverEntry = path.join(opts.pluginDir, "server", "index.mjs");
-  const envBlock = {
-    PATH: buildRuntimePath({
-      extraDirs: [
-        path.dirname(opts.nodeBin),
-        codexFound ? path.dirname(resolvedCodex) : null,
-        dshFound ? path.dirname(resolvedDsh) : null,
-        zcodeFound ? path.dirname(resolvedZcode) : null,
-        claudeFound ? path.dirname(resolvedClaude) : null,
-      ].filter(Boolean),
-      claudeBin: claudeFound ? resolvedClaude : null,
-    }),
+  const buildEnvBlock = (entryEnv) => {
+    const block = {
+      PATH: buildRuntimePath({
+        extraDirs: [
+          path.dirname(opts.nodeBin),
+          codexFound ? path.dirname(resolvedCodex) : null,
+          dshFound ? path.dirname(resolvedDsh) : null,
+          zcodeFound ? path.dirname(resolvedZcode) : null,
+          claudeFound ? path.dirname(resolvedClaude) : null,
+        ].filter(Boolean),
+        claudeBin: claudeFound ? resolvedClaude : null,
+      }),
+    };
+    if (codexFound || opts.codexBin) block.CODEX_BIN = resolvedCodex;
+    if (dshFound || opts.dshBin) block.DSH_BIN = resolvedDsh;
+    if (opts.dshConcurrency) block.DSH_MAX_CONCURRENCY = String(opts.dshConcurrency);
+    if (zcodeFound || opts.zcodeBin) block.ZCODE_BIN = resolvedZcode;
+    if (claudeFound) block.CLAUDE_BIN = resolvedClaude;
+    if (zcodeBuiltinFound) {
+      block.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = resolvedZcodeBuiltin;
+    }
+    if (opts.zcodeConcurrency) block.ZCODE_MAX_CONCURRENCY = String(opts.zcodeConcurrency);
+    for (const key of PRESERVED_ENV_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(block, key)) continue;
+      const parentValue = process.env[key];
+      if (typeof parentValue === "string" && parentValue.trim() !== "") {
+        block[key] = parentValue;
+        continue;
+      }
+      if (!Object.prototype.hasOwnProperty.call(entryEnv, key)) continue;
+      const existingValue = entryEnv[key];
+      if (typeof existingValue === "string" && existingValue.trim() !== "") {
+        block[key] = existingValue;
+      } else if (typeof existingValue === "number" || typeof existingValue === "boolean") {
+        block[key] = String(existingValue);
+      }
+    }
+    return block;
   };
-  if (codexFound || opts.codexBin) envBlock.CODEX_BIN = resolvedCodex;
-  if (dshFound || opts.dshBin) envBlock.DSH_BIN = resolvedDsh;
-  if (opts.dshConcurrency) envBlock.DSH_MAX_CONCURRENCY = String(opts.dshConcurrency);
-  if (zcodeFound || opts.zcodeBin) envBlock.ZCODE_BIN = resolvedZcode;
-  if (claudeFound) envBlock.CLAUDE_BIN = resolvedClaude;
-  if (zcodeBuiltinFound) {
-    envBlock.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = resolvedZcodeBuiltin;
-  }
-  if (opts.zcodeConcurrency) envBlock.ZCODE_MAX_CONCURRENCY = String(opts.zcodeConcurrency);
-  for (const key of PRESERVED_ENV_KEYS) {
-    if (Object.prototype.hasOwnProperty.call(envBlock, key)) continue;
-    const parentValue = process.env[key];
-    if (typeof parentValue === "string" && parentValue.trim() !== "") {
-      envBlock[key] = parentValue;
-      continue;
-    }
-    if (!Object.prototype.hasOwnProperty.call(existingEntryEnv, key)) continue;
-    const existingValue = existingEntryEnv[key];
-    if (typeof existingValue === "string" && existingValue.trim() !== "") {
-      envBlock[key] = existingValue;
-    } else if (typeof existingValue === "number" || typeof existingValue === "boolean") {
-      envBlock[key] = String(existingValue);
-    }
-  }
+  const envBlock = buildEnvBlock(existingEntryEnv);
 
   const mcpEntry = {
     command: opts.nodeBin,
@@ -312,12 +316,21 @@ function install(opts) {
     runNpmInstall(serverDir);
   }
 
-  // 3. Merge into global ~/.gemini/config/mcp_config.json without clobbering other servers
-  const mcpDoc = existingMcpDoc;
+  // 3. Re-read global ~/.gemini/config/mcp_config.json immediately before writing
+  // so any MCP changes made while copying files or running npm are preserved.
+  const mcpDoc = readJsonFileSafe(opts.mcpConfig);
   if (!mcpDoc.mcpServers || typeof mcpDoc.mcpServers !== "object") {
     mcpDoc.mcpServers = {};
   }
-  mcpDoc.mcpServers[PLUGIN_ID] = mcpEntry;
+  const latestEntryEnv =
+    mcpDoc.mcpServers[PLUGIN_ID]?.env && typeof mcpDoc.mcpServers[PLUGIN_ID].env === "object"
+      ? mcpDoc.mcpServers[PLUGIN_ID].env
+      : {};
+  mcpDoc.mcpServers[PLUGIN_ID] = {
+    command: opts.nodeBin,
+    args: [serverEntry],
+    env: buildEnvBlock(latestEntryEnv),
+  };
   writeJsonAtomic(opts.mcpConfig, mcpDoc);
   console.log(`[3/3] Registered "${PLUGIN_ID}" in ${opts.mcpConfig}`);
 

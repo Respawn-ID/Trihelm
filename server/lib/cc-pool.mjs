@@ -123,6 +123,9 @@ export class ClaudeCodePool {
     return timer;
   }
   async probeVersion({ timeoutMs = this.probeTimeoutMs } = {}) {
+    if (this.disposed) {
+      return { ok: false, version: null, error: "Claude Code pool has been disposed" };
+    }
     const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : this.probeTimeoutMs;
     const run = await new Promise((resolve) => {
       let stdout = "", stderr = "", done = false, timer = null, killTimer = null, child;
@@ -322,12 +325,12 @@ export class ClaudeCodePool {
     const requestedSessionId = sessionId || null;
     const workerId = `cc-worker-${this.nextWorkerNum++}`;
     const effectivePolicy = permissionPolicy === "allow_all" ? "allow_all" : "read_only";
-    let tempDir = null, child = null;
+    let tempDir = null, child = null, deferCleanupToClose = false;
     try {
-      if (this.disposed) throw disposedError();
-      if (signal?.aborted) throw abortError();
+      if (this.disposed) throw Object.assign(disposedError(), { preSpawn: true });
+      if (signal?.aborted) throw Object.assign(abortError(), { preSpawn: true });
       if (effectiveDeadlineAt !== null && effectiveDeadlineAt - Date.now() <= 0) {
-        throw timeoutError(`Claude Code turn timed out after ${timeoutMs}ms`);
+        throw Object.assign(timeoutError(`Claude Code turn timed out after ${timeoutMs}ms`), { preSpawn: true });
       }
       const built = this._buildArgs({
         prompt, sessionId: requestedSessionId, model, reasoningEffort, effectivePolicy,
@@ -336,17 +339,17 @@ export class ClaudeCodePool {
       tempDir = built.tempDir;
       if (typeof onBeforeExecute === "function") {
         await onBeforeExecute();
-        if (this.disposed) throw disposedError();
-        if (signal?.aborted) throw abortError();
+        if (this.disposed) throw Object.assign(disposedError(), { preSpawn: true });
+        if (signal?.aborted) throw Object.assign(abortError(), { preSpawn: true });
         if (effectiveDeadlineAt !== null && effectiveDeadlineAt - Date.now() <= 0) {
-          throw timeoutError(`Claude Code turn timed out after ${timeoutMs}ms`);
+          throw Object.assign(timeoutError(`Claude Code turn timed out after ${timeoutMs}ms`), { preSpawn: true });
         }
       }
       const remainingMs = effectiveDeadlineAt !== null
         ? effectiveDeadlineAt - Date.now()
         : limit;
       if (effectiveDeadlineAt !== null && remainingMs <= 0) {
-        throw timeoutError(`Claude Code turn timed out after ${timeoutMs}ms`);
+        throw Object.assign(timeoutError(`Claude Code turn timed out after ${timeoutMs}ms`), { preSpawn: true });
       }
       return await new Promise((resolve, reject) => {
         const state = {
@@ -382,7 +385,7 @@ export class ClaudeCodePool {
           if (signal && state.abortListener && typeof signal.removeEventListener === "function") {
             signal.removeEventListener("abort", state.abortListener);
           }
-          if (child) this.activeChildren.delete(child);
+          if (child && !deferCleanupToClose) this.activeChildren.delete(child);
           fn();
         };
         const fail = (err, extra = {}) => { Object.assign(err, { stderr: state.stderr.trim() }, extra); settle(() => reject(err)); };
@@ -480,8 +483,28 @@ export class ClaudeCodePool {
           if (state.terminating) return;
           settle(() => reject(err));
         });
-        child.on("close", (code, exitSignal) => { if (state.settled) return; state.exit = { code, signal: exitSignal }; finishTurn(); });
+        let deferredCleaned = false;
+        const finishDeferredCleanup = () => {
+          if (deferredCleaned) return;
+          deferredCleaned = true;
+          if (tempDir) { try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ } }
+          if (child && !deferCleanupToClose) this.activeChildren.delete(child);
+          this._releaseSlot();
+        };
+        child.on("close", (code, exitSignal) => {
+          if (deferCleanupToClose) {
+            finishDeferredCleanup();
+            return;
+          }
+          if (state.settled) return;
+          state.exit = { code, signal: exitSignal };
+          finishTurn();
+        });
         child.on("exit", (code, exitSignal) => {
+          if (deferCleanupToClose && !child.stdout && !child.stderr) {
+            finishDeferredCleanup();
+            return;
+          }
           if (state.settled || state.exit) return;
           // Only fall back to "exit" when the child has no stdio streams;
           // otherwise wait for "close" so stdout/stderr are fully drained.
@@ -497,11 +520,13 @@ export class ClaudeCodePool {
           clearTimeout(state.killTimer);
           state.killTimer = this._killChild(child);
           // Wait for the child to actually close before settling the turn and
-          // releasing the worker slot; the fuse guarantees settlement even if
-          // the child never emits "close".
+          // releasing the worker slot; if the child is still stuck past the
+          // watchdog fuse, report the error to the caller while keeping the
+          // slot, tracking, and temp settings owned until close arrives.
           clearTimeout(state.safetyTimer);
           state.safetyTimer = setTimeout(() => {
             if (state.settled) return;
+            deferCleanupToClose = true;
             if (child && typeof child.kill === "function") {
               try { child.kill("SIGKILL"); } catch { /* ignore */ }
             }
@@ -521,9 +546,11 @@ export class ClaudeCodePool {
         }
       });
     } finally {
-      if (tempDir) { try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ } }
-      if (child) this.activeChildren.delete(child);
-      this._releaseSlot();
+      if (!deferCleanupToClose) {
+        if (tempDir) { try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ } }
+        if (child) this.activeChildren.delete(child);
+        this._releaseSlot();
+      }
     }
   }
   async closeSession(sessionId) {
