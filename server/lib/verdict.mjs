@@ -163,6 +163,28 @@ export function prepareVerdictArgs(backend, args) {
     };
   }
 
+  if (backend === "cc") {
+    if (args.sessionId) {
+      throw new Error(
+        "verdictMode requires a fresh verifier context: do not pass `sessionId` when `verdictMode: true`."
+      );
+    }
+    if (args.permissionPolicy && args.permissionPolicy !== "read_only") {
+      throw new Error(
+        `verdictMode enforces read-only verification: permissionPolicy='${args.permissionPolicy}' is not allowed.`
+      );
+    }
+    return {
+      active: true,
+      permissionPolicy: "read_only",
+      prompt: `${args.prompt}\n\n${VERDICT_RULES_CORE}`,
+      outputSchema:
+        args.outputSchema && typeof args.outputSchema === "object"
+          ? args.outputSchema
+          : VERDICT_OUTPUT_SCHEMA,
+    };
+  }
+
   throw new Error(`Unsupported verdict backend: ${backend}`);
 }
 

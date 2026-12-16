@@ -98,6 +98,66 @@ export function resolveCodexBin({
   return firstExisting(fallbacks) || "codex";
 }
 
+export function resolveClaudeBin({
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  existsSync = fs.existsSync,
+  pathEnv = env?.PATH,
+} = {}) {
+  const explicit = env?.CLAUDE_BIN?.trim();
+  if (explicit) return explicit;
+
+  const findWithPath = (names) =>
+    findInPath(names, {
+      env: { ...env, PATH: pathEnv ?? "", Path: pathEnv ?? "" },
+      platform,
+    });
+  const fromPath = findWithPath(
+    platform === "win32" ? ["claude.exe", "claude.cmd", "claude"] : ["claude"]
+  );
+  if (fromPath) return fromPath;
+
+  const check = (p) => {
+    try {
+      return typeof existsSync === "function" && existsSync(p);
+    } catch {
+      return false;
+    }
+  };
+  const first = (list) => list.find((p) => check(p)) || null;
+
+  const fallbacks =
+    platform === "win32"
+      ? [
+          path.join(
+            env?.LOCALAPPDATA || path.join(homeDir, "AppData", "Local"),
+            "Programs",
+            "claude",
+            "claude.exe"
+          ),
+          path.join(
+            env?.LOCALAPPDATA || path.join(homeDir, "AppData", "Local"),
+            "claude",
+            "claude.exe"
+          ),
+          path.join(homeDir, ".local", "bin", "claude.exe"),
+          path.join(
+            env?.APPDATA || path.join(homeDir, "AppData", "Roaming"),
+            "npm",
+            "claude.cmd"
+          ),
+        ]
+      : [
+          path.join(homeDir, ".local", "bin", "claude"),
+          "/opt/homebrew/bin/claude",
+          "/usr/local/bin/claude",
+          path.join(homeDir, ".claude", "local", "claude"),
+        ];
+
+  return first(fallbacks) || "claude";
+}
+
 export function resolveDshBin({
   env = process.env,
   platform = process.platform,
@@ -306,8 +366,13 @@ export function buildRuntimePath({
   platform = process.platform,
   homeDir = os.homedir(),
   extraDirs = [],
+  claudeBin = null,
 } = {}) {
   const sep = platform === "win32" ? ";" : ":";
+  const binDir =
+    typeof claudeBin === "string" && /[\\/]/.test(claudeBin.trim())
+      ? path.dirname(claudeBin.trim())
+      : null;
   const current = (env?.PATH || env?.Path || "")
     .split(sep)
     .map((d) => d.trim())
@@ -328,7 +393,8 @@ export function buildRuntimePath({
 
   const merged = [];
   const seen = new Set();
-  for (const dir of [...extraDirs, ...current, ...defaults]) {
+  const lead = binDir ? [binDir] : [];
+  for (const dir of [...lead, ...extraDirs, ...current, ...defaults]) {
     if (!dir || seen.has(dir)) continue;
     seen.add(dir);
     merged.push(dir);
