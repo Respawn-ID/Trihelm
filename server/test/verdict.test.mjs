@@ -1085,3 +1085,77 @@ test("verdict.mjs, errors.mjs, output.mjs, and telemetry.mjs support zcode_run s
     fs.rmSync(metricsDir, { recursive: true, force: true });
   }
 });
+
+test("verdict.mjs prepareVerdictArgs supports cc with fresh read-only context and output schema", () => {
+  const prep = prepareVerdictArgs("cc", { prompt: "Review the diff", verdictMode: true });
+  assert.equal(prep.active, true);
+  assert.equal(prep.permissionPolicy, "read_only");
+  assert.deepEqual(prep.outputSchema, VERDICT_OUTPUT_SCHEMA);
+  assert.match(prep.prompt, /Review the diff/);
+  assert.match(prep.prompt, /VERIFIER PROTOCOL/);
+  assert.match(prep.prompt, /verdict='ACCEPTED'/);
+  assert.match(prep.prompt, /trigger_path/);
+  assert.match(prep.prompt, /confidence/);
+
+  // Explicit read_only permission policy is accepted.
+  const explicitReadOnly = prepareVerdictArgs("cc", {
+    prompt: "Review",
+    verdictMode: true,
+    permissionPolicy: "read_only",
+  });
+  assert.equal(explicitReadOnly.active, true);
+  assert.equal(explicitReadOnly.permissionPolicy, "read_only");
+
+  // Caller-supplied output schema overrides the default.
+  const customSchema = {
+    type: "object",
+    properties: { verdict: { type: "string" } },
+    required: ["verdict"],
+    additionalProperties: false,
+  };
+  const withCustomSchema = prepareVerdictArgs("cc", {
+    prompt: "Review",
+    verdictMode: true,
+    outputSchema: customSchema,
+  });
+  assert.deepEqual(withCustomSchema.outputSchema, customSchema);
+
+  // Verdict mode requires a fresh verifier context (no session resume).
+  assert.throws(
+    () => prepareVerdictArgs("cc", { prompt: "x", verdictMode: true, sessionId: "s-1" }),
+    /fresh verifier context/
+  );
+  assert.throws(
+    () => prepareVerdictArgs("cc", { prompt: "x", verdictMode: true, sessionId: "   " }),
+    /fresh verifier context/
+  );
+
+  // Verdict mode enforces read-only verification.
+  assert.throws(
+    () =>
+      prepareVerdictArgs("cc", {
+        prompt: "x",
+        verdictMode: true,
+        permissionPolicy: "allow_all",
+      }),
+    /read-only verification/
+  );
+  assert.throws(
+    () =>
+      prepareVerdictArgs("cc", {
+        prompt: "x",
+        verdictMode: true,
+        permissionPolicy: "workspace_write",
+      }),
+    /read-only verification/
+  );
+
+  // Non-verdict cc calls pass through untouched.
+  const passthrough = prepareVerdictArgs("cc", {
+    prompt: "Implement the fix",
+    permissionPolicy: "allow_all",
+  });
+  assert.equal(passthrough.active, false);
+  assert.equal(passthrough.prompt, "Implement the fix");
+  assert.equal(passthrough.permissionPolicy, "allow_all");
+});
