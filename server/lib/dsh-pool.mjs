@@ -123,10 +123,23 @@ function foldModelToken(str) {
     .replace(/[^a-z0-9]+/g, "");
 }
 
+/**
+ * Score-1 fallback fold: strips routing prefix, version numbers, snapshot date
+ * suffixes (4-digit like "1214" or 8-digit like "20240108") and trailing or
+ * parenthesized "max" tokens, so `deepseek-v4.1-flash-1214(-max)` folds to the
+ * same key as `DeepSeek-V4.1-Flash` / `auto/deepseek-v4.1-flash`. Never strips
+ * "pro" or "flash" segments, so `deepseek-v4-pro` can never collapse into
+ * `deepseek-flash`. Used ONLY in the score-1 fallback tier; exact/folded
+ * matches (scores 2-4) keep the raw snapshot tokens so explicit 1214
+ * options are still preferred when present on a machine.
+ */
 function foldModelWithoutVersion(str) {
   return stripRoutingPrefix(str)
     .toLowerCase()
     .replace(/v\d+(?:\.\d+)*/g, "")
+    .replace(/\s*\(\s*max\s*\)/g, "")
+    .replace(/(?:^|[\s_-])max(?=$|[\s_-])/g, "")
+    .replace(/(?:^|[\s_-])\d{4}(?:\d{4})?(?=$|[\s_-])/g, "")
     .replace(/[^a-z0-9]+/g, "");
 }
 

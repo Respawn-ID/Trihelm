@@ -49,7 +49,7 @@ import { worktreeCleanup, worktreeCreate, worktreeCreateAsync, worktreeList } fr
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WAIT_JOB_SCRIPT = path.join(__dirname, "wait-job.mjs");
 
-const SERVER_VERSION = "1.8.1";
+const SERVER_VERSION = "1.8.2";
 const CODEX_BIN = resolveCodexBin();
 const DSH_BIN = resolveDshBin();
 const DSH_MAX_CONCURRENCY = normalizeConcurrency(process.env.DSH_MAX_CONCURRENCY);
@@ -2352,10 +2352,10 @@ const TOOLS = [
           enum: ["read-only", "workspace-write", "danger-full-access"],
           description: "Sandbox policy. Default: 'read-only'.",
         },
-        model: { type: "string", description: "Optional model slug override (e.g. 'gpt-6.2-sol', 'gpt-6.2-astra')." },
+        model: { type: "string", description: "Optional model slug override (e.g. 'gpt-6.2-sol', 'gpt-6.3-astra')." },
         reasoningEffort: {
           type: "string",
-          enum: ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+          enum: ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
           description: "Optional reasoning effort level.",
         },
         images: {
@@ -2403,10 +2403,10 @@ const TOOLS = [
         base: { type: "string", description: "Review changes against this base branch (e.g. 'main')." },
         commit: { type: "string", description: "Review changes introduced by a specific commit SHA." },
         title: { type: "string", description: "Optional title for the review summary." },
-        model: { type: "string", description: "Optional Codex model slug override (e.g. 'gpt-6.2-sol', 'gpt-6.2-astra')." },
+        model: { type: "string", description: "Optional Codex model slug override (e.g. 'gpt-6.2-sol', 'gpt-6.3-astra')." },
         reasoningEffort: {
           type: "string",
-          enum: ["low", "medium", "high", "xhigh", "max", "ultra"],
+          enum: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
           description: "Optional reasoning effort level for the review.",
         },
         prompt: { type: "string", description: "Optional custom review focus / instructions." },
@@ -2446,11 +2446,11 @@ const TOOLS = [
         },
         model: {
           type: "string",
-          description: "Optional DSH model id override (e.g. 'auto/deepseek-v4.1-flash').",
+          description: "Optional DSH model id override (e.g. 'auto/deepseek-v4.1-flash' or 'deepseek-v4.1-flash-1214').",
         },
         reasoningEffort: {
           type: "string",
-          enum: ["off", "low", "high", "max"],
+          enum: ["off", "low", "high", "xhigh", "max"],
           description: "Optional DeepSeek reasoning_effort ACP config option.",
         },
         verdictMode: {

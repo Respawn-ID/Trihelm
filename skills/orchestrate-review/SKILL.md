@@ -2,21 +2,21 @@
 name: orchestrate-review
 description: >-
   Autonomous multi-model orchestration playbook for Antigravity (Gemini 4 Neon /
-  built-in Claude Opus 5.5), pooled DeepSeek Harness (dsh via ACP), pooled ZCode
-  (`zcode app-server --stdio`, 1M context), and local Codex CLI (GPT-6.2 Astra /
-  Sol): pre-flight complexity triage (L0/L1A/L1B/L2), dual-pool parallel fan-out,
-  2-failure escalation, brief contracts with path ownership guardrails, Git
-  worktree parallelization, 30-min async job tracking, deterministic checks,
-  adaptive routing telemetry (`taskType`), multi-objective weighting
-  (`preference`), lightweight `dag_run` / `dag_resume` DAG orchestration with
-  zero-LLM shell nodes and local re-planning,
-  evidence-checked fresh-context structured Verdict cross-verification, and
-  verify-before-rework triage.
+  built-in Claude Opus 5.5), pooled DeepSeek Harness (dsh via ACP, DeepSeek
+  1214), pooled ZCode (`zcode app-server --stdio`, 1M context), and local Codex
+  CLI (GPT-6.3 Astra / GPT-6.2 Sol): pre-flight complexity triage
+  (L0/L1A/L1B/L2), dual-pool parallel fan-out, 2-failure escalation, brief
+  contracts with path ownership guardrails, Git worktree parallelization, 30-min
+  async job tracking, deterministic checks, adaptive routing telemetry
+  (`taskType`), multi-objective weighting (`preference`), lightweight `dag_run`
+  / `dag_resume` DAG orchestration with zero-LLM shell nodes and local
+  re-planning, evidence-checked fresh-context structured Verdict
+  cross-verification, and verify-before-rework triage.
 ---
 
-# 主控自主路由、多模型协作与验收规范（Trihelm v1.8.1）
+# 主控自主路由、多模型协作与验收规范（Trihelm v1.8.2）
 
-Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派单、Worktree 隔离与串行合并、失败升级、确定性检查与独立复查）**，统筹本机 **DeepSeek Harness（`dsh` 3 槽并发池）**、**ZCode（`zcode_run`，`zcode app-server --stdio` 3 槽并发池，优先使用 GLM 路由组如 `group/glm` / 1M 上下文 GLM 模型）**、**Codex CLI（`GPT-6.2 Astra` / `GPT-6.2 Sol`）** 以及 **Antigravity 本体模型（Gemini 4 Neon / 内建 Claude Opus 5.5）**。
+Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派单、Worktree 隔离与串行合并、失败升级、确定性检查与独立复查）**，统筹本机 **DeepSeek Harness（`dsh` 3 槽并发池，DeepSeek 1214 增强）**、**ZCode（`zcode_run`，`zcode app-server --stdio` 3 槽并发池，优先使用 GLM 路由组如 `group/glm` / 1M 上下文 GLM 模型）**、**Codex CLI（`GPT-6.3 Astra` / `GPT-6.2 Sol`）** 以及 **Antigravity 本体模型（Gemini 4 Neon / 内建 Claude Opus 5.5）**。
 
 > **自主触发原则**：无需等用户点名具体后端，收到任务后直接按下方路由决策树自主分派，并在外派前用**一句话简报路由理由**；若用户明确指定模型或要求“你自己直接写”，立即服从用户覆盖。
 
@@ -26,6 +26,8 @@ Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派
 
 > **v1.8.0 新增**：池子推荐改为多目标加权，可在 `orchestrator_status` / `dag_run` / `dag_resume` 传 `preference: "balanced" | "quality" | "fast" | "economy"`，服务端会把成功率、返工后的端到端耗时和相对成本放在一起比较，并给出每个候选的 `breakdown` 与 `metrics`。新增 `dag_run` / `dag_resume`：把“2～4 条并行实现 → 本地 `shell` 校验 → 跨家族只读 `review`”写成一张 DAG 一次跑完；中途失败或额度暂停时用 `dag_resume` 就地改节点、加节点或跳过误报，已完成的节点不会重跑。
 
+> **v1.8.2 更新**：**Codex Astra** 升级为 `gpt-6.3-astra`（支持 `persistent` 逃生舱档位，`gpt-6.2-sol` 保持日常主力）；**DSH** 适配升级后的 **DeepSeek 1214**（支持 `xhigh` 推理档与 `1214` 快照名跨机器自动降级映射），因能力增强进一步承接中重度重构、算法与跨家族复查以省 Sol / Opus 额度，同时保留 ZCode 在 1M 大上下文与双池并行上的协同优势；另修复 ZCode 默认 `allow_all` 拦截无路径 Bash 命令（如 `java`/`javac`）的问题。
+
 ---
 
 ## 一、五模型核实定位与路由矩阵
@@ -33,19 +35,19 @@ Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派
 | 层级 | 执行方 / 工具 | 默认模型 / 通道 | 核心甜点场景 | 避坑边界 |
 | :--- | :--- | :--- | :--- | :--- |
 | **L0 · 总控/直通（严守边界）** | **Antigravity 主控** | **Gemini 4 Neon (High)**（日常默认）或内建 **Opus 5.5** | 仓库全局测绘、拆单排兵、深度 Code Audit、文档/配置微调、**单文件小改（<30 行）**、终审与串行合并 | **严禁主控顺手接管多文件编码**：只要涉及 ≥2 个文件或 >30 行常规代码/单测，即使代码已读在上下文里，也默认先派给 DSH 或 ZCode（L1A），不要主控硬写白烧额度 |
-| **L1A · 默认编码与单测主力（DSH 侧，必选默认）** | `dsh_run` / `dsh_close` | **DeepSeek Harness 默认模型**（3 路 ACP 并发池；默认不硬写 `provider`/`model`，自动沿用本机 DSH 默认模型，也兼容原模型名 `deepseek-flash`/`deepseek-v4-pro` 与 `auto/*` 路由名自动映射） | **默认硬触发**：涉及 ≥2 个文件或 >30 行的常规后端/全栈功能、Bug 修复、算法实现、批量补单测；**保质量默认 `high`**（写任务自动默认异步 30 分钟；只读查代码、机械样板、小改配置/文档或简单单测用 `low` 提速） | 仅当属于 L1B（初版美学前端/高危核心重构）、用户明确要求主控自己写、或 DSH 和 ZCode 都额度空/不可用时才绕过 |
-| **L1A · 默认编码与单测主力（ZCode 侧，必选默认）** | `zcode_run` / `zcode_close` | **GLM 路由组（优先 `group/glm`）或本机配置的 ZCode 默认模型**（`zcode app-server --stdio` 3 路并发池；1M 上下文 GLM 模型；默认不写 `provider`/`model`，自动沿用本机默认或 `ZCODE_DEFAULT_MODEL`） | **与 DSH 并列的默认硬触发**：同样覆盖 ≥2 个文件或 >30 行的常规功能、Bug 修复、批量单测；**保质量默认 `high`**（写任务自动默认异步 30 分钟；仅机械样板/小改文档/简单单测用 `low`），整仓 1M 上下文攻坚用 `max`；2～4 条独立轨道可在 DSH / ZCode 两个池子里并行分派 | 仅当属于 L1B、用户明确要求主控自己写、或 ZCode 额度空/不可用时改走 DSH / Codex Sol |
-| **L1B · 初版美学前端 & 精品重构（额度较紧）** | **Antigravity 本体**（不调独立本地 `claude` CLI） | **内建 Claude Opus 5.5**（**初版前端美学通常优先**，无额度时由 **Gemini 4 Neon** 接手；默认 `medium` 档） | **初版美学前端/UI 视觉与交互设计（Opus 审美好）**、复杂多文件架构级重构、复杂组件状态工程、要求一次 merge-ready 的核心主干 | 当前会话为 Gemini 4 Neon 遇到初版美学前端时，**先一句话通知并询问用户：切内建 Opus 5.5 负责（优先），还是直接由 Neon（本体）接手（Opus 没额度时直接由 Neon 扛，不交给 DSH 画初版视觉）**；视觉定型后的常规逻辑增补、批量编码和单测外派 DSH/ZCode 省额度；不把默认配额兜底甩给 Opus |
-| **L1C · Codex 日常高频主力** | `codex_review` / `codex_run` | **GPT-6.2 Sol**（日常默认 `medium`；复杂排障/高危验收 `high`） | **Codex 侧默认首选**：日常 PR/Diff 独立交叉复查（高检出、低误报）、常规跨文件 Bug 排查、常规设计复核、轻量/中等常规编码及 DSH/ZCode 兜底 | 日常遇到疑难先让 Sol (`high`) 或 Neon 攻关；确实解不动再升 Astra |
-| **图像生成/编辑（优先）** | `codex_run`（内置 `$imagegen` / `image_gen`） | **ChatGPT 图像模型**（经 **GPT-6.2 Sol**, `low`/`medium` 调度，无需 `OPENAI_API_KEY`） | **所有位图生成与编辑首选**（照片、插画、UI 概念图、产品图、透明背景抠图、风格迁移），优先于 Antigravity 内建 `image-generator` | 绝不为此消耗 Astra 额度；传参考图/待修图用 `images: [...]`；项目素材通过 `workspace-write` + `allowedPaths` 落盘到工作区（或由主控从 `~/.codex/generated_images/` 复制）；仅当 ChatGPT 图像通道出错/配额空（先一句话汇报）或用户点名时再降级至内建 `image-generator` |
-| **L2 · 低频重型外脑（严格控频）** | `codex_run`（`async: true`） | **GPT-6.2 Astra**（`high` / `xhigh` / `max` / `ultra`） | **低频高门槛触发**：仅限前沿科研/数学/极难算法、Neon + Sol (`high`) 仍无法定位的跨服务并发/性能死锁、或连续失败 ≥ 2 次后的升级 | **严控调用频次**：日常审查/常规排障一律先用 Sol；确需调用时把精简上下文攒齐一次 `read-only` 问透，落地与复核交回 DSH/ZCode/Sol，禁止零碎反复调 Astra 或做大段重写 |
+| **L1A · 默认编码、重构与单测主力（DSH 侧，能力增强）** | `dsh_run` / `dsh_close` | **DeepSeek Harness 默认模型（DeepSeek 1214）**（3 路 ACP 并发池；默认不硬写 `provider`/`model`，自动沿用本机 DSH 默认模型，兼容 `deepseek-flash` / `deepseek-v4.1-flash-1214` / `deepseek-v4-pro` 与 `auto/*` 路由名自动映射） | **默认硬触发 + 承接面扩大**：覆盖 ≥2 个文件或 >30 行的功能、Bug 修复、**中重度多文件重构、较难算法实现、跨模块排错、批量单测与跨家族只读复查**；**保质量默认 `high`**（更难重构/算法/高危复查可用 `xhigh`，不支持时平滑跳过；只读查代码/样板/小改文档/简单单测用 `low`），进一步少烧 Sol / Opus | 仅当属于 L1B（初版美学前端/极高危架构级重构）、用户明确要求主控自己写、或 DSH 和 ZCode 都额度空/不可用时才绕过 |
+| **L1A · 默认编码与大上下文主力（ZCode 侧，双池协同）** | `zcode_run` / `zcode_close` | **GLM 路由组（优先 `group/glm`）或本机配置的 ZCode 默认模型**（`zcode app-server --stdio` 3 路并发池；1M 上下文 GLM 模型；默认不写 `provider`/`model`，自动沿用本机默认或 `ZCODE_DEFAULT_MODEL`） | **与 DSH 协同的 1M 大上下文与并行主力**：覆盖整仓/跨大量文件的 1M 上下文任务，以及 ≥2 文件或 >30 行的常规功能、修 Bug、批量单测；**保质量默认 `high`**（仅机械样板/小改文档/简单单测用 `low`），整仓 1M 攻坚用 `max`；2～4 条独立轨道与 DSH 双池并行分派 | 仅当属于 L1B、用户明确要求主控自己写、或 ZCode 额度空/不可用时改走 DSH / Codex Sol |
+| **L1B · 初版美学前端 & 极高危架构重构（额度较紧）** | **Antigravity 本体**（不调独立本地 `claude` CLI） | **内建 Claude Opus 5.5**（**初版前端美学通常优先**，无额度时由 **Gemini 4 Neon** 接手；默认 `medium` 档） | **初版美学前端/UI 视觉与交互设计（Opus 审美好）**、极高难度跨包架构级重构、复杂组件状态工程、要求一次 merge-ready 的核心主干 | 当前会话为 Gemini 4 Neon 遇到初版美学前端时，**先一句话通知并询问用户：切内建 Opus 5.5 负责（优先），还是直接由 Neon（本体）接手（Opus 没额度时直接由 Neon 扛，不交给 DSH 画初版视觉）**；常规及中重度重构、视觉定型后的常规增补和单测交给 DSH (1214) / ZCode 省额度；不把默认配额兜底甩给 Opus |
+| **L1C · Codex 日常高频主力** | `codex_review` / `codex_run` | **GPT-6.2 Sol**（日常默认 `medium`；复杂排障/高危验收 `high`） | **Codex 侧默认首选**：高风险 PR/Diff 独立交叉复查（高检出、低误报）、常规跨文件 Bug 排查、常规设计复核、轻量/中等编码及 DSH/ZCode 兜底 | 常规跨家族复查可由升级后的 DSH (1214) 分担以省 Sol 额度；疑难排障先让 Sol (`high`) 或 Neon 攻关，确实解不动再升 Astra 6.3 |
+| **图像生成/编辑（优先）** | `codex_run`（内置 `$imagegen` / `image_gen`） | **ChatGPT 图像模型**（经 **GPT-6.2 Sol**, `low`/`medium` 调度，无需 `OPENAI_API_KEY`） | **所有位图生成与编辑首选**（照片、插画、UI 概念图、产品图、透明背景抠图、风格迁移），优先于 Antigravity 内建 `image-generator` | 绝不为此消耗 Astra 6.3 额度；传参考图/待修图用 `images: [...]`；项目素材通过 `workspace-write` + `allowedPaths` 落盘到工作区（或由主控从 `~/.codex/generated_images/` 复制）；仅当 ChatGPT 图像通道出错/配额空（先一句话汇报）或用户点名时再降级至内建 `image-generator` |
+| **L2 · 低频重型外脑（严格控频）** | `codex_run`（`async: true`） | **GPT-6.3 Astra**（`high` / `xhigh` / `max` / `ultra` / `persistent`） | **低频高门槛触发**：仅限前沿科研/数学/极难算法、Neon + Sol (`high`) 仍无法定位的跨服务并发/性能死锁、或连续失败 ≥ 2 次后的升级 | **严控调用频次**：日常审查/常规排障一律先用 DSH (1214) / Sol；确需调用时把精简上下文攒齐一次 `read-only` 问透，落地与复核交回 DSH/ZCode/Sol，禁止零碎反复调 Astra 或做大段重写 |
 
 ### L1A 单任务分流规则（DSH vs ZCode，照此判断即可）
 
 同一时刻只有一个编码/测试任务时，按任务形态选池子，不要凭习惯随手点一个。派单前先看 `orchestrator_status` 里的池状态：
 
 1. **大上下文 / 整仓任务**（涉及文件多、跨模块阅读量大，或需要 1M 上下文做汇总、统一重构）→ 优先 **`zcode_run`**，走 1M 上下文 GLM 路由组（如 `group/glm`）或本机已配置的 ZCode 默认模型。
-2. **常规多文件改动 / 修 Bug / 补单测** → 挑当前**空闲且健康**的那个 L1A 池；正在冷却、或 `busyWorkers >= maxConcurrency`（该池 worker 全在忙，两个池均支持 1–6 路并发）的池直接跳过。两边都空闲时，常规聚焦改动**默认 `dsh_run`**；用户偏好 GLM 或上下文偏大时改走 **`zcode_run`**。
+2. **常规多文件改动 / 修 Bug / 重构 / 算法 / 补单测** → 挑当前**空闲且健康**的那个 L1A 池；正在冷却、或 `busyWorkers >= maxConcurrency`（该池 worker 全在忙，两个池均支持 1–6 路并发）的池直接跳过。两边都空闲时，常规聚焦改动、中重度重构和算法实现**默认优先 `dsh_run`（DeepSeek 1214）**；用户偏好 GLM 或上下文偏大时改走 **`zcode_run`**。
 3. **2～4 条独立轨道** → 每条轨道单独 `worktree_create`，然后**同时**分给 `dsh_run` 和 `zcode_run` 并行跑，不要把所有活堆在同一个池子里。
 
 ### 自适应路由统计与 `taskType`（v1.7.0+）
@@ -122,10 +124,10 @@ const run = await dag_run({
 
 | 模型 / 工具 | 轻量 / 查代码 / 标准单测 | 日常主力（默认甜点） | 复杂排障 / 高危验收 | 极限逃生舱（必配 `async: true`） |
 | :--- | :--- | :--- | :--- | :--- |
-| **DSH (`dsh_run`)**<br>*DeepSeek V4.1 Flash* | `low`（只读查代码、机械样板、小改文档配置、简单单测） | **`high`**（多文件功能、非平凡修 Bug 与重构默认档，保完工质量；防发散靠逐文件落盘约束与默认异步，不降档伤质量） | **`high`**（常规）<br>**`max`**（并发/安全关键逻辑） | **`max`**（长上下文复杂模块攻坚，自动异步） |
+| **DSH (`dsh_run`)**<br>*DeepSeek 1214 / 默认路由* | `low`（只读查代码、机械样板、小改文档配置、简单单测） | **`high`**（多文件功能、非平凡修 Bug 与重构默认档，保完工质量；防发散靠逐文件落盘约束与默认异步，不降档伤质量） | **`xhigh`**（支持该档位的 1214 复杂重构/算法/高危复查；不支持时自动跳过）<br>**`high`**（常规复杂排障） | **`max`**（并发/安全关键逻辑或长程复杂模块攻坚，自动异步） |
 | **ZCode (`zcode_run`)**<br>*优先 `group/glm` · 1M 上下文 GLM* | `low`（机械样板、小改文档配置、极简单测） | **`high`**（多文件功能、非平凡修 Bug、常规重构默认档，保完工质量） | **`high`**（复杂跨文件排障） | **`max`**（整仓 1M 上下文攻坚，必配 `async: true`） |
-| **Codex Sol（日常首选）**<br>*`codex_review` / `codex_run`* | `low`（快速扫查） | **`medium`**（日常 PR / `verdictMode` 验收、轻量常规编码） | **`high`**（常规复杂排障、跨文件设计复核、高风险验收——先于 Astra 使用） | 确实攻不下再升 Astra |
-| **Codex Astra（低频控频）**<br>*`codex_run` (`async: true`)* | 严禁用于日常轻活/常规审查 | **`high`**（仅高门槛算法/重型架构，攒齐上下文单次调用） | **`xhigh`**（Neon + Sol 仍未解决的跨服务死锁、2 次失败级联诊断） | **`max` / `ultra`**（罕见逃生舱：前沿科研数学、内核级优化，必配 `read-only`） |
+| **Codex Sol（日常首选）**<br>*`gpt-6.2-sol` · `codex_review` / `codex_run`* | `low`（快速扫查） | **`medium`**（日常 PR / `verdictMode` 验收、轻量常规编码） | **`high`**（常规复杂排障、跨文件设计复核、高风险验收——先于 Astra 6.3 使用） | 确实攻不下再升 Astra 6.3 |
+| **Codex Astra（低频控频）**<br>*`gpt-6.3-astra` · `codex_run` (`async: true`)* | 严禁用于日常轻活/常规审查 | **`high`**（仅高门槛算法/重型架构，攒齐上下文单次调用） | **`xhigh`**（Neon + Sol 仍未解决的跨服务死锁、2 次失败级联诊断） | **`max` / `ultra` / `persistent`**（罕见逃生舱：前沿科研数学、内核级长程攻坚，必配 `read-only` + `async: true`） |
 | **Antigravity 主控**<br>*Gemini 4 Neon / 内建 Opus 5.5* | Neon `medium` / `low`<br>Opus 5.5 `low` | **Neon `high`**<br>**Opus 5.5 `medium`** | Neon `high`→`xhigh`<br>Opus 5.5 `high`（Debug）/ `xhigh`（跨包大重构） | Neon `xhigh`<br>Opus 5.5 `max`（慎用，防跑成超长任务） |
 
 ---
@@ -181,7 +183,7 @@ await zcode_close({ sessionId });
 2. **连续失败 ≥ 2 次触发升级（含程序刹车信号）**：
    - 若收到 `loopWarning.loopDetected: true`、同一障碍连续失败 ≥ 2 次，或被 Verifier 连续 `REJECTED` 2 次，**立刻一句话通知用户并停止原 Worker 死磕**；
    - 主控提炼精简失败包（当前 `git diff` + 关键报错尾部 + 已尝试失败路径），按根因类型升级：
-     - **底层根因 / 并发死锁 / 算法逻辑死胡同** → 若尚未用过 Sol 深度排查，可先用 **Codex Sol（`high`, `read-only`）** 快速核查；若 Sol/Neon 仍未定位或确属硬核根因，再单次升级给 **Codex Astra（`read-only`, `async: true`）** 产出修正计划（严控 Astra 调用频次）；
+     - **底层根因 / 并发死锁 / 算法逻辑死胡同** → 若尚未用过 Sol 深度排查，可先用 **Codex Sol（`high`, `read-only`）** 快速核查；若 Sol/Neon 仍未定位或确属硬核根因，再单次升级给 **Codex Astra 6.3（`gpt-6.3-astra`, `read-only`, `async: true`）** 产出修正计划（严控 Astra 调用频次）；
      - **复杂多文件重构 / 前端状态缠绕** → 该用就用，升级给 **Antigravity 内建 Claude Opus 5.5**（主控已是 Opus 5.5 直接接管，否则提示切模型或 `/swarm` 并说明其额度较紧）。
 3. **HITL 人工暂停**：升级后仍无法收敛、发现需求存在根本歧义、或出现严重 `scopeAudit.violations` 时，立刻暂停自动循环，给出 ≤15 行阻塞报告交由用户拍板。
 
@@ -198,9 +200,9 @@ await zcode_close({ sessionId });
    - 哪个后端/模型额度空或限流（附原因摘要）+ 当前进度；
    - 建议的接棒选项（按高配额优先排序），等用户确认后再切通道继续。
 3. **推荐接棒顺序（不把较紧的内建 Opus 5.5 作为常规默认第一兜底，需要时再选项列出）**：
-   - **DSH (`DeepSeek V4.1 Flash`) 额度空** → 首选推荐 **ZCode (`zcode_run`)** 和 **Codex Sol (`gpt-6.2-sol`, `medium`)** 接手编码/单测（排在 Gemini 4 Neon / 较紧的 Opus 5.5 前面）。
-   - **ZCode (`zcode_run`) 额度空** → 首选推荐 **DSH (`dsh_run`)** 和 **Codex Sol (`gpt-6.2-sol`, `medium`)** 接手编码/单测（排在 Gemini 4 Neon / 较紧的 Opus 5.5 前面）。
-   - **Codex Astra (`gpt-6.2-astra`) 额度空** → 诊断/架构首选推荐 **Gemini 4 Neon (`high`/`xhigh`)**；偏实现推荐 **DSH 或 ZCode (`max`)**；若涉及复杂重构/架构也一并列出 **内建 Opus 5.5** 供选择（备注额度较紧）。
+   - **DSH (`DeepSeek 1214`) 额度空** → 首选推荐 **ZCode (`zcode_run`)** 和 **Codex Sol (`gpt-6.2-sol`, `medium`)** 接手编码/单测（排在 Gemini 4 Neon / 较紧的 Opus 5.5 前面）。
+   - **ZCode (`zcode_run`) 额度空** → 首选推荐 **DSH (`dsh_run`, DeepSeek 1214)** 和 **Codex Sol (`gpt-6.2-sol`, `medium`)** 接手编码/单测（排在 Gemini 4 Neon / 较紧的 Opus 5.5 前面）。
+   - **Codex Astra (`gpt-6.3-astra`) 额度空** → 诊断/架构首选推荐 **Gemini 4 Neon (`high`/`xhigh`)**；偏实现推荐 **DSH (DeepSeek 1214, `xhigh`/`max`) 或 ZCode (`max`)**；若涉及复杂重构/架构也一并列出 **内建 Opus 5.5** 供选择（备注额度较紧）。
    - **Codex Sol (`gpt-6.2-sol`) 额度空** → 换不同模型交叉复查：DSH 写的代码推荐 **ZCode** 审；ZCode 写的代码推荐 **DSH** 审；主控写的代码推荐 **DSH 或 ZCode (`read_only` + `verdictMode: true`)** 审。
    - **Antigravity 主控当前模型额度空** → 提示用户在顶部切换可用内置模型（Neon ↔ Opus 5.5，保留上下文），或在活跃 `/swarm` 中获用户批准后调用 `swarm(action: "model")` 切换。
 
@@ -233,12 +235,12 @@ await zcode_close({ sessionId });
 
      | 代码由谁写 | 首选复查方 | 备选 |
      | :--- | :--- | :--- |
-     | **DSH** (`dsh_run`) | **ZCode** (`zcode_run`, `verdictMode: true`) | **Codex Sol** (`high`) |
-     | **ZCode** (`zcode_run`) | **DSH** (`dsh_run`, `read_only` + `verdictMode: true`) | **Codex Sol** (`high`) |
-     | **内建 Neon / Opus 5.5** | **Codex Sol** (`high`) | **DSH** 或 **ZCode** (`verdictMode: true`) |
-     | **Codex Sol** | **DSH** 或 **ZCode** (`verdictMode: true`) | 仅极端安全/并发核心才动用 **Astra** (`read-only`) |
+     | **DSH** (`dsh_run`, DeepSeek 1214) | **ZCode** (`zcode_run`, `verdictMode: true`) | **Codex Sol** (`high`) |
+     | **ZCode** (`zcode_run`) | **DSH** (`dsh_run`, DeepSeek 1214, `read_only` + `verdictMode: true`) | **Codex Sol** (`high`) |
+     | **内建 Neon / Opus 5.5** | **DSH** (DeepSeek 1214, `verdictMode: true`) 或 **Codex Sol** (`medium`/`high`) | **ZCode** (`verdictMode: true`) |
+     | **Codex Sol** | **DSH** (DeepSeek 1214) 或 **ZCode** (`verdictMode: true`) | 仅极端安全/并发核心才动用 **Astra 6.3** (`gpt-6.3-astra`, `read-only`) |
 
-     常规及重要改动优先 **Codex Sol**（`codex_run(model: "gpt-6.2-sol", verdictMode: true)`，日常 `medium` / 高风险 `high`，或 `codex_review`）；极高风险核心改动再按上表换更强的另一个模型复查。
+     常规跨家族复查可优先让升级后的 **DSH (DeepSeek 1214)** 或 **Codex Sol**（`codex_run(model: "gpt-6.2-sol", verdictMode: true)`，日常 `medium` / 高风险 `high`，或 `codex_review`）交叉把关以节省 Sol 额度；极高风险核心改动再按上表换更强的另一个模型复查。
 4. **返工前先核实证据（verify-before-rework）**：复查结果里每条问题都带 `confidence`（`high`/`medium`/`low`）和 `trigger_path`（具体调用路径、触发条件或最小复现）。服务端会拿文件路径和行号去仓库里核对，对不上就在 `evidenceWarnings`（任务结果里的 `verdictEvidenceWarnings`）中列出原因，同时完整保留原始结论：
    - 文件不存在、指向目录、路径越出工作目录、行号超过文件长度、行范围倒着写；
    - 高危问题却标了 `confidence: "low"`，或者根本没有 `trigger_path`。

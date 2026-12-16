@@ -230,6 +230,85 @@ test("dsh-pool.mjs resolveDshModelOption adapts across official model names and 
   assert.equal(unknown.value, '["deepseek-account","deepseek-flash"]');
 });
 
+test("dsh-pool.mjs resolveDshModelOption prefers explicit 1214 snapshots and degrades gracefully when absent", () => {
+  // Machine WITH explicit 1214 / 1214-max options: exact snapshot picks win.
+  const snapshotOpt = {
+    id: "model",
+    currentValue: '["deepseek-account","deepseek-v4.1-flash-1214"]',
+    options: [
+      {
+        group: "deepseek-account",
+        name: "DeepSeek Account",
+        options: [
+          { value: '["deepseek-account","deepseek-v4.1-flash-1214"]', name: "DeepSeek-V4.1-Flash-1214" },
+          { value: '["deepseek-account","deepseek-v4.1-flash-1214-max"]', name: "DeepSeek-V4.1-Flash-1214-Max" },
+          { value: '["deepseek-account","deepseek-flash"]', name: "DeepSeek-V4.1-Flash" },
+          { value: '["deepseek-account","deepseek-v4-pro"]', name: "DeepSeek-V4-Pro" },
+        ],
+      },
+    ],
+  };
+
+  // (a) Exact match for explicit 1214 and 1214-max options when present.
+  const exact1214 = resolveDshModelOption(snapshotOpt, { model: "deepseek-v4.1-flash-1214" });
+  assert.equal(exact1214.value, '["deepseek-account","deepseek-v4.1-flash-1214"]');
+  assert.equal(exact1214.matched, true);
+
+  const exact1214Max = resolveDshModelOption(snapshotOpt, { model: "deepseek-v4.1-flash-1214-max" });
+  assert.equal(exact1214Max.value, '["deepseek-account","deepseek-v4.1-flash-1214-max"]');
+  assert.equal(exact1214Max.matched, true);
+
+  // Machine WITHOUT explicit 1214 options (official flash only): snapshot
+  // requests degrade to the official DeepSeek-V4.1-Flash option.
+  const officialOnlyOpt = {
+    id: "model",
+    currentValue: '["deepseek-account","deepseek-flash"]',
+    options: [
+      {
+        group: "deepseek-account",
+        name: "DeepSeek Account",
+        options: [
+          { value: '["deepseek-account","deepseek-flash"]', name: "DeepSeek-V4.1-Flash" },
+        ],
+      },
+    ],
+  };
+
+  // (b) Graceful degradation to official "deepseek-flash" when 1214 is absent.
+  const degradedOfficial = resolveDshModelOption(officialOnlyOpt, { model: "deepseek-v4.1-flash-1214" });
+  assert.equal(degradedOfficial.value, '["deepseek-account","deepseek-flash"]');
+  assert.equal(degradedOfficial.matched, true);
+
+  const degradedOfficialMax = resolveDshModelOption(officialOnlyOpt, { model: "deepseek-v4.1-flash-1214-max" });
+  assert.equal(degradedOfficialMax.value, '["deepseek-account","deepseek-flash"]');
+  assert.equal(degradedOfficialMax.matched, true);
+
+  // (b) Graceful degradation to routed "auto/deepseek-v4.1-flash" when 1214 is absent.
+  const routedFlashOpt = {
+    id: "model",
+    currentValue: '["magpie","auto/deepseek-v4.1-flash"]',
+    options: [
+      {
+        group: "magpie",
+        name: "Magpie",
+        options: [
+          { value: '["magpie","auto/deepseek-v4.1-flash"]', name: "DeepSeek V4.1 Flash · routing group" },
+        ],
+      },
+    ],
+  };
+  const degradedRouted = resolveDshModelOption(routedFlashOpt, { model: "deepseek-v4.1-flash-1214" });
+  assert.equal(degradedRouted.value, '["magpie","auto/deepseek-v4.1-flash"]');
+  assert.equal(degradedRouted.matched, true);
+
+  // (c) "deepseek-v4-pro" must never fold into "deepseek-flash": on a
+  // flash-only machine it stays unmatched instead of being auto-mapped.
+  const proOnFlashOnly = resolveDshModelOption(officialOnlyOpt, { model: "deepseek-v4-pro" });
+  assert.equal(proOnFlashOnly.matched, false);
+  assert.equal(proOnFlashOnly.needsSwitch, false);
+  assert.equal(proOnFlashOnly.value, '["deepseek-account","deepseek-flash"]');
+});
+
 test("shipped runtime sources contain no private provider or personal environment names", () => {
   // Private/work-only routing groups must never leak into the portable
   // distribution. `magpie` is the historical internal provider alias.

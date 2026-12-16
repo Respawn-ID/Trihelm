@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.8.1"><img src="https://img.shields.io/badge/version-v1.8.1-2563eb" alt="Version v1.8.1" /></a>
+  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.8.2"><img src="https://img.shields.io/badge/version-v1.8.2-2563eb" alt="Version v1.8.2" /></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A518-339933" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/MCP%20%E5%B7%A5%E5%85%B7-15-7c3aed" alt="15 个 MCP 工具" />
   <img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT 协议" />
@@ -33,10 +33,10 @@ flowchart TB
   Main -->|"多阶段 / 2～4 条并行轨道<br/>dag_run · dag_resume"| DAG["轻量 DAG 执行器<br/>worker · shell · review"]
   Main -->|"初版前端视觉设计 / 重型架构重构"| L1B["内建 Claude Opus 5.5<br/>（切换前先询问）"]
   Main -->|"跨家族独立复查 / 生图修图"| Review["Codex Sol（gpt-6.2-sol）<br/>verdictMode + 证据核验"]
-  Main -->|"连卡 2 次 / 深层疑难死锁"| L2["Codex Astra（gpt-6.2-astra）<br/>低频只读诊断"]
+  Main -->|"连卡 2 次 / 深层疑难死锁"| L2["Codex Astra（gpt-6.3-astra）<br/>低频只读诊断"]
 
   subgraph Pools["Git Worktree 隔离 · 共用 WorkerPool 底座"]
-    L1A --> DSH["DSH ACP 池（3 路并发）<br/>dsh_run / dsh_close"]
+    L1A --> DSH["DSH ACP 池（3 路并发）<br/>dsh_run / dsh_close（DeepSeek 1214）"]
     L1A --> ZCode["ZCode App-Server 池（3 路并发）<br/>zcode_run / zcode_close（1M 上下文）"]
     DAG --> DSH
     DAG --> ZCode
@@ -84,10 +84,10 @@ node install.mjs
 | 层级 | 使用模型 / 工具 | 负责场景 |
 | :--- | :--- | :--- |
 | **L0 · 主控** | **Antigravity 主模型**（如 Gemini 4 Neon） | 方案拆解、读代码、改文档配置、30 行以内的单文件微调、跑本地测试、审查 `git diff` 并依次合并代码。 |
-| **L1A · 编码与测试主力** | **DSH（`dsh_run`）+ ZCode（`zcode_run`）** | 涉及 `≥ 2` 个文件或 `> 30` 行的功能、修 Bug、单元测试默认走这两个 3 路并发池。2～4 条独立任务拆到多个 Git Worktree 并行跑；单任务时，跨大量文件/整仓大改优先 **ZCode**（1M 上下文 GLM），常规多文件改动参考多目标加权推荐（`preference`）和池子空闲状态分流。 |
-| **L1B · 初版前端与重型重构** | **内建 Claude Opus 5.5** | 初版前端视觉设计与复杂架构重构。在非 Opus 会话里会先一句话询问是否切换；视觉定型后的日常增改再交回 DSH / ZCode 省额度。 |
-| **复查与生图主力** | **Codex Sol（`gpt-6.2-sol`）** | 日常跨家族代码复查（`verdictMode`）、跨文件排错、L1A 池子忙碌/缺额时的兜底编码，以及优先调用 **ChatGPT 内置 `image_gen`** 生图/修图/抠图（支持本地参考图 `images`）。 |
-| **L2 · 低频攻坚** | **Codex Astra（`gpt-6.2-astra`）** | 严格控频，仅用于极难算法、久攻不下的并发死锁或连卡 2 次后的单次只读诊断，落地实现和后续复查交回 L1A / Sol。 |
+| **L1A · 编码、重构与测试主力** | **DSH（`dsh_run`，DeepSeek 1214）+ ZCode（`zcode_run`）** | 涉及 `≥ 2` 个文件或 `> 30` 行的功能、修 Bug、中重度重构、算法与单元测试默认走这两个 3 路并发池。升级后的 **DeepSeek 1214**（支持 `xhigh`）可承担更复杂的重构、算法与跨家族复查以节省 Sol / Opus 额度；**ZCode** 保留 1M 大上下文与双池并行优势。2～4 条独立任务拆到多个 Git Worktree 并行跑；单任务按上下文体量、多目标加权推荐（`preference`）和池子空闲度分流。 |
+| **L1B · 初版前端与高危架构重构** | **内建 Claude Opus 5.5** | 初版前端视觉设计与极高难度架构重构。在非 Opus 会话里会先一句话询问是否切换；常规及中重度重构与视觉定型后的增改交给 DSH（1214）/ ZCode 省额度。 |
+| **复查与生图主力** | **Codex Sol（`gpt-6.2-sol`）** | 日常跨家族代码复查（与 DSH 1214 协同分担）、跨文件排错、L1A 池子忙碌/缺额时的兜底编码，以及优先调用 **ChatGPT 内置 `image_gen`** 生图/修图/抠图（支持本地参考图 `images`）。 |
+| **L2 · 低频攻坚** | **Codex Astra（`gpt-6.3-astra`）** | 严格控频，仅用于极难算法、久攻不下的并发死锁或连卡 2 次后的单次只读诊断（支持 `persistent` 逃生舱），落地实现和后续复查交回 L1A / Sol。 |
 
 **跨家族复查与额度透明保护：**
 - 中高风险改动必须换**不同家族模型**开全新只读会话复查（DSH 写 → ZCode 或 Codex Sol 审；ZCode 写 → DSH 或 Codex Sol 审；Neon / Opus 写 → Codex Sol / DSH / ZCode 审）。
@@ -129,8 +129,8 @@ node install.mjs
 
 - **必需**：Antigravity、**Node.js ≥ 18**、**Git**。
 - **外部后端按需安装（只装其中任意几个也能正常运行，`orchestrator_status` 会并行探测各后端状态）**：
-  - **Codex CLI（`codex`）**：登录 ChatGPT 账号，启用 `gpt-6.2-sol`、`gpt-6.2-astra`、`codex_review` 和 ChatGPT 生图/修图。
-  - **DeepSeek Harness（`dsh`）**：3 路 ACP 并发池（`dsh_run`），默认沿用你在 DSH 里选好的模型，也支持自动映射官方名与路由组名。
+  - **Codex CLI（`codex`）**：登录 ChatGPT 账号，启用 `gpt-6.2-sol`、`gpt-6.3-astra`、`codex_review` 和 ChatGPT 生图/修图。
+  - **DeepSeek Harness（`dsh`）**：3 路 ACP 并发池（`dsh_run`），默认沿用你在 DSH 里选好的模型（如 DeepSeek 1214），并自动映射官方名、快照名（`1214`）与路由组名。
   - **ZCode（`zcode`）**：3 路 `app-server` 并发池（`zcode_run`），支持 1M 上下文 GLM 模型（如 `group/glm`）；在 `PATH` 中或 macOS `/Applications/ZCode.app/Contents/Resources/glm/zcode.cjs` 下均可自动识别。
 
 ### 安装脚本常用参数
@@ -194,7 +194,7 @@ trihelm/
     │   ├── errors.mjs          # 报错与额度/限流分类
     │   ├── output.mjs          # 日志折叠与超长输出落盘
     │   └── paths.mjs           # 跨平台路径与配置探测
-    └── test/                   # 215 项单元、集成、通用性与端到端测试
+    └── test/                   # 250 项单元、集成、通用性与端到端测试
 ```
 
 本地运行全套测试：

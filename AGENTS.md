@@ -4,8 +4,9 @@ This file is written for **AI coding agents** (Antigravity, Claude Code, Codex, 
 
 > **Repository role**: Trihelm is a portable multi-model orchestration plugin + MCP server (`codex-dsh-orchestrator`) for **Antigravity**. It installs into `~/.gemini/config/plugins/codex-dsh-orchestrator` and registers its MCP server cleanly in `~/.gemini/config/mcp_config.json`.
 
-## What's New in v1.8.0
+## What's New in v1.8.2
 
+- **GPT-6.3 Astra & DeepSeek 1214 support**: Updated Codex specialist routing and tool schemas to `gpt-6.3-astra` (including the `persistent` reasoning effort level while keeping `gpt-6.2-sol` as the daily workhorse), added `xhigh` reasoning effort and graceful `1214` snapshot fallback matching to `dsh_run`, expanded DSH's role for mid-heavy refactors/algorithms/cross-family reviews while keeping ZCode's 1M-context and parallel pool strengths, and fixed ZCode default `allow_all` handling of pathless Bash commands (such as `java`/`javac`).
 - **Multi-objective weighted routing (`preference`)**: `orchestrator_status` accepts `preference` = `balanced` (default) / `quality` / `fast` / `economy` and now scores pool candidates on expected success, end-to-end effective duration (including rework), direct-rework evidence, and relative cost. Each candidate exposes its `breakdown` + `metrics`. Tune cost pressure with `DSH_COST_WEIGHT` / `ZCODE_COST_WEIGHT`; set optional soft daily call budgets with `DSH_DAILY_SOFT_CALLS` / `ZCODE_DAILY_SOFT_CALLS` (budgets bias scoring only, never hard-block dispatch). Invalid preferences fail fast with a clear error.
 - **Lightweight DAG orchestration (`dag_run` / `dag_resume`)**: Describe a multi-stage or 2–4-track graph once and let Trihelm schedule it with real dependency/parallelism limits. Nodes are `worker` (pooled DSH/ZCode/Codex turns with normal cooldown + telemetry), `shell` (zero-LLM local commands for tests/builds), and `review` (fresh read-only cross-family verdict). Results are compact and checkpointed; `dag_resume` supports local re-planning via `patchNodes`, `addNodes`, `rewireDependencies`, and `skipNodes` without re-running completed nodes. A quota/cooldown hit pauses as `paused_quota` with `reportBeforeFallback: true` (report to the user before patching backends).
 - **Evidence-checked verdicts (`verdictMode: true`)**: Every finding carries `confidence` (`high` / `medium` / `low`) and `trigger_path` (call path, condition, or minimal reproduction). Verdict parsing grounds cited files and 1-based line ranges against the repository `cwd` and reports `evidenceWarnings` (surfaced as `verdictEvidenceWarnings` on job payloads) for missing files, directories, paths escaping `cwd`, out-of-range or inverted line ranges, and blocking findings that are low-confidence or missing a trigger path—without deleting the original findings.
@@ -68,10 +69,10 @@ This automatically:
    `[Trihelm](customization://codex-dsh-orchestrator)`
    *(Important: always key `customization://` on the directory name `codex-dsh-orchestrator`, never `Trihelm`.)*
 3. Summarize which optional backends were detected:
-   - **Codex CLI**: ready if `FOUND`; otherwise tell the user they can install Codex CLI and sign in to enable `gpt-6.2-sol`, `gpt-6.2-astra`, `codex_review`, and ChatGPT built-in `image_gen`.
+   - **Codex CLI**: ready if `FOUND`; otherwise tell the user they can install Codex CLI and sign in to enable `gpt-6.2-sol`, `gpt-6.3-astra`, `codex_review`, and ChatGPT built-in `image_gen`.
    - **DeepSeek Harness (`dsh`)**: ready if `FOUND`; otherwise tell the user they can install DeepSeek Harness to enable the 3-worker DSH ACP coding pool.
    - **ZCode (`zcode`)**: ready if `FOUND`; otherwise tell the user they can install ZCode to enable the 3-worker `app-server` coding pool (`zcode_run`, 1M-context GLM models, preferring a GLM routing group like `group/glm` when configured). On macOS, the `ZCode.app` bundle path is detected automatically.
-4. Once Antigravity reloads, verify live health by calling the MCP tool `orchestrator_status` and confirming `version: "1.8.1"` (the response also exposes the `routing` recommendations).
+4. Once Antigravity reloads, verify live health by calling the MCP tool `orchestrator_status` and confirming `version: "1.8.2"` (the response also exposes the `routing` recommendations).
 
 ---
 
