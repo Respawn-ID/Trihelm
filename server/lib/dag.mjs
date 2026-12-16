@@ -36,9 +36,9 @@ export const VALID_NODE_KINDS = ["worker", "shell", "review"];
 
 const NODE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const DANGEROUS_NODE_IDS = new Set(["__proto__", "prototype", "constructor"]);
-const VALID_BACKENDS = new Set(["auto", "dsh", "zcode", "codex"]);
-const WORKER_BACKENDS = new Set(["auto", "dsh", "zcode", "codex"]);
-const REVIEW_BACKENDS = new Set(["auto", "codex", "dsh", "zcode"]);
+const VALID_BACKENDS = new Set(["auto", "dsh", "zcode", "codex", "cc"]);
+const WORKER_BACKENDS = new Set(["auto", "dsh", "zcode", "codex", "cc"]);
+const REVIEW_BACKENDS = new Set(["auto", "codex", "dsh", "zcode", "cc"]);
 const VALID_PERMISSION_POLICIES = new Set(["allow_all", "read_only"]);
 const VALID_NODE_STATUSES = new Set([
   "pending",
@@ -311,6 +311,9 @@ function normalizeBackendName(value) {
   if (typeof value !== "string") return undefined;
   const clean = value.trim().toLowerCase();
   if (!clean) return undefined;
+  if (clean === "cc" || clean.startsWith("cc-") || clean.startsWith("cc_")) {
+    return "cc";
+  }
   if (clean === "codex" || clean.startsWith("codex-") || clean.startsWith("codex_")) {
     return "codex";
   }
@@ -326,6 +329,7 @@ function backendToolName(backend) {
   if (normalized === "codex") return "codex_run";
   if (normalized === "dsh") return "dsh_run";
   if (normalized === "zcode") return "zcode_run";
+  if (normalized === "cc") return "cc_run";
   return "worker_run";
 }
 
@@ -621,7 +625,7 @@ function normalizeNode(rawNode, index, baseCwd) {
     const backend = rawNode.backend === undefined ? "auto" : rawNode.backend;
     if (typeof backend !== "string" || !WORKER_BACKENDS.has(backend)) {
       throw validationError(
-        `Worker node "${id}" has invalid \`backend\` ${JSON.stringify(backend)}; expected auto, dsh, zcode, or codex.`
+        `Worker node "${id}" has invalid \`backend\` ${JSON.stringify(backend)}; expected auto, dsh, zcode, codex, or cc.`
       );
     }
     const permissionPolicy =
@@ -674,7 +678,7 @@ function normalizeNode(rawNode, index, baseCwd) {
     const backend = rawNode.backend === undefined ? "auto" : rawNode.backend;
     if (typeof backend !== "string" || !REVIEW_BACKENDS.has(backend)) {
       throw validationError(
-        `Review node "${id}" has invalid \`backend\` ${JSON.stringify(backend)}; expected auto, codex, dsh, or zcode.`
+        `Review node "${id}" has invalid \`backend\` ${JSON.stringify(backend)}; expected auto, codex, dsh, zcode, or cc.`
       );
     }
     normalized.backend = backend;
@@ -1090,18 +1094,19 @@ export function interpolateNodeTemplate(text, completedNodeResults) {
  */
 export function selectCrossFamilyReviewBackend({
   upstreamBackends = [],
-  availableBackends = { codex: true, dsh: true, zcode: true },
+  availableBackends = { codex: true, dsh: true, zcode: true, cc: true },
   preferredFallback = "codex",
 } = {}) {
   const availableSource = availableBackends && typeof availableBackends === "object"
     ? availableBackends
-    : { codex: true, dsh: true, zcode: true };
+    : { codex: true, dsh: true, zcode: true, cc: true };
   const available = {
     codex: availableSource.codex === true,
     dsh: availableSource.dsh === true,
     zcode: availableSource.zcode === true,
+    cc: availableSource.cc === true,
   };
-  const availableNames = ["codex", "dsh", "zcode"].filter((name) => available[name]);
+  const availableNames = ["codex", "dsh", "zcode", "cc"].filter((name) => available[name]);
   const used = new Set(
     (Array.isArray(upstreamBackends) ? upstreamBackends : [])
       .map((value) =>
@@ -1130,7 +1135,7 @@ export function selectCrossFamilyReviewBackend({
   // upstream ["codex", "dsh"] and selects the still-unused zcode.
   const unusedAvailable = availableNames.filter((name) => !used.has(name));
   if (unusedAvailable.length > 0) {
-    const order = [preferred, "codex", "dsh", "zcode"].filter(
+    const order = [preferred, "codex", "dsh", "zcode", "cc"].filter(
       (name, index, values) => values.indexOf(name) === index
     );
     const choice = order.find((name) => unusedAvailable.includes(name)) || unusedAvailable[0];
@@ -3291,6 +3296,7 @@ export class DagExecutor {
         codex: Boolean(this.isBackendAvailable("codex")),
         dsh: Boolean(this.isBackendAvailable("dsh")),
         zcode: Boolean(this.isBackendAvailable("zcode")),
+        cc: Boolean(this.isBackendAvailable("cc")),
       };
       const selection = selectCrossFamilyReviewBackend({
         upstreamBackends,

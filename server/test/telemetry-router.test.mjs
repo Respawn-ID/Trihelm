@@ -684,6 +684,7 @@ test("router explores on cold start and converges on a confidently successful po
   const pools = {
     dsh: { available: true, busyWorkers: 0, maxConcurrency: 3 },
     zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+    cc: { available: true, busyWorkers: 0, maxConcurrency: 3 },
   };
 
   const cold = recommendWorkerPool({
@@ -693,10 +694,10 @@ test("router explores on cold start and converges on a confidently successful po
     rng: mulberry32(7),
   });
   assert.equal(cold.mode, "explore");
-  assert.ok(["dsh", "zcode"].includes(cold.recommendedPool));
+  assert.ok(["cc", "dsh", "zcode"].includes(cold.recommendedPool));
   assert.equal(cold.recommendedTool, `${cold.recommendedPool}_run`);
   assert.match(cold.reason, /cold start exploration/i);
-  assert.equal(cold.candidates.length, 2);
+  assert.equal(cold.candidates.length, 3);
   assert.ok(cold.candidates.every((c) => c.maturity === "cold_start"));
 
   const routingStats = {
@@ -715,6 +716,15 @@ test("router explores on cold start and converges on a confidently successful po
         beta: 20,
         samples: 30,
         cleanRuns: 2,
+        scopeViolations: 0,
+        confirmedReworks: 0,
+        avgDurationMs: 1000,
+      },
+      cc: {
+        alpha: 1,
+        beta: 20,
+        samples: 30,
+        cleanRuns: 1,
         scopeViolations: 0,
         confirmedReworks: 0,
         avgDurationMs: 1000,
@@ -739,6 +749,7 @@ test("router prefers ZCode for large_context, skips blocked pools, and yields sa
   const pools = {
     dsh: { available: true, busyWorkers: 0, maxConcurrency: 3 },
     zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+    cc: { available: false, busyWorkers: 0, maxConcurrency: 3 },
   };
 
   const largeContextStats = {
@@ -794,6 +805,7 @@ test("router prefers ZCode for large_context, skips blocked pools, and yields sa
     poolStates: {
       dsh: { available: false, busyWorkers: 0, maxConcurrency: 3 },
       zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+      cc: { available: false, busyWorkers: 0, maxConcurrency: 3 },
     },
     rng: mulberry32(31),
   });
@@ -805,6 +817,7 @@ test("router prefers ZCode for large_context, skips blocked pools, and yields sa
     poolStates: {
       dsh: { available: false, busyWorkers: 0, maxConcurrency: 3 },
       zcode: { available: false, busyWorkers: 0, maxConcurrency: 3 },
+      cc: { available: false, busyWorkers: 0, maxConcurrency: 3 },
     },
   });
   assert.equal(allUnavailable.mode, "unavailable");
@@ -821,6 +834,7 @@ test("router prefers ZCode for large_context, skips blocked pools, and yields sa
     poolStates: {
       dsh: { available: true, busyWorkers: 3, maxConcurrency: 3 },
       zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+      cc: { available: false, busyWorkers: 0, maxConcurrency: 3 },
     },
     rng: mulberry32(41),
   });
@@ -849,6 +863,7 @@ test("router supports a custom third worker profile without special cases", () =
     poolStates: {
       dsh: { available: true, busyWorkers: 0, maxConcurrency: 3 },
       zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+      cc: { available: true, busyWorkers: 0, maxConcurrency: 3 },
       third: { available: true, busyWorkers: 0, maxConcurrency: 2 },
     },
     profiles,
@@ -856,7 +871,8 @@ test("router supports a custom third worker profile without special cases", () =
   });
   assert.equal(recommendation.recommendedPool, "third");
   assert.equal(recommendation.recommendedTool, "third_run");
-  assert.equal(recommendation.candidates.length, 3);
+  assert.equal(recommendation.candidates.length, 4);
+  assert.ok(recommendation.candidates.some((candidate) => candidate.poolId === "cc"));
   assert.equal(recommendation.mode, "exploit");
 });
 test("buildRoutingOverview exposes the algorithm, half-life, and all dispatch task types", () => {
@@ -1277,6 +1293,7 @@ test("router cooldown matching is exact, key-only aware, and expiry checked", ()
   const pools = {
     dsh: { available: true, busyWorkers: 0, maxConcurrency: 3 },
     zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+    cc: { available: false, busyWorkers: 0, maxConcurrency: 3 },
   };
   const now = Date.now();
   const future = new Date(now + 60_000).toISOString();
@@ -1381,6 +1398,7 @@ test("router reports fallback mode on constraint displacement and allSaturated",
     poolStates: {
       dsh: { available: true, busyWorkers: 3, maxConcurrency: 3 },
       zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+      cc: { available: false, busyWorkers: 0, maxConcurrency: 3 },
     },
     rng: mulberry32(41),
     now,
@@ -1396,6 +1414,7 @@ test("router reports fallback mode on constraint displacement and allSaturated",
     poolStates: {
       dsh: { available: true, busyWorkers: 3, maxConcurrency: 3 },
       zcode: { available: true, busyWorkers: 3, maxConcurrency: 3 },
+      cc: { available: false, busyWorkers: 0, maxConcurrency: 3 },
     },
     rng: mulberry32(42),
     now,
@@ -1411,6 +1430,7 @@ test("router reports fallback mode on constraint displacement and allSaturated",
     poolStates: {
       dsh: { available: false, busyWorkers: 0, maxConcurrency: 3 },
       zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+      cc: { available: false, busyWorkers: 0, maxConcurrency: 3 },
     },
     rng: mulberry32(44),
     now,
@@ -1629,6 +1649,7 @@ test("router exact-key cooldown matches checkCooldown despite mismatched backend
       poolStates: {
         dsh: { available: true, busyWorkers: 0, maxConcurrency: 3 },
         zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+        cc: { available: false, busyWorkers: 0, maxConcurrency: 3 },
       },
       activeCooldowns: store.readState().cooldowns,
       rng: mulberry32(9),
@@ -1987,8 +2008,9 @@ test("v3 metrics migrate to v4 preserving every old field and initialising new e
 
     // todayCallsByPool only aggregates known dispatch prefixes.
     const summary = store.getSummary(now);
-    assert.deepEqual(summary.todayCallsByPool, { dsh: 5, zcode: 2, codex: 0 });
+    assert.deepEqual(summary.todayCallsByPool, { cc: 0, dsh: 5, zcode: 2, codex: 0 });
     assert.deepEqual(store.getTodayCallsByPool(now), {
+      cc: 0,
       dsh: 5,
       zcode: 2,
       codex: 0,
@@ -2286,10 +2308,16 @@ test("missing or zero token usage never seeds avgTokens and the router skips tok
         },
       },
     };
+    // Restrict this fixture to the two token-reporting pools under test.
+    const tokenProfiles = {
+      dsh: WORKER_PROFILES.dsh,
+      zcode: WORKER_PROFILES.zcode,
+    };
     const skipped = recommendWorkerPool({
       taskType: "feature",
       routingStats: stats,
       poolStates: healthyPools(),
+      profiles: tokenProfiles,
       rng: constRng,
     });
     assert.ok(skipped.candidates.every((candidate) => candidate.metrics.usedTokenCost === false));
@@ -2312,6 +2340,7 @@ test("missing or zero token usage never seeds avgTokens and the router skips tok
       taskType: "feature",
       routingStats: reported,
       poolStates: healthyPools(),
+      profiles: tokenProfiles,
       rng: constRng,
     });
     assert.ok(used.candidates.every((candidate) => candidate.metrics.usedTokenCost === true));
@@ -2323,6 +2352,10 @@ test("missing or zero token usage never seeds avgTokens and the router skips tok
 });
 test("speed is neutral until a pool has at least three effective duration samples", () => {
   const pools = healthyPools();
+  const profiles = {
+    dsh: WORKER_PROFILES.dsh,
+    zcode: WORKER_PROFILES.zcode,
+  };
   const cold = recommendWorkerPool({
     taskType: "feature",
     routingStats: {
@@ -2344,6 +2377,7 @@ test("speed is neutral until a pool has at least three effective duration sample
       },
     },
     poolStates: pools,
+    profiles,
     rng: constRng,
   });
   for (const candidate of cold.candidates) {
@@ -2372,6 +2406,7 @@ test("speed is neutral until a pool has at least three effective duration sample
       },
     },
     poolStates: pools,
+    profiles,
     rng: constRng,
   });
   const fast = warmed.candidates.find((candidate) => candidate.poolId === "dsh");
@@ -2402,6 +2437,7 @@ test("speed is neutral until a pool has at least three effective duration sample
       },
     },
     poolStates: pools,
+    profiles,
     rng: constRng,
   });
   for (const candidate of single.candidates) {
@@ -2418,6 +2454,7 @@ test("speed is neutral until a pool has at least three effective duration sample
       },
     },
     poolStates: pools,
+    profiles,
     rng: constRng,
   });
   const rawFast = rawOnly.candidates.find((candidate) => candidate.poolId === "dsh");
@@ -3346,4 +3383,228 @@ test("durationSamples counts only explicitly supplied finite non-negative durati
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+test("cc worker profile is first-class and honours CC_COST_WEIGHT and CC_DAILY_SOFT_CALLS", () => {
+  assert.deepEqual(WORKER_PROFILES.cc, {
+    id: "cc",
+    tool: "cc_run",
+    capabilities: { largeContext: true, parallelPool: true },
+    prior: { alpha: 2, beta: 1 },
+    costWeight: 1.0,
+  });
+
+  const defaults = resolveWorkerProfiles(WORKER_PROFILES, {});
+  assert.equal(defaults.cc.costWeight, 1.0);
+  assert.equal(defaults.cc.softBudget, undefined);
+
+  const resolved = resolveWorkerProfiles(WORKER_PROFILES, {
+    CC_COST_WEIGHT: "2.5",
+    CC_DAILY_SOFT_CALLS: "300",
+  });
+  assert.equal(resolved.cc.costWeight, 2.5);
+  assert.equal(resolved.cc.softBudget, 300);
+  assert.equal(resolved.cc.dailySoftCalls, 300);
+  assert.equal(WORKER_PROFILES.cc.costWeight, 1.0, "base cc profile stays immutable");
+  assert.equal(WORKER_PROFILES.cc.softBudget, undefined);
+
+  const ignored = resolveWorkerProfiles(WORKER_PROFILES, {
+    CC_COST_WEIGHT: "0",
+    CC_DAILY_SOFT_CALLS: "-5",
+  });
+  assert.equal(ignored.cc.costWeight, 1.0);
+  assert.equal(ignored.cc.softBudget, undefined);
+
+  const stats = {
+    feature: {
+      cc: { alpha: 10, beta: 2, samples: 12 },
+      dsh: { alpha: 10, beta: 2, samples: 12 },
+      zcode: { alpha: 10, beta: 2, samples: 12 },
+    },
+  };
+  const allPools = {
+    cc: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+    dsh: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+    zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+  };
+  const costWeighted = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: stats,
+    poolStates: allPools,
+    profiles: resolveWorkerProfiles(WORKER_PROFILES, { CC_COST_WEIGHT: "4" }),
+    rng: constRng,
+  });
+  assert.equal(
+    costWeighted.candidates.find((candidate) => candidate.poolId === "cc").metrics.costWeight,
+    4
+  );
+
+  const budgeted = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: stats,
+    poolStates: allPools,
+    profiles: resolveWorkerProfiles(WORKER_PROFILES, { CC_DAILY_SOFT_CALLS: "100" }),
+    rng: constRng,
+    todayCallsByPool: { cc: 100, dsh: 0, zcode: 0 },
+  });
+  assert.equal(
+    budgeted.candidates.find((candidate) => candidate.poolId === "cc").metrics.budgetPressure,
+    3
+  );
+  assert.notEqual(budgeted.recommendedPool, "cc");
+});
+test("resolvePoolId and resolveModelKey map cc tools to the cc pool and default-cc model", () => {
+  assert.equal(resolvePoolId("cc_run"), "cc");
+  assert.equal(resolvePoolId("cc_review"), "cc");
+  assert.equal(resolvePoolId("cc"), "cc");
+  assert.equal(resolvePoolId("dsh_run"), "dsh");
+  assert.equal(resolvePoolId("zcode_run"), "zcode");
+  assert.equal(resolvePoolId("orchestrator_status"), null);
+
+  assert.equal(resolveModelKey("cc_run", {}), "cc:default-cc");
+  assert.equal(resolveModelKey("cc", {}), "cc:default-cc");
+  assert.equal(resolveModelKey("cc_run", { model: "claude-sonnet" }), "cc:claude-sonnet");
+  assert.equal(
+    resolveModelKey("cc_run", {}, { activeModel: "claude-opus" }),
+    "cc:claude-opus"
+  );
+  assert.equal(
+    resolveModelKey("cc_run", {}, { activeModel: { modelId: "claude-opus" } }),
+    "cc:claude-opus"
+  );
+  assert.equal(resolveModelKey("cc_run", {}, { model: "claude-haiku" }), "cc:claude-haiku");
+  assert.equal(
+    resolveModelKey("cc_run", { model: "explicit" }, { activeModel: "runtime" }),
+    "cc:explicit",
+    "an explicit requested model wins over the runtime activeModel"
+  );
+});
+test("cc_run records daily tokens and routing evidence under cc", () => {
+  const tmp = makeTempDir("trihelm-v19-cc-telemetry-");
+  try {
+    const metricsFile = path.join(tmp, "metrics.json");
+    const store = new TelemetryStore(metricsFile, { routingEmaAlpha: 0.3 });
+    const now = Date.now();
+
+    store.recordCall({
+      tool: "cc_run",
+      args: { taskType: "feature", taskId: "cc-task" },
+      ok: true,
+      durationMs: 120,
+      usage: { inputTokens: 100, cachedInputTokens: 25, outputTokens: 40 },
+      now,
+    });
+    // A backend result carrying its own usage payload is recorded as well.
+    store.recordCall({
+      tool: "cc_run",
+      args: { taskType: "feature", taskId: "cc-task" },
+      ok: true,
+      durationMs: 80,
+      result: { usage: { inputTokens: 50, cachedInputTokens: 10, outputTokens: 20 } },
+      now: now + 1_000,
+    });
+
+    const summary = store.getSummary(now + 1_001);
+    const bucket = summary.todayByModel["cc:default-cc"];
+    assert.equal(bucket.calls, 2);
+    assert.equal(bucket.inputTokens, 150);
+    assert.equal(bucket.cachedInputTokens, 35);
+    assert.equal(bucket.outputTokens, 60);
+    assert.equal(summary.todayCallsByPool.cc, 2);
+
+    const snapshot = store.getRoutingStatsSnapshot(now + 1_001);
+    assert.equal(snapshot.feature.cc.samples, 2);
+    assert.ok(Math.abs(snapshot.feature.cc.alpha - 2) < 1e-5);
+    assert.equal(snapshot.feature.cc.tokenSamples, 2);
+    approx(snapshot.feature.cc.avgTokens, 0.7 * 140 + 0.3 * 70, 1e-9, "cc token EMA");
+
+    const task = store.readState().tasks["cc-task"];
+    assert.equal(task.authorPoolId, "cc");
+    assert.equal(task.inputTokens, 150);
+    assert.equal(task.outputTokens, 60);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+test("router recommends cc when dsh/zcode are unavailable and excludes it when cc.available is false", () => {
+  const onlyCcAvailable = {
+    dsh: { available: false, busyWorkers: 0, maxConcurrency: 3 },
+    zcode: { available: false, busyWorkers: 0, maxConcurrency: 3 },
+    cc: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+  };
+  const ccOnly = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: {},
+    poolStates: onlyCcAvailable,
+    rng: constRng,
+  });
+  assert.equal(ccOnly.recommendedPool, "cc");
+  assert.equal(ccOnly.recommendedTool, "cc_run");
+  assert.equal(ccOnly.mode, "explore");
+  assert.equal(ccOnly.candidates.find((candidate) => candidate.poolId === "cc").eligible, true);
+  assert.equal(ccOnly.candidates.find((candidate) => candidate.poolId === "dsh").eligible, false);
+  assert.equal(ccOnly.candidates.find((candidate) => candidate.poolId === "zcode").eligible, false);
+
+  const ccDisabled = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: {
+      feature: {
+        cc: { alpha: 90, beta: 1, samples: 50 },
+        dsh: { alpha: 10, beta: 2, samples: 12 },
+      },
+    },
+    poolStates: {
+      dsh: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+      zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+      cc: { available: false, busyWorkers: 0, maxConcurrency: 3 },
+    },
+    rng: constRng,
+  });
+  assert.ok(["dsh", "zcode"].includes(ccDisabled.recommendedPool));
+  const disabledCc = ccDisabled.candidates.find((candidate) => candidate.poolId === "cc");
+  assert.equal(disabledCc.available, false);
+  assert.equal(disabledCc.eligible, false);
+  assert.equal(disabledCc.dispatchable, false);
+
+  const allActive = {
+    dsh: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+    zcode: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+    cc: { available: true, busyWorkers: 0, maxConcurrency: 3 },
+  };
+  const ccWins = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: {
+      feature: {
+        cc: { alpha: 90, beta: 1, samples: 50 },
+        dsh: { alpha: 1, beta: 30, samples: 30 },
+        zcode: { alpha: 1, beta: 30, samples: 30 },
+      },
+    },
+    poolStates: allActive,
+    rng: constRng,
+  });
+  assert.equal(ccWins.recommendedPool, "cc");
+  assert.equal(ccWins.recommendedTool, "cc_run");
+  assert.equal(ccWins.mode, "exploit");
+  assert.equal(ccWins.candidates.length, 3);
+
+  const now = Date.now();
+  const cooled = recommendWorkerPool({
+    taskType: "feature",
+    routingStats: {},
+    poolStates: onlyCcAvailable,
+    activeCooldowns: {
+      "cc:default-cc": {
+        backend: "cc",
+        blocksDispatch: true,
+        errorKind: "rate_limited",
+        recordedAt: new Date(now).toISOString(),
+        expiresAt: new Date(now + 60_000).toISOString(),
+      },
+    },
+    rng: constRng,
+    now,
+  });
+  assert.equal(cooled.candidates.find((candidate) => candidate.poolId === "cc").cooldownBlocked, true);
+  assert.equal(cooled.mode, "unavailable");
+  assert.equal(cooled.recommendedPool, null);
 });

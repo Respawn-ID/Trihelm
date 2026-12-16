@@ -24,6 +24,13 @@ export const WORKER_PROFILES = {
     prior: { alpha: 2, beta: 1 },
     costWeight: 1.0,
   },
+  cc: {
+    id: "cc",
+    tool: "cc_run",
+    capabilities: { largeContext: true, parallelPool: true },
+    prior: { alpha: 2, beta: 1 },
+    costWeight: 1.0,
+  },
 };
 
 /**

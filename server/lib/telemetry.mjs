@@ -58,7 +58,7 @@ function localDateKey(ts = Date.now()) {
   return `${y}-${m}-${day}`;
 }
 
-const TRACKED_POOL_PREFIXES = ["dsh", "zcode", "codex"];
+const TRACKED_POOL_PREFIXES = ["cc", "dsh", "zcode", "codex"];
 
 /**
  * Daily call counts grouped by dispatch-pool prefix. Always returns all known
@@ -66,7 +66,7 @@ const TRACKED_POOL_PREFIXES = ["dsh", "zcode", "codex"];
  * checks. Only a daily bucket's sanitized `calls` counter is consulted.
  */
 function aggregateTodayCallsByPool(state, now = Date.now()) {
-  const byPool = { dsh: 0, zcode: 0, codex: 0 };
+  const byPool = { cc: 0, dsh: 0, zcode: 0, codex: 0 };
   const day = localDateKey(now);
   if (!state || !state.daily || !hasOwn(state.daily, day)) return byPool;
   const buckets = state.daily[day];
@@ -98,6 +98,7 @@ export function normalizeTaskType(raw, { tool, verdictMode } = {}) {
 
 export function resolvePoolId(tool) {
   const value = typeof tool === "string" ? tool.trim() : "";
+  if (value === "cc" || value.startsWith("cc_")) return "cc";
   if (value.startsWith("dsh_")) return "dsh";
   if (value.startsWith("zcode_")) return "zcode";
   if (value.startsWith("codex_")) return "codex";
@@ -493,7 +494,9 @@ function pendingRejectionOf(task) {
 }
 
 export function resolveModelKey(tool, args = {}, result = null) {
-  const backend = tool?.startsWith("codex_")
+  const backend = tool === "cc" || tool?.startsWith("cc_")
+    ? "cc"
+    : tool?.startsWith("codex_")
     ? "codex"
     : tool?.startsWith("dsh_")
       ? "dsh"
@@ -506,7 +509,22 @@ export function resolveModelKey(tool, args = {}, result = null) {
       : backend === "zcode"
         ? process.env.ZCODE_DEFAULT_MODEL || ""
         : "";
-  const rawModel = args?.model || result?.model || envModel;
+  const rawActiveModel = result?.activeModel;
+  const activeModelName =
+    typeof rawActiveModel === "string"
+      ? rawActiveModel
+      : rawActiveModel && typeof rawActiveModel === "object"
+        ? typeof rawActiveModel.modelId === "string"
+          ? rawActiveModel.modelId
+          : typeof rawActiveModel.model === "string"
+            ? rawActiveModel.model
+            : ""
+        : "";
+  const resultModel =
+    typeof result?.model === "string" && result.model
+      ? result.model
+      : activeModelName;
+  const rawModel = args?.model || resultModel || envModel;
   const model =
     rawModel ||
     (backend === "dsh"
@@ -515,7 +533,9 @@ export function resolveModelKey(tool, args = {}, result = null) {
         ? "default-zcode"
         : backend === "codex"
           ? "default-codex"
-          : "default");
+          : backend === "cc"
+            ? "default-cc"
+            : "default");
 
   if (backend === "dsh" || backend === "zcode") {
     const envProvider =
@@ -778,7 +798,7 @@ export class TelemetryStore {
     const taskType = normalizeTaskType(args?.taskType, { tool, verdictMode });
     const poolId = resolvePoolId(tool);
     const isReviewTurn = verdictMode || tool === "codex_review";
-    const isWorkerPool = poolId === "dsh" || poolId === "zcode";
+    const isWorkerPool = poolId === "dsh" || poolId === "zcode" || poolId === "cc";
 
     if (!hasOwn(state.daily, day)) state.daily[day] = Object.create(null);
     const bucket = hasOwn(state.daily[day], key)
@@ -803,9 +823,20 @@ export class TelemetryStore {
     bucket.totalDurationMs += dur;
     bucket.lastUsedAt = new Date(now).toISOString();
 
-    const inTok = Number(usage?.input_tokens ?? usage?.inputTokens ?? 0);
-    const cachedTok = Number(usage?.cached_input_tokens ?? usage?.cachedInputTokens ?? 0);
-    const outTok = Number(usage?.output_tokens ?? usage?.outputTokens ?? 0);
+    // Callers normally pass `usage` explicitly, but a backend result may carry
+    // its own `result.usage` payload (for example `cc_run`). Fall back to it so
+    // daily token accounting stays complete either way.
+    const effectiveUsage =
+      usage && typeof usage === "object"
+        ? usage
+        : result?.usage && typeof result.usage === "object"
+          ? result.usage
+          : null;
+    const inTok = Number(effectiveUsage?.input_tokens ?? effectiveUsage?.inputTokens ?? 0);
+    const cachedTok = Number(
+      effectiveUsage?.cached_input_tokens ?? effectiveUsage?.cachedInputTokens ?? 0
+    );
+    const outTok = Number(effectiveUsage?.output_tokens ?? effectiveUsage?.outputTokens ?? 0);
     if (Number.isFinite(inTok) && inTok > 0) bucket.inputTokens += inTok;
     if (Number.isFinite(cachedTok) && cachedTok > 0) bucket.cachedInputTokens += cachedTok;
     if (Number.isFinite(outTok) && outTok > 0) bucket.outputTokens += outTok;
@@ -818,7 +849,7 @@ export class TelemetryStore {
       (Number.isFinite(inTok) && inTok > 0 ? inTok : 0) +
       (Number.isFinite(outTok) && outTok > 0 ? outTok : 0);
     if (totalReportedTokens === 0) {
-      for (const rawTotal of [usage?.total_tokens, usage?.totalTokens]) {
+      for (const rawTotal of [effectiveUsage?.total_tokens, effectiveUsage?.totalTokens]) {
         const parsedTotal =
           typeof rawTotal === "number" || typeof rawTotal === "string"
             ? Number(rawTotal)

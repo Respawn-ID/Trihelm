@@ -2989,3 +2989,176 @@ exit 0
     }
   });
 });
+test("cc is a valid worker backend and DagExecutor dispatches cc worker nodes", async () => {
+  await withTempRoot(async (root) => {
+    const validated = validateDagSpec(
+      {
+        defaultCwd: root,
+        nodes: [worker("W", { backend: "cc", permissionPolicy: "read_only" })],
+      },
+      { defaultCwd: root }
+    );
+    assert.equal(validated.nodeMap.W.backend, "cc");
+
+    const calls = [];
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      executeWorker: async (node, ctx) => {
+        calls.push({ backend: node.backend, ctxBackend: ctx.backend });
+        return { summary: "cc worker done", backend: node.backend };
+      },
+    });
+    const result = await executor.run({
+      nodes: [
+        worker("W", { backend: "cc", permissionPolicy: "read_only", cwd: root }),
+        shell("S", { cwd: root, dependsOn: ["W"] }),
+      ],
+    });
+    assert.equal(result.status, "completed");
+    assert.deepEqual(calls, [{ backend: "cc", ctxBackend: "cc" }]);
+    const workerNode = result.nodes.find((node) => node.id === "W");
+    assert.equal(workerNode.status, "completed");
+    assert.equal(workerNode.backend, "cc");
+  });
+
+  await withTempRoot(async (root) => {
+    let seenBackend;
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      recommendPool: () => ({
+        recommendedPool: "cc",
+        recommendedTool: "cc_run",
+        mode: "exploit",
+      }),
+      isBackendAvailable: (backend) => backend === "cc",
+      executeWorker: async (node) => {
+        seenBackend = node.backend;
+        return { summary: "auto cc", backend: node.backend };
+      },
+    });
+    const result = await executor.run({
+      nodes: [worker("A", { backend: "auto", permissionPolicy: "read_only", cwd: root })],
+    });
+    assert.equal(result.status, "completed");
+    assert.equal(seenBackend, "cc");
+    assert.equal(result.nodes.find((node) => node.id === "A").backend, "cc");
+  });
+});
+test("cc is a valid review backend and DagExecutor dispatches cc review nodes", async () => {
+  await withTempRoot(async (root) => {
+    const validated = validateDagSpec(
+      {
+        defaultCwd: root,
+        nodes: [review("R", { backend: "cc", permissionPolicy: "read_only" })],
+      },
+      { defaultCwd: root }
+    );
+    assert.equal(validated.nodeMap.R.backend, "cc");
+
+    const seen = [];
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      executeWorker: async (node) => ({ summary: "work", backend: node.backend }),
+      executeReview: async (node, ctx) => {
+        seen.push({ backend: node.backend, ctxBackend: ctx.backend });
+        return {
+          summary: "accepted",
+          backend: node.backend,
+          parsedVerdict: acceptedVerdict("accepted"),
+        };
+      },
+    });
+    const result = await executor.run({
+      nodes: [
+        worker("W", { backend: "dsh", permissionPolicy: "read_only", cwd: root }),
+        review("R", {
+          backend: "cc",
+          permissionPolicy: "read_only",
+          cwd: root,
+          dependsOn: ["W"],
+        }),
+      ],
+    });
+    assert.equal(result.status, "completed");
+    assert.deepEqual(seen, [{ backend: "cc", ctxBackend: "cc" }]);
+    const reviewNode = result.nodes.find((node) => node.id === "R");
+    assert.equal(reviewNode.backend, "cc");
+    assert.equal(reviewNode.verdict, "ACCEPTED");
+  });
+
+  await withTempRoot(async (root) => {
+    let reviewBackend;
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      isBackendAvailable: (backend) => backend === "cc",
+      executeWorker: async (node) => ({ summary: "codex work", backend: node.backend }),
+      executeReview: async (node) => {
+        reviewBackend = node.backend;
+        return {
+          summary: "accepted",
+          backend: node.backend,
+          parsedVerdict: acceptedVerdict("accepted"),
+        };
+      },
+    });
+    const result = await executor.run({
+      nodes: [
+        worker("W", { backend: "codex", permissionPolicy: "read_only", cwd: root }),
+        review("R", {
+          backend: "auto",
+          permissionPolicy: "read_only",
+          cwd: root,
+          dependsOn: ["W"],
+        }),
+      ],
+    });
+    assert.equal(result.status, "completed");
+    assert.equal(reviewBackend, "cc");
+    assert.equal(result.nodes.find((node) => node.id === "R").backend, "cc");
+  });
+});
+test("selectCrossFamilyReviewBackend supports cc <-> codex cross-family review", () => {
+  const onlyCodexAndCc = { codex: true, cc: true, dsh: false, zcode: false };
+
+  const afterCc = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["cc"],
+    availableBackends: onlyCodexAndCc,
+  });
+  assert.equal(afterCc.backend, "codex");
+  assert.equal(afterCc.model, "gpt-6.2-sol");
+  assert.equal(afterCc.reasoningEffort, "medium");
+
+  const afterCodex = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["codex"],
+    availableBackends: onlyCodexAndCc,
+  });
+  assert.equal(afterCodex.backend, "cc");
+  assert.equal(afterCodex.sameFamilyFallback, undefined);
+
+  const afterMixed = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["codex", "dsh"],
+    availableBackends: { codex: true, dsh: true, zcode: false, cc: true },
+  });
+  assert.equal(afterMixed.backend, "cc");
+
+  const sameFamily = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["cc"],
+    availableBackends: { codex: false, dsh: false, zcode: false, cc: true },
+  });
+  assert.equal(sameFamily.backend, "cc");
+  assert.equal(sameFamily.sameFamilyFallback, true);
+  assert.equal(sameFamily.metadata.sameFamilyFallback, true);
+
+  // An explicit availableBackends object that omits cc keeps cc disabled.
+  const omittedCc = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["cc"],
+    availableBackends: { codex: true, dsh: false, zcode: false },
+  });
+  assert.equal(omittedCc.backend, "codex");
+
+  // Omitted availableBackends defaults cc to available alongside the others.
+  const defaults = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["codex", "dsh", "zcode"],
+  });
+  assert.equal(defaults.backend, "cc");
+});
