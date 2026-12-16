@@ -164,3 +164,119 @@ test("install.mjs rejects non-integer or out-of-range concurrency flags", () => 
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+test("install.mjs preserves user disable/cost/routing env flags across dry-run and real reinstall", () => {
+  const sandbox = makeTempDir("trihelm-env-preserve-");
+  try {
+    const pluginDir = path.join(sandbox, "plugins", "codex-dsh-orchestrator");
+    const mcpConfig = path.join(sandbox, "mcp_config.json");
+    const fakeCodex = path.join(sandbox, "fake-codex");
+    fs.writeFileSync(fakeCodex, "#!/bin/sh\n", { mode: 0o755 });
+    fs.writeFileSync(
+      mcpConfig,
+      JSON.stringify(
+        {
+          mcpServers: {
+            "existing-server": { command: "echo", args: ["hi"] },
+            "codex-dsh-orchestrator": {
+              command: "node",
+              args: ["old/index.mjs"],
+              env: {
+                DSH_DISABLED: "1",
+                ZCODE_DISABLED: "1",
+                CC_COST_WEIGHT: "0.25",
+                DSH_DAILY_SOFT_CALLS: "40",
+                ZCODE_DEFAULT_MODEL: "glm-4.6",
+              },
+            },
+          },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const cleanEnv = { ...process.env };
+    for (const key of [
+      "DSH_DISABLED",
+      "TRIHELM_DISABLE_DSH",
+      "ZCODE_DISABLED",
+      "TRIHELM_DISABLE_ZCODE",
+      "CC_DISABLED",
+      "TRIHELM_DISABLE_CC",
+      "CC_COST_WEIGHT",
+      "DSH_DAILY_SOFT_CALLS",
+      "ZCODE_DEFAULT_MODEL",
+    ]) {
+      delete cleanEnv[key];
+    }
+
+    const dryOut = execFileSync(
+      process.execPath,
+      [
+        INSTALL_SCRIPT,
+        "--dry-run",
+        "--skip-npm",
+        "--plugin-dir",
+        pluginDir,
+        "--mcp-config",
+        mcpConfig,
+        "--codex-bin",
+        fakeCodex,
+      ],
+      { encoding: "utf8", env: cleanEnv }
+    );
+    assert.match(dryOut, /"DSH_DISABLED": "1"/);
+    assert.match(dryOut, /"ZCODE_DISABLED": "1"/);
+    assert.match(dryOut, /"CC_COST_WEIGHT": "0\.25"/);
+    assert.match(dryOut, /"DSH_DAILY_SOFT_CALLS": "40"/);
+    assert.match(dryOut, /"ZCODE_DEFAULT_MODEL": "glm-4\.6"/);
+    assert.equal(fs.existsSync(pluginDir), false);
+
+    execFileSync(
+      process.execPath,
+      [
+        INSTALL_SCRIPT,
+        "--skip-npm",
+        "--plugin-dir",
+        pluginDir,
+        "--mcp-config",
+        mcpConfig,
+        "--codex-bin",
+        fakeCodex,
+      ],
+      { encoding: "utf8", env: cleanEnv }
+    );
+    const merged = JSON.parse(fs.readFileSync(mcpConfig, "utf8"));
+    assert.deepEqual(merged.mcpServers["existing-server"], { command: "echo", args: ["hi"] });
+    const env = merged.mcpServers["codex-dsh-orchestrator"].env;
+    assert.equal(env.DSH_DISABLED, "1");
+    assert.equal(env.ZCODE_DISABLED, "1");
+    assert.equal(env.CC_COST_WEIGHT, "0.25");
+    assert.equal(env.DSH_DAILY_SOFT_CALLS, "40");
+    assert.equal(env.ZCODE_DEFAULT_MODEL, "glm-4.6");
+    assert.equal(env.CODEX_BIN, fakeCodex);
+
+    // Parent env overrides preserved config value on subsequent reinstall.
+    execFileSync(
+      process.execPath,
+      [
+        INSTALL_SCRIPT,
+        "--skip-npm",
+        "--plugin-dir",
+        pluginDir,
+        "--mcp-config",
+        mcpConfig,
+        "--codex-bin",
+        fakeCodex,
+      ],
+      { encoding: "utf8", env: { ...cleanEnv, CC_COST_WEIGHT: "0.75" } }
+    );
+    const mergedOverride = JSON.parse(fs.readFileSync(mcpConfig, "utf8"));
+    assert.equal(mergedOverride.mcpServers["codex-dsh-orchestrator"].env.CC_COST_WEIGHT, "0.75");
+    assert.equal(mergedOverride.mcpServers["codex-dsh-orchestrator"].env.DSH_DISABLED, "1");
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
