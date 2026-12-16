@@ -312,11 +312,17 @@ test("dsh-pool.mjs resolveDshModelOption prefers explicit 1214 snapshots and deg
 test("shipped runtime sources contain no private provider or personal environment names", () => {
   // Private/work-only routing groups must never leak into the portable
   // distribution. `magpie` is the historical internal provider alias.
-  const FORBIDDEN_PRIVATE_NAMES = [/magpie/i];
+  const FORBIDDEN_PRIVATE_NAMES = [
+    /magpie/i,
+    /\/Users\/[A-Za-z0-9._-]+/,
+    /[A-Za-z]:\\Users\\[^\\\s"']+/i,
+  ];
   const roots = [
     path.join(REPO_ROOT, "install.mjs"),
     path.join(REPO_ROOT, "plugin.json"),
     path.join(REPO_ROOT, "server", "index.mjs"),
+    path.join(REPO_ROOT, "server", "package.json"),
+    path.join(REPO_ROOT, "server", "wait-job.mjs"),
     path.join(REPO_ROOT, "server", "lib"),
   ];
 
@@ -332,11 +338,59 @@ test("shipped runtime sources contain no private provider or personal environmen
     }
   };
   for (const root of roots) walk(root);
+  assert.ok(
+    files.some((file) => file.endsWith(`${path.sep}cc-pool.mjs`)),
+    "cc-pool.mjs must be included in the runtime portability scan"
+  );
 
   for (const file of files) {
     const content = fs.readFileSync(file, "utf8");
     for (const pattern of FORBIDDEN_PRIVATE_NAMES) {
       assert.doesNotMatch(content, pattern, `private name ${pattern} leaked into ${file}`);
     }
+  }
+});
+
+test("shipped runtime manifests and entrypoints report version 1.9.0", () => {
+  const plugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
+  const pkg = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "server", "package.json"), "utf8")
+  );
+  assert.equal(plugin.version, "1.9.0");
+  assert.equal(pkg.version, "1.9.0");
+
+  const indexSource = fs.readFileSync(path.join(REPO_ROOT, "server", "index.mjs"), "utf8");
+  assert.match(indexSource, /const SERVER_VERSION = "1\.9\.0";/);
+  const installSource = fs.readFileSync(INSTALL_SCRIPT, "utf8");
+  assert.match(installSource, /Trihelm v1\.9\.0/);
+});
+
+test("install.mjs detects Claude via CLAUDE_BIN and writes it into the MCP env", () => {
+  const sandbox = makeTempDir("trihelm-claude-install-");
+  try {
+    const pluginDir = path.join(sandbox, "plugins", "codex-dsh-orchestrator");
+    const mcpConfig = path.join(sandbox, "mcp_config.json");
+    const fakeClaude = path.join(sandbox, "bin", "claude");
+    fs.mkdirSync(path.dirname(fakeClaude), { recursive: true });
+    fs.writeFileSync(fakeClaude, "#!/bin/sh\n", { mode: 0o755 });
+
+    execFileSync(
+      process.execPath,
+      [INSTALL_SCRIPT, "--skip-npm", "--plugin-dir", pluginDir, "--mcp-config", mcpConfig],
+      {
+        encoding: "utf8",
+        env: { ...process.env, CLAUDE_BIN: fakeClaude },
+      }
+    );
+
+    const merged = JSON.parse(fs.readFileSync(mcpConfig, "utf8"));
+    const entry = merged.mcpServers["codex-dsh-orchestrator"];
+    assert.equal(entry.env.CLAUDE_BIN, fakeClaude);
+    assert.ok(
+      entry.env.PATH.split(path.delimiter).includes(path.dirname(fakeClaude)),
+      "CLAUDE_BIN directory must be present on the runtime PATH"
+    );
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });

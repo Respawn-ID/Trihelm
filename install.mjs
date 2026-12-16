@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import {
   buildRuntimePath,
   findInPath,
+  resolveClaudeBin,
   resolveCodexBin,
   resolveDshBin,
   resolveZcodeBin,
@@ -187,9 +188,11 @@ function install(opts) {
   const resolvedCodex = opts.codexBin || resolveCodexBin();
   const resolvedDsh = opts.dshBin || resolveDshBin();
   const resolvedZcode = opts.zcodeBin || resolveZcodeBin();
+  const resolvedClaude = resolveClaudeBin();
   const codexFound = isFile(resolvedCodex);
   const dshFound = isFile(resolvedDsh);
   const zcodeFound = isFile(resolvedZcode);
+  const claudeFound = isFile(resolvedClaude);
   const resolvedZcodeBuiltin = zcodeFound
     ? resolveInstallerZcodeBuiltin(resolvedZcode)
     : opts.zcodeBin
@@ -205,13 +208,16 @@ function install(opts) {
         codexFound ? path.dirname(resolvedCodex) : null,
         dshFound ? path.dirname(resolvedDsh) : null,
         zcodeFound ? path.dirname(resolvedZcode) : null,
+        claudeFound ? path.dirname(resolvedClaude) : null,
       ].filter(Boolean),
+      claudeBin: claudeFound ? resolvedClaude : null,
     }),
   };
   if (codexFound || opts.codexBin) envBlock.CODEX_BIN = resolvedCodex;
   if (dshFound || opts.dshBin) envBlock.DSH_BIN = resolvedDsh;
   if (opts.dshConcurrency) envBlock.DSH_MAX_CONCURRENCY = String(opts.dshConcurrency);
   if (zcodeFound || opts.zcodeBin) envBlock.ZCODE_BIN = resolvedZcode;
+  if (claudeFound) envBlock.CLAUDE_BIN = resolvedClaude;
   if (zcodeBuiltinFound) {
     envBlock.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = resolvedZcodeBuiltin;
   }
@@ -231,6 +237,7 @@ function install(opts) {
   console.log(`  Codex CLI   : ${codexFound ? `FOUND (${resolvedCodex})` : `not found (${resolvedCodex}) — optional, install Codex CLI for Sol/Astra/image_gen`}`);
   console.log(`  DSH CLI     : ${dshFound ? `FOUND (${resolvedDsh})` : `not found (${resolvedDsh}) — optional, install DeepSeek Harness for pooled DSH`}`);
   console.log(`  ZCode CLI   : ${zcodeFound ? `FOUND (${resolvedZcode})` : `not found (${resolvedZcode}) — optional, install ZCode for pooled app-server`}`);
+  console.log(`  Claude CLI  : ${claudeFound ? `FOUND (${resolvedClaude})` : `not found (${resolvedClaude}) — optional, install Claude Code for pooled cc_run`}`);
   if (zcodeBuiltinFound) {
     console.log(`  ZCode cfg   : FOUND (${resolvedZcodeBuiltin})`);
   }
@@ -274,7 +281,7 @@ function install(opts) {
   console.log(`[3/3] Registered "${PLUGIN_ID}" in ${opts.mcpConfig}`);
 
   console.log(`\nDone! Next steps:`);
-  console.log(`  1. Restart Antigravity (or reload MCP servers) to activate Trihelm v1.8.3.`);
+  console.log(`  1. Restart Antigravity (or reload MCP servers) to activate Trihelm v1.9.0.`);
   console.log(`  2. Verify inside Antigravity by asking: "检查编排器状态" (runs orchestrator_status).`);
   if (!codexFound) {
     console.log(`  - Optional: install Codex CLI and sign in to enable GPT-6.2 Sol / GPT-6.3 Astra & ChatGPT image_gen.`);

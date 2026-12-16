@@ -7,6 +7,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { Codex } from "@openai/codex-sdk";
+import { ClaudeCodePool } from "./lib/cc-pool.mjs";
 import { DshAcpPool } from "./lib/dsh-pool.mjs";
 import { ZcodeAppServerPool } from "./lib/zcode-pool.mjs";
 import {
@@ -21,6 +22,9 @@ import {
   spillLargeOutput,
 } from "./lib/output.mjs";
 import {
+  buildRuntimePath,
+  findInPath,
+  resolveClaudeBin,
   resolveCodexBin,
   resolveDshBin,
   resolveZcodeBin,
@@ -49,13 +53,32 @@ import { worktreeCleanup, worktreeCreate, worktreeCreateAsync, worktreeList } fr
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WAIT_JOB_SCRIPT = path.join(__dirname, "wait-job.mjs");
 
-const SERVER_VERSION = "1.8.3";
+const SERVER_VERSION = "1.9.0";
 const CODEX_BIN = resolveCodexBin();
 const DSH_BIN = resolveDshBin();
 const DSH_MAX_CONCURRENCY = normalizeConcurrency(process.env.DSH_MAX_CONCURRENCY);
 const ZCODE_BIN = resolveZcodeBin();
 const ZCODE_BUILTIN_CONFIG = resolveZcodeBuiltinConfig(ZCODE_BIN);
 const ZCODE_MAX_CONCURRENCY = normalizeConcurrency(process.env.ZCODE_MAX_CONCURRENCY);
+const CLAUDE_BIN = resolveClaudeBin({ env: process.env });
+const CC_MAX_CONCURRENCY = normalizeConcurrency(process.env.CC_MAX_CONCURRENCY, {
+  defaultValue: 3,
+});
+const RUNTIME_ENV = {
+  ...process.env,
+  PATH: buildRuntimePath({ env: process.env, claudeBin: CLAUDE_BIN }),
+};
+const DSH_DISABLED = /^(1|true|yes|on)$/i.test(
+  String(process.env.DSH_DISABLED || process.env.TRIHELM_DISABLE_DSH || "").trim()
+);
+const CC_DISABLED = /^(1|true|yes|on)$/i.test(
+  String(process.env.CC_DISABLED || process.env.TRIHELM_DISABLE_CC || "").trim()
+);
+function ccBinaryExists() {
+  if (!CLAUDE_BIN) return false;
+  if (CLAUDE_BIN === "claude") return Boolean(findInPath(["claude"], { env: process.env }));
+  return fs.existsSync(CLAUDE_BIN);
+}
 // Soft-disable switch for the ZCode backend. `ZCODE_DISABLED=1` (or the
 // alias `TRIHELM_DISABLE_ZCODE`) treats ZCode as entirely unavailable: no
 // ZCode subprocess is ever spawned, ZCode tools fail fast with a clear error,
@@ -676,6 +699,11 @@ const dshPool = new DshAcpPool({
 });
 
 function validateDshArgs(args) {
+  if (DSH_DISABLED) {
+    throw new Error(
+      "DSH backend is disabled (DSH_DISABLED=1). Remove DSH_DISABLED from mcp_config.json env to re-enable."
+    );
+  }
   if (!args?.prompt || typeof args.prompt !== "string") {
     throw new Error("`prompt` (string) is required.");
   }
@@ -686,6 +714,10 @@ function validateDshArgs(args) {
     prompt: applyAcceptanceToPrompt(args.prompt, args.acceptance),
   };
   return prepareVerdictArgs("dsh", effectiveArgs);
+}
+
+function isDshAvailable() {
+  return !DSH_DISABLED && fs.existsSync(DSH_BIN);
 }
 
 async function runDsh(args, hooks = {}) {
@@ -745,6 +777,166 @@ async function runZcode(args, hooks = {}) {
     toolCallsPrefix: "zcode-tool-calls",
     spillPrefix: "zcode-run",
   });
+}
+
+// ---------------------------------------------------------------------------
+// 4. Claude Code CLI Pool (`claude -p --output-format stream-json`)
+// ---------------------------------------------------------------------------
+
+const ccPool = new ClaudeCodePool({
+  claudeBin: CLAUDE_BIN,
+  maxConcurrency: CC_MAX_CONCURRENCY,
+  env: RUNTIME_ENV,
+});
+
+function isCcAvailable() {
+  return !CC_DISABLED && Boolean(CLAUDE_BIN) && ccBinaryExists();
+}
+
+function validateCcArgs(args) {
+  if (CC_DISABLED) {
+    throw new Error(
+      "Claude Code backend is disabled (CC_DISABLED=1). Remove CC_DISABLED from mcp_config.json env to re-enable."
+    );
+  }
+  if (!args?.prompt || typeof args.prompt !== "string") {
+    throw new Error("`prompt` (string) is required.");
+  }
+  validateTaskType(args.taskType);
+  resolveCwd(args.cwd);
+  const effectiveArgs = {
+    ...args,
+    prompt: applyAcceptanceToPrompt(args.prompt, args.acceptance),
+  };
+  return prepareVerdictArgs("cc", effectiveArgs);
+}
+
+async function runCcTurn(
+  args,
+  { signal, onProgress, isAsync = false, deadlineAt = null } = {}
+) {
+  const verdictPrep = validateCcArgs(args);
+  const cooldownCheck = telemetry.checkCooldown("cc_run", args);
+  if (cooldownCheck.blocked && args?.ignoreCooldown !== true) {
+    throw createCooldownBlockedError(cooldownCheck);
+  }
+  const cwd = resolveCwd(args.cwd);
+  const permissionPolicy = verdictPrep.active
+    ? verdictPrep.permissionPolicy
+    : args.permissionPolicy === "allow_all"
+      ? "allow_all"
+      : "read_only";
+  const scopeConfig = resolveScopeConfig(args);
+  const shouldAuditScope =
+    permissionPolicy === "allow_all" || scopeConfig.hasExplicitScope;
+  const beforeSnapshot = shouldAuditScope ? captureGitSnapshot(cwd) : null;
+
+  const timeoutMs = resolveTimeoutMs(args, isAsync);
+  let effectiveTimeoutMs = timeoutMs;
+  if (Number.isFinite(deadlineAt)) {
+    const remaining = deadlineAt - Date.now();
+    if (remaining <= 0) {
+      const err = new Error(
+        `Claude Code timed out after ${timeoutMs}ms (deadline exhausted before the backend prompt could start)`
+      );
+      err.timedOut = true;
+      throw err;
+    }
+    effectiveTimeoutMs = Math.min(timeoutMs, remaining);
+  }
+
+  let result;
+  try {
+    result = await ccPool.runTurn({
+      prompt: verdictPrep.prompt,
+      cwd,
+      sessionId: verdictPrep.active ? null : args.sessionId ? String(args.sessionId) : null,
+      model: args.model ? String(args.model) : null,
+      reasoningEffort: args.reasoningEffort ? String(args.reasoningEffort) : null,
+      permissionPolicy,
+      outputSchema:
+        verdictPrep.outputSchema && typeof verdictPrep.outputSchema === "object"
+          ? verdictPrep.outputSchema
+          : null,
+      forbiddenPaths: scopeConfig.forbiddenPaths,
+      isolateMcp: Boolean(args.isolateMcp || verdictPrep.active),
+      timeoutMs: effectiveTimeoutMs,
+      signal,
+      onProgress,
+    });
+  } catch (err) {
+    if (beforeSnapshot && err && typeof err === "object") {
+      try {
+        const partialScopeAudit = auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig);
+        if (partialScopeAudit) err.scopeAudit = partialScopeAudit;
+      } catch {}
+    }
+    if (err && typeof err === "object" && !err.errorInfo) {
+      const errorInfo = classifyBackendError(err, "cc_run");
+      if (errorInfo && errorInfo.backend === "orchestrator") {
+        errorInfo.backend = "cc";
+      }
+      err.errorInfo = errorInfo;
+    }
+    throw err;
+  }
+
+  const rawResponse = typeof result.response === "string" ? result.response : "";
+  const payload = {
+    ...result,
+    model: result.activeModel || (args.model ? String(args.model) : null),
+  };
+  if (verdictPrep.active) {
+    payload.verdictMode = true;
+    const parsed = parseVerdictResponse(rawResponse, { cwd, strictEvidence: true });
+    if (parsed.ok) {
+      payload.parsedVerdict = parsed.verdict;
+      if (parsed.consistencyWarning) {
+        payload.verdictConsistencyWarning = parsed.consistencyWarning;
+      }
+      if (parsed.evidenceWarnings?.length > 0) {
+        payload.verdictEvidenceWarnings = parsed.evidenceWarnings;
+      }
+    } else {
+      payload.verdictParseWarning = parsed.warning;
+    }
+  }
+
+  const compactedTools = compactDshToolCalls(payload.toolCalls, {
+    jobsDir: JOBS_DIR,
+    prefix: "cc-tool-calls",
+  });
+  payload.toolCalls = compactedTools.toolCalls;
+  if (compactedTools.toolCallsSummary) {
+    payload.toolCallsSummary = compactedTools.toolCallsSummary;
+  }
+  if (compactedTools.toolCallsLogFile) {
+    payload.toolCallsLogFile = compactedTools.toolCallsLogFile;
+  }
+  if (compactedTools.toolCallsSpillWarning) {
+    payload.toolCallsSpillWarning = compactedTools.toolCallsSpillWarning;
+  }
+
+  const spilled = spillLargeOutput(rawResponse, {
+    jobsDir: JOBS_DIR,
+    prefix: "cc-run",
+    inlineLimit: args.maxResponseChars || DEFAULT_INLINE_LIMIT,
+  });
+  payload.response = spilled.text;
+  if (spilled.truncated) {
+    payload.outputTruncated = true;
+    payload.outputTotalChars = spilled.totalChars;
+    payload.outputTotalLines = spilled.totalLines;
+    if (spilled.extractedErrorLines > 0) {
+      payload.extractedErrorLines = spilled.extractedErrorLines;
+    }
+    payload.outputFile = spilled.outputFile;
+  }
+
+  if (beforeSnapshot) {
+    payload.scopeAudit = auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig);
+  }
+  return payload;
 }
 
 /**
@@ -868,7 +1060,7 @@ async function runPooledBackend({
 
 function normalizeDagBackend(raw) {
   const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  if (value === "dsh" || value === "zcode" || value === "codex") return value;
+  if (value === "dsh" || value === "zcode" || value === "codex" || value === "cc") return value;
   return null;
 }
 
@@ -876,6 +1068,7 @@ function dagToolForBackend(backend) {
   if (backend === "codex") return "codex_run";
   if (backend === "dsh") return "dsh_run";
   if (backend === "zcode") return "zcode_run";
+  if (backend === "cc") return "cc_run";
   return null;
 }
 
@@ -919,6 +1112,7 @@ function validateDagCallArgs(backend, callArgs) {
   if (backend === "codex") validateCodexArgs(callArgs);
   else if (backend === "dsh") validateDshArgs(callArgs);
   else if (backend === "zcode") validateZcodeArgs(callArgs);
+  else if (backend === "cc") validateCcArgs(callArgs);
   else throw new Error(`Unsupported DAG backend: ${backend}`);
 }
 
@@ -943,14 +1137,16 @@ async function runDagBackend({ backend, callArgs, ctx, toolName }) {
     const result =
       backend === "codex"
         ? await runCodex(callArgs, hooks)
-        : await runPooledBackend({
-            backend,
-            pool: backend === "dsh" ? dshPool : zcodePool,
-            args: callArgs,
-            hooks,
-            toolCallsPrefix: backend === "zcode" ? "zcode-tool-calls" : null,
-            spillPrefix: backend === "zcode" ? "zcode-run" : "dsh-run",
-          });
+        : backend === "cc"
+          ? await runCcTurn(callArgs, hooks)
+          : await runPooledBackend({
+              backend,
+              pool: backend === "dsh" ? dshPool : zcodePool,
+              args: callArgs,
+              hooks,
+              toolCallsPrefix: backend === "zcode" ? "zcode-tool-calls" : null,
+              spillPrefix: backend === "zcode" ? "zcode-run" : "dsh-run",
+            });
     // A backend may resolve with a structured failure payload instead of
     // throwing; record that as a failure so routing/cooldown evidence stays
     // truthful instead of counting it as a clean turn.
@@ -996,7 +1192,7 @@ async function executeDagWorker(node, ctx = {}) {
   const backend = normalizeDagBackend(node?.backend || ctx.backend);
   if (!backend) {
     throw new Error(
-      `DAG worker node "${node?.id}" has no resolved backend (expected dsh, zcode, or codex).`
+      `DAG worker node "${node?.id}" has no resolved backend (expected dsh, zcode, codex, or cc).`
     );
   }
   const toolName = dagToolForBackend(backend);
@@ -1013,7 +1209,7 @@ async function executeDagReview(node, ctx = {}) {
   const backend = normalizeDagBackend(node?.backend || ctx.backend);
   if (!backend) {
     throw new Error(
-      `DAG review node "${node?.id}" has no resolved backend (expected dsh, zcode, or codex).`
+      `DAG review node "${node?.id}" has no resolved backend (expected dsh, zcode, codex, or cc).`
     );
   }
   const toolName = dagToolForBackend(backend);
@@ -1029,13 +1225,14 @@ function recommendDagPool({ taskType = "general", preference = "balanced", cwd }
   void cwd;
   const dshStats = dshPool.getPoolStats();
   const zcodeStats = zcodePool.getPoolStats();
+  const ccStats = ccPool.getPoolStats();
   return recommendWorkerPool({
     taskType,
     preference,
     routingStats: telemetry.getRoutingStatsSnapshot(),
     poolStates: {
       dsh: {
-        available: fs.existsSync(DSH_BIN),
+        available: isDshAvailable(),
         busyWorkers: dshStats.busyWorkers,
         maxConcurrency: dshStats.maxConcurrency,
       },
@@ -1043,6 +1240,11 @@ function recommendDagPool({ taskType = "general", preference = "balanced", cwd }
         available: isZcodeAvailable(),
         busyWorkers: zcodeStats.busyWorkers,
         maxConcurrency: zcodeStats.maxConcurrency,
+      },
+      cc: {
+        available: isCcAvailable(),
+        busyWorkers: ccStats.busyWorkers,
+        maxConcurrency: ccStats.maxConcurrency,
       },
     },
     activeCooldowns: telemetry.getSummary().activeCooldowns,
@@ -1062,8 +1264,9 @@ function createDagWorktree({ repoCwd, name, symlinkDirs, copyEnv }, ctx = {}) {
 function isDagBackendAvailable(backend) {
   const normalized = normalizeDagBackend(backend);
   if (normalized === "codex") return fs.existsSync(CODEX_BIN);
-  if (normalized === "dsh") return fs.existsSync(DSH_BIN);
+  if (normalized === "dsh") return isDshAvailable();
   if (normalized === "zcode") return isZcodeAvailable();
+  if (normalized === "cc") return isCcAvailable();
   return false;
 }
 
@@ -1867,6 +2070,7 @@ async function checkStatus(args = {}) {
     dsh: {
       bin: DSH_BIN,
       exists: fs.existsSync(DSH_BIN),
+      disabled: DSH_DISABLED,
       acpHandshake: null,
       pool: dshPool.getPoolStats(),
     },
@@ -1878,6 +2082,13 @@ async function checkStatus(args = {}) {
       builtinConfigExists: Boolean(ZCODE_BUILTIN_CONFIG && fs.existsSync(ZCODE_BUILTIN_CONFIG)),
       appServerHandshake: null,
       pool: zcodePool.getPoolStats(),
+    },
+    cc: {
+      bin: CLAUDE_BIN,
+      exists: ccBinaryExists(),
+      disabled: CC_DISABLED,
+      versionProbe: null,
+      pool: ccPool.getPoolStats(),
     },
     jobs: {
       dir: JOBS_DIR,
@@ -1905,7 +2116,7 @@ async function checkStatus(args = {}) {
       })()
     : Promise.resolve();
 
-  const dshCheck = result.dsh.exists
+  const dshCheck = !DSH_DISABLED && result.dsh.exists
     ? (async () => {
         try {
           const init = await dshPool.ensurePrimaryHandshake();
@@ -1938,19 +2149,36 @@ async function checkStatus(args = {}) {
       })()
     : Promise.resolve();
 
-  await Promise.all([codexCheck, dshCheck, zcodeCheck]);
+  const ccCheck =
+    !CC_DISABLED && result.cc.exists
+      ? (async () => {
+          try {
+            result.cc.versionProbe = await ccPool.probeVersion();
+            result.cc.pool = ccPool.getPoolStats();
+          } catch (err) {
+            result.cc.versionProbe = { ok: false, version: null, error: err.message };
+          }
+        })()
+      : Promise.resolve();
+
+  await Promise.all([codexCheck, dshCheck, zcodeCheck, ccCheck]);
 
   const dshPoolStats = dshPool.getPoolStats();
   const zcodePoolStats = zcodePool.getPoolStats();
+  const ccPoolStats = ccPool.getPoolStats();
   result.dsh.pool = dshPoolStats;
   result.zcode.pool = zcodePoolStats;
+  result.cc.pool = ccPoolStats;
 
   const requestedTaskType = validateTaskType(args?.taskType) ?? null;
   result.routing = buildRoutingOverview({
     routingStats: telemetry.getRoutingStatsSnapshot(),
     poolStates: {
       dsh: {
-        available: result.dsh.exists && result.dsh.acpHandshake?.ok !== false,
+        available:
+          !DSH_DISABLED &&
+          result.dsh.exists &&
+          result.dsh.acpHandshake?.ok !== false,
         busyWorkers: dshPoolStats.busyWorkers,
         maxConcurrency: dshPoolStats.maxConcurrency,
       },
@@ -1961,6 +2189,14 @@ async function checkStatus(args = {}) {
           result.zcode.appServerHandshake?.ok !== false,
         busyWorkers: zcodePoolStats.busyWorkers,
         maxConcurrency: zcodePoolStats.maxConcurrency,
+      },
+      cc: {
+        available:
+          !CC_DISABLED &&
+          result.cc.exists &&
+          Boolean(result.cc.versionProbe?.ok),
+        busyWorkers: ccPoolStats.busyWorkers,
+        maxConcurrency: ccPoolStats.maxConcurrency,
       },
     },
     activeCooldowns: result.telemetry.activeCooldowns,
@@ -1985,7 +2221,7 @@ function shouldRunAsync(toolName, toolArgs) {
   if (toolArgs?.verdictMode === true) return false;
 
   if (toolArgs?.async === undefined) {
-    if (toolName === "dsh_run" || toolName === "zcode_run") {
+    if (toolName === "dsh_run" || toolName === "zcode_run" || toolName === "cc_run") {
       return toolArgs?.permissionPolicy === "allow_all";
     }
     if (toolName === "codex_run") {
@@ -2167,9 +2403,9 @@ const DAG_NODE_PROPERTIES = {
   prompt: { type: "string", description: "Worker/review prompt. Supports {{nodes.<id>.<field>}} interpolation." },
   backend: {
     type: "string",
-    enum: ["auto", "dsh", "zcode", "codex"],
+    enum: ["auto", "dsh", "zcode", "codex", "cc"],
     description:
-      "Worker backend (auto routes through weighted pool scoring; worker defaults to auto). Review backend accepts auto/codex/dsh/zcode.",
+      "Worker backend (auto routes through weighted pool scoring; worker defaults to auto). Review backend accepts auto/codex/dsh/zcode/cc.",
   },
   command: { type: "string", description: "Shell command to run through the platform shell (shell nodes)." },
   argv: {
@@ -2336,7 +2572,7 @@ const TOOLS = [
   {
     name: "orchestrator_status",
     description:
-      "Check health and connectivity of local Codex CLI, DeepSeek Harness ACP pool, ZCode app-server pool, and background async job stats.",
+      "Check health and connectivity of local Codex CLI, DeepSeek Harness ACP pool, ZCode app-server pool, Claude Code pool, and background async job stats.",
     inputSchema: {
       type: "object",
       properties: {
@@ -2571,6 +2807,67 @@ const TOOLS = [
     },
   },
   {
+    name: "cc_run",
+    description:
+      "Send a prompt to local Claude Code CLI via a pooled `claude -p --output-format stream-json` backend (up to 3 concurrent workers with sessionId affinity). Defaults to permissionPolicy='read_only'; set 'allow_all' only when delegating edits. Supports verdictMode=true (fresh read-only JSON verdict), allowedPaths/forbiddenPaths scope enforcement, and async=true.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "Task or review prompt for Claude Code." },
+        cwd: { type: "string", description: "Absolute working directory path." },
+        sessionId: { type: "string", description: "Optional Claude Code sessionId to continue an existing conversation (forbidden when verdictMode=true)." },
+        permissionPolicy: {
+          type: "string",
+          enum: ["read_only", "allow_all"],
+          description: "Tool permission policy during this turn. Default: 'read_only'.",
+        },
+        model: {
+          type: "string",
+          description: "Optional Claude Code model override (e.g. 'sonnet', 'opus', 'haiku').",
+        },
+        reasoningEffort: {
+          type: "string",
+          enum: ["low", "medium", "high", "xhigh", "max"],
+          description: "Optional Claude Code reasoning effort level.",
+        },
+        verdictMode: {
+          type: "boolean",
+          description:
+            "If true, enforces read_only permission + fresh session (no sessionId) + structured Verdict JSON response parsing.",
+        },
+        isolateMcp: {
+          type: "boolean",
+          description:
+            "If true, passes --strict-mcp-config with an empty MCP config so Claude Code does not load user/project MCP servers (forced true in verdictMode).",
+        },
+        ...SCOPE_PROPERTIES,
+        ...TASK_CONTROL_PROPERTIES,
+        async: {
+          type: "boolean",
+          description: "If true, launch in background and immediately return a jobId (30 min timeout). Defaults to true for write turns (permissionPolicy='allow_all') and false for read-only/verdictMode turns; set false to force synchronous execution (150s timeout). Poll via job_status.",
+        },
+        timeoutMs: {
+          type: "number",
+          description: "Timeout in milliseconds (default 150000 for sync, 1800000 for async).",
+        },
+      },
+      required: ["prompt"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "cc_close",
+    description: "Close an existing Claude Code session when done.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "Claude Code sessionId to close." },
+      },
+      required: ["sessionId"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "worktree_create",
     description:
       "Create an isolated git worktree and branch for parallel multi-agent edits. Optionally copies local environment files and symlinks dependency directories.",
@@ -2623,7 +2920,7 @@ const TOOLS = [
   {
     name: "dag_run",
     description:
-      "Run a lightweight multi-stage/multi-track DAG (worker, zero-LLM shell, and fresh read-only review nodes) with persist/resume checkpoints. Auto worker nodes use multi-objective pool scoring with `preference`. Defaults to async=true; poll via job_status or wait-job.mjs. Nodes that hit quota/cooldown pause as `paused_quota` (report before fallback).",
+      "Run a lightweight multi-stage/multi-track DAG (worker, zero-LLM shell, and fresh read-only review nodes) with persist/resume checkpoints. Worker/review backends support auto/dsh/zcode/codex/cc; auto worker nodes use multi-objective pool scoring with `preference`. Defaults to async=true; poll via job_status or wait-job.mjs. Nodes that hit quota/cooldown pause as `paused_quota` (report before fallback).",
     inputSchema: {
       type: "object",
       properties: DAG_RUN_PROPERTIES,
@@ -2634,7 +2931,7 @@ const TOOLS = [
   {
     name: "dag_resume",
     description:
-      "Resume a paused/failed/cancelled DAG from its checkpoint with local re-planning: patch nodes, add fix nodes, rewire dependencies, skip confirmed false positives, and retry failed nodes. Completed nodes are never re-run. Defaults to async=true.",
+      "Resume a paused/failed/cancelled DAG from its checkpoint with local re-planning: patch nodes (backend auto/dsh/zcode/codex/cc), add fix nodes, rewire dependencies, skip confirmed false positives, and retry failed nodes. Completed nodes are never re-run. Defaults to async=true.",
     inputSchema: {
       type: "object",
       properties: DAG_RESUME_PROPERTIES,
@@ -2645,7 +2942,7 @@ const TOOLS = [
   {
     name: "job_status",
     description:
-      "Check live progress or retrieve the final result of a background async job started with codex_run/codex_review/dsh_run/zcode_run (async=true). Optionally long-poll up to 120 seconds via waitSeconds (wakes up immediately on completion and forwards MCP progress notifications).",
+      "Check live progress or retrieve the final result of a background async job started with codex_run/codex_review/dsh_run/zcode_run/cc_run (async=true). Optionally long-poll up to 120 seconds via waitSeconds (wakes up immediately on completion and forwards MCP progress notifications).",
     inputSchema: {
       type: "object",
       properties: {
@@ -2661,7 +2958,7 @@ const TOOLS = [
   },
   {
     name: "job_cancel",
-    description: "Cancel a running or queued background job cleanly (aborts Codex CLI, sends ACP session/cancel to DSH, or sends session/stop to ZCode).",
+    description: "Cancel a running or queued background job cleanly (aborts Codex CLI, sends ACP session/cancel to DSH, sends session/stop to ZCode, or aborts Claude Code).",
     inputSchema: {
       type: "object",
       properties: {
@@ -2834,13 +3131,32 @@ async function handleMcpRequest(msg) {
           onProgress,
           includeUsage: true,
         });
+      } else if (name === "cc_run") {
+        payload = await dispatchBackendTool({
+          toolName: name,
+          toolArgs,
+          validate: validateCcArgs,
+          runner: runCcTurn,
+          onProgress,
+          includeUsage: true,
+        });
       } else if (name === "dsh_close") {
-        payload = await dshPool.closeSession(toolArgs.sessionId);
+        if (DSH_DISABLED) {
+          payload = { closed: false, disabled: true, sessionId: toolArgs.sessionId };
+        } else {
+          payload = await dshPool.closeSession(toolArgs.sessionId);
+        }
       } else if (name === "zcode_close") {
         if (ZCODE_DISABLED) {
           payload = { closed: false, disabled: true, sessionId: toolArgs.sessionId };
         } else {
           payload = await zcodePool.closeSession(toolArgs.sessionId);
+        }
+      } else if (name === "cc_close") {
+        if (CC_DISABLED) {
+          payload = { closed: false, disabled: true, sessionId: toolArgs.sessionId };
+        } else {
+          payload = await ccPool.closeSession(toolArgs.sessionId);
         }
       } else if (name === "worktree_create") {
         payload = worktreeCreate({ ...toolArgs, copyEnv: toolArgs?.copyEnv === true });
@@ -2915,6 +3231,7 @@ function cleanup() {
   jobManager.cancelAll();
   dshPool.dispose();
   zcodePool.dispose();
+  ccPool.dispose();
   process.exit(0);
 }
 

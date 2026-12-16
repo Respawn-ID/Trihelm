@@ -14,9 +14,8 @@ import {
   MOCK_ZCODE,
   SERVER_ENTRY,
   WAIT_JOB_ENTRY,
-  baseEnv,
+  baseEnv as helperBaseEnv,
   delay,
-  assertToolList,
   expectMcpError,
   initGitRepo,
   localDateKey,
@@ -27,13 +26,155 @@ import {
   readMetrics,
   readPayload,
   runWaitJob as runWaitJobCli,
-  startMcpServer,
+  startMcpServer as helperStartMcpServer,
   writeMockCodex,
   writeMockDsh,
   writeMockZcode,
 } from "./helpers.mjs";
 
 const WAIT_JOB_SCRIPT = WAIT_JOB_ENTRY;
+const EXPECTED_TOOL_COUNT = 17;
+const CLEAN_PROCESS_ENV = { ...process.env };
+for (const key of [
+  "ZCODE_DISABLED",
+  "TRIHELM_DISABLE_ZCODE",
+  "DSH_DISABLED",
+  "TRIHELM_DISABLE_DSH",
+  "CC_DISABLED",
+  "TRIHELM_DISABLE_CC",
+]) {
+  delete CLEAN_PROCESS_ENV[key];
+}
+
+function startMcpServer(env = {}, options = {}) {
+  return helperStartMcpServer(
+    {
+      ZCODE_DISABLED: "",
+      TRIHELM_DISABLE_ZCODE: "",
+      DSH_DISABLED: "",
+      TRIHELM_DISABLE_DSH: "",
+      CC_DISABLED: "",
+      TRIHELM_DISABLE_CC: "",
+      ...env,
+    },
+    options
+  );
+}
+
+function assertToolList(listed, expected = []) {
+  const tools = listed.result.tools;
+  assert.equal(tools.length, EXPECTED_TOOL_COUNT);
+  const toolNames = tools.map((tool) => tool.name);
+  for (const name of expected) {
+    assert.ok(toolNames.includes(name), `Missing tool ${name}`);
+  }
+  return Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+}
+
+// Keep routing assertions deterministic regardless of whether the host happens
+// to have a real `claude` binary installed; individual tests opt in explicitly.
+function baseEnv(tmpDir, options = {}) {
+  const env = helperBaseEnv(tmpDir, options);
+  return {
+    ...env,
+    CLAUDE_BIN: options.claudeBin || path.join(tmpDir, "absent-claude"),
+  };
+}
+
+function writeMockClaude(tmpDir, { name = "claude-mock.mjs" } = {}) {
+  const file = path.join(tmpDir, name);
+  fs.writeFileSync(
+    file,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("2.1.0 (Claude Code mock)\\n");
+  process.exit(0);
+}
+const promptIdx = args.indexOf("-p");
+const prompt = promptIdx !== -1 ? args[promptIdx + 1] : "";
+const modelIdx = args.indexOf("--model");
+const model = modelIdx !== -1 ? args[modelIdx + 1] : "claude-mock-model";
+const sessionIdx = args.indexOf("--resume");
+const sessionId = sessionIdx !== -1 ? args[sessionIdx + 1] : "cc-session-mock-1";
+const isWrite = !args.includes("--tools");
+const hasSchema = args.includes("--json-schema");
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+if (prompt.includes("CC_QUOTA_EXHAUSTED")) {
+  send({ type: "system", subtype: "init", session_id: sessionId, model });
+  send({
+    type: "result",
+    subtype: "error",
+    is_error: true,
+    session_id: sessionId,
+    model,
+    result: "HTTP 429: quota exceeded for mock claude",
+    usage: { input_tokens: 1, output_tokens: 1 },
+  });
+  process.exit(0);
+}
+
+send({ type: "system", subtype: "init", session_id: sessionId, model });
+send({
+  type: "assistant",
+  session_id: sessionId,
+  message: {
+    model,
+    content: [
+      { type: "tool_use", id: "cc-tool-1", name: isWrite ? "Write" : "Read", input: { path: "notes.txt" } },
+    ],
+  },
+});
+
+let response;
+let structured = null;
+if (hasSchema) {
+  structured = {
+    verdict: "ACCEPTED",
+    summary: "mock claude accepted",
+    commands_run: [],
+    findings: [],
+    unverified: [],
+  };
+  response = JSON.stringify(structured);
+} else if (isWrite) {
+  fs.writeFileSync(path.join(process.cwd(), "cc-edit.txt"), "written by mock claude\\n", "utf8");
+  response = "CC_WROTE_FILE:" + prompt;
+} else {
+  response = "CC_READ_ONLY:" + prompt;
+}
+
+send({
+  type: "assistant",
+  session_id: sessionId,
+  message: { model, content: [{ type: "text", text: response }] },
+});
+send({
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  session_id: sessionId,
+  model,
+  result: response,
+  ...(structured ? { structured_output: structured } : {}),
+  stop_reason: "end_turn",
+  usage: {
+    input_tokens: 120,
+    cache_read_input_tokens: 30,
+    output_tokens: 45,
+  },
+  total_cost_usd: 0.0123,
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(file, 0o755);
+  return file;
+}
 
 function initRepo(dir) {
   return initGitRepo(dir, { "README.md": "# v1.8 DAG E2E\n" });
@@ -76,7 +217,12 @@ rl.on("line", (l) => {
     { mode: 0o755 }
   );
 
-  const server = startMcpServer({ ...process.env, DSH_BIN: mockDshBin, JOBS_DIR: jobsDir });
+  const server = startMcpServer({
+    ...CLEAN_PROCESS_ENV,
+    DSH_BIN: mockDshBin,
+    CLAUDE_BIN: path.join(root, "absent-claude"),
+    JOBS_DIR: jobsDir,
+  });
   const rpc = server.call;
   const notifications = server.notifications;
 
@@ -195,8 +341,9 @@ rl.on("line", (l) => {
   );
 
   const server = startMcpServer({
-      ...process.env,
+      ...CLEAN_PROCESS_ENV,
       DSH_BIN: mockDshBin,
+      CLAUDE_BIN: path.join(root, "absent-claude"),
       JOBS_DIR: jobsDir,
       METRICS_FILE: metricsFile,
       MAX_INLINE_RESPONSE_CHARS: "2000",
@@ -330,8 +477,9 @@ rl.on("line", (l) => {
   );
 
   const server = startMcpServer({
-      ...process.env,
+      ...CLEAN_PROCESS_ENV,
       DSH_BIN: mockDshBin,
+      CLAUDE_BIN: path.join(root, "absent-claude"),
       JOBS_DIR: jobsDir,
       METRICS_FILE: metricsFile,
     });
@@ -522,8 +670,9 @@ rl.on("line", (line) => {
   fs.chmodSync(mockDsh, 0o755);
 
   const server = startMcpServer({
-      ...process.env,
+      ...CLEAN_PROCESS_ENV,
       DSH_BIN: mockDsh,
+      CLAUDE_BIN: path.join(tmpDir, "absent-claude"),
       JOBS_DIR: jobsDir,
       METRICS_FILE: metricsFile,
     });
@@ -571,6 +720,7 @@ test("orchestrator_status probes DSH and ZCode concurrently and isolates failure
     DSH_BIN: slowDsh,
     ZCODE_BIN: slowZcode,
     CODEX_BIN: absentCodex,
+    CLAUDE_BIN: absentCodex,
     ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "",
     ZCODE_DEFAULT_MODEL: "",
     ZCODE_DEFAULT_PROVIDER: "",
@@ -612,6 +762,7 @@ test("orchestrator_status probes DSH and ZCode concurrently and isolates failure
       DSH_BIN: badDsh,
       ZCODE_BIN: fastZcode,
       CODEX_BIN: absentCodex,
+      CLAUDE_BIN: absentCodex,
       ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "",
       ZCODE_DEFAULT_MODEL: "",
       ZCODE_DEFAULT_PROVIDER: "",
@@ -651,6 +802,7 @@ test("MCP E2E: status returns routing overview and dsh_run/zcode_run persist tas
     ZCODE_BIN: mockZcode,
     ZCODE_MAX_CONCURRENCY: "2",
     CODEX_BIN: absentCodex,
+    CLAUDE_BIN: path.join(tmpDir, "no-claude-here"),
     ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "",
     ZCODE_DEFAULT_MODEL: "",
     ZCODE_DEFAULT_PROVIDER: "",
@@ -754,6 +906,7 @@ test("MCP strict taskType validation rejects invalid strings/numbers and accepts
     DSH_MAX_CONCURRENCY: "1",
     ZCODE_BIN: absent,
     CODEX_BIN: absent,
+    CLAUDE_BIN: absent,
     JOBS_DIR: jobsDir,
     METRICS_FILE: metricsFile,
   });
@@ -812,7 +965,7 @@ test("MCP strict taskType validation rejects invalid strings/numbers and accepts
   }
 });
 
-test("MCP stdio: initialize reports the package version, 15 tools, and strict multi-objective preference routing", async () => {
+test("MCP stdio: initialize reports the package version, 17 tools, and strict multi-objective preference routing", async () => {
   const tmpDir = makeTempDir("trihelm-v18-e2e-status-");
   const repoDir = path.join(tmpDir, "repo");
   const logFile = path.join(tmpDir, "dsh-prompts.log");
@@ -1015,6 +1168,123 @@ rl.on("line", (line) => {
       fs.existsSync(spawnMarker),
       false,
       "ZCode subprocess must never be spawned while ZCODE_DISABLED=1"
+    );
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+test("MCP stdio: DSH_DISABLED=1 cleanly disables the DSH backend without spawning it", async () => {
+  const tmpDir = makeTempDir("trihelm-dsh-disabled-e2e-");
+  const repoDir = path.join(tmpDir, "repo");
+  initRepo(repoDir);
+  const absentCodex = path.join(tmpDir, "no-codex");
+  const mockZcode = path.join(tmpDir, "zcode-mock.mjs");
+  fs.copyFileSync(MOCK_ZCODE, mockZcode);
+  fs.chmodSync(mockZcode, 0o755);
+
+  // Logging mock DSH: records every spawn so the test can prove the DSH
+  // subprocess is NEVER started while the backend is disabled.
+  const spawnMarker = path.join(tmpDir, "dsh-spawned.marker");
+  const mockDsh = path.join(tmpDir, "dsh-logging-mock.mjs");
+  fs.writeFileSync(
+    mockDsh,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+const MARKER = ${JSON.stringify(spawnMarker)};
+fs.appendFileSync(MARKER, "SPAWNED\\n", "utf8");
+process.exit(0);
+`,
+    "utf8"
+  );
+  fs.chmodSync(mockDsh, 0o755);
+
+  const server = startMcpServer({
+    ...baseEnv(tmpDir, { dshBin: mockDsh, zcodeBin: mockZcode, codexBin: absentCodex }),
+    DSH_DISABLED: "1",
+  });
+
+  try {
+    const init = await server.call("initialize", { protocolVersion: "2025-03-26" });
+    assert.equal(init.result.serverInfo.version, EXPECTED_VERSION);
+
+    const listed = await server.call("tools/list", {});
+    assertToolList(listed, ["dsh_run", "dsh_close", "zcode_run", "dag_run"]);
+
+    // orchestrator_status reports the configured DSH binary as disabled, skips
+    // the ACP handshake entirely, and excludes DSH from adaptive routing.
+    const status = readPayload(
+      await server.call("tools/call", {
+        name: "orchestrator_status",
+        arguments: {},
+      })
+    );
+    assert.equal(status.version, EXPECTED_VERSION);
+    assert.equal(status.dsh.exists, true);
+    assert.equal(status.dsh.disabled, true);
+    assert.equal(status.dsh.acpHandshake, null);
+    assert.equal(status.routing.byTaskType.feature.recommendedPool, "zcode");
+    assert.equal(status.routing.byTaskType.large_context.recommendedPool, "zcode");
+    assert.equal(
+      status.routing.byTaskType.feature.candidates.find((c) => c.poolId === "dsh").available,
+      false
+    );
+    assert.equal(
+      status.routing.byTaskType.feature.candidates.find((c) => c.poolId === "zcode").available,
+      true
+    );
+
+    // dsh_run fails fast with a clear DSH_DISABLED error before touching the pool.
+    const runRes = await server.call("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "must not run", cwd: repoDir },
+    });
+    assert.equal(runRes.result.isError, true);
+    assert.match(runRes.result.content[0].text, /DSH_DISABLED/);
+
+    // dsh_close returns a clean disabled payload without touching dshPool.
+    const closeRes = await server.call("tools/call", {
+      name: "dsh_close",
+      arguments: { sessionId: "never-created-dsh-session" },
+    });
+    assert.deepEqual(JSON.parse(closeRes.result.content[0].text), {
+      closed: false,
+      disabled: true,
+      sessionId: "never-created-dsh-session",
+    });
+
+    // dag_run auto worker routes to ZCode and never spawns DSH.
+    const dagRes = await server.call(
+      "tools/call",
+      {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: false,
+          timeoutMs: 60_000,
+          nodes: [
+            {
+              id: "auto-worker",
+              kind: "worker",
+              backend: "auto",
+              taskType: "feature",
+              prompt: "AUTO_WORKER_ROUTES_TO_ZCODE",
+            },
+          ],
+        },
+      },
+      60_000
+    );
+    const dag = readPayload(dagRes);
+    assert.equal(dag.status, "completed");
+    const autoNode = dag.nodes.find((node) => node.id === "auto-worker");
+    assert.equal(autoNode.status, "completed");
+    assert.equal(autoNode.backend, "zcode");
+
+    assert.equal(
+      fs.existsSync(spawnMarker),
+      false,
+      "DSH subprocess must never be spawned while DSH_DISABLED=1"
     );
   } finally {
     await server.close();
@@ -1885,9 +2155,10 @@ test("MCP stdio E2E: zcode_run verdict/toolCalls/spill, zcode status handshake, 
   fs.writeFileSync(builtinConfig, "{}\n", "utf8");
 
   const server = startMcpServer({
-      ...process.env,
+      ...CLEAN_PROCESS_ENV,
       ZCODE_BIN: mockZcode,
       ZCODE_MAX_CONCURRENCY: "2",
+      CLAUDE_BIN: path.join(tmpDir, "no-claude-here"),
       ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "",
       JOBS_DIR: jobsDir,
       METRICS_FILE: metricsFile,
@@ -2004,6 +2275,344 @@ test("MCP stdio E2E: zcode_run verdict/toolCalls/spill, zcode status handshake, 
   }
 });
 
+test("MCP stdio E2E: cc_run runs verdict/read-only/write turns, records real tokens, and cc_close tracks sessions", async () => {
+  const tmpDir = makeTempDir("trihelm-cc-e2e-");
+  const repoDir = path.join(tmpDir, "repo");
+  initRepo(repoDir);
+  const absent = path.join(tmpDir, "absent-backend");
+  const mockClaude = writeMockClaude(tmpDir);
+
+  const server = startMcpServer({
+    ...baseEnv(tmpDir, {
+      dshBin: absent,
+      zcodeBin: absent,
+      codexBin: absent,
+      claudeBin: mockClaude,
+    }),
+    CC_MAX_CONCURRENCY: "2",
+  });
+  const call = server.call;
+
+  try {
+    const init = await call("initialize", { protocolVersion: "2025-03-26" });
+    assert.equal(init.result.serverInfo.version, EXPECTED_VERSION);
+
+    const listed = await call("tools/list", {});
+    const tools = assertToolList(listed, ["cc_run", "cc_close", "orchestrator_status"]);
+    assert.deepEqual(tools.cc_run.inputSchema.properties.reasoningEffort.enum, [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    assert.match(
+      tools.cc_run.inputSchema.properties.async.description,
+      /Defaults to true for write turns/
+    );
+
+    const status = readPayload(
+      await call("tools/call", { name: "orchestrator_status", arguments: {} })
+    );
+    assert.equal(status.version, EXPECTED_VERSION);
+    assert.equal(status.cc.bin, mockClaude);
+    assert.equal(status.cc.exists, true);
+    assert.equal(status.cc.disabled, false);
+    assert.equal(status.cc.versionProbe.ok, true);
+    assert.match(status.cc.versionProbe.version, /Claude Code mock/);
+    assert.equal(status.cc.pool.maxConcurrency, 2);
+    assert.equal(
+      status.routing.byTaskType.feature.candidates.find((c) => c.poolId === "cc").available,
+      true
+    );
+
+    // 1. verdictMode: read-only structured verdict + real token usage.
+    const verdictRes = await call("tools/call", {
+      name: "cc_run",
+      arguments: {
+        prompt: "VERIFY_CC_CHANGES",
+        cwd: repoDir,
+        verdictMode: true,
+        taskId: "task-cc-verdict",
+        model: "claude-sonnet-mock",
+        timeoutMs: 20_000,
+      },
+    });
+    assert.notEqual(verdictRes.result.isError, true);
+    const verdict = JSON.parse(verdictRes.result.content[0].text);
+    assert.equal(verdict.backend, "cc-cli");
+    assert.equal(verdict.verdictMode, true);
+    assert.equal(verdict.permissionPolicy, "read_only");
+    assert.equal(verdict.parsedVerdict.verdict, "ACCEPTED");
+    assert.equal(verdict.usage.inputTokens, 120);
+    assert.equal(verdict.usage.cachedInputTokens, 30);
+    assert.equal(verdict.usage.outputTokens, 45);
+    assert.equal(verdict.usage.costUsd, 0.0123);
+    assert.equal(verdict.model, "claude-sonnet-mock");
+    assert.equal(typeof verdict.sessionId, "string");
+    assert.equal(verdict.taskSummary.taskId, "task-cc-verdict");
+
+    // verdictMode must reject a resumable sessionId.
+    const badVerdict = await call("tools/call", {
+      name: "cc_run",
+      arguments: {
+        prompt: "x",
+        cwd: repoDir,
+        verdictMode: true,
+        sessionId: verdict.sessionId,
+      },
+    });
+    assert.equal(badVerdict.result.isError, true);
+    assert.match(badVerdict.result.content[0].text, /fresh verifier context/);
+
+    // 2. Write turn with omitted async defaults to a background job (30 min).
+    const writeStartRes = await call("tools/call", {
+      name: "cc_run",
+      arguments: {
+        prompt: "CC_WRITE_TURN",
+        cwd: repoDir,
+        permissionPolicy: "allow_all",
+        model: "claude-sonnet-mock",
+      },
+    });
+    assert.notEqual(writeStartRes.result.isError, true);
+    const writeJob = JSON.parse(writeStartRes.result.content[0].text);
+    assert.match(writeJob.jobId, /^job-/);
+    assert.equal(writeJob.status, "running");
+    assert.equal(writeJob.timeoutMs, 1_800_000);
+    const writePolledRes = await call("tools/call", {
+      name: "job_status",
+      arguments: { jobId: writeJob.jobId, waitSeconds: 10 },
+    });
+    const writePolled = JSON.parse(writePolledRes.result.content[0].text);
+    assert.equal(writePolled.status, "completed");
+    assert.equal(writePolled.result.backend, "cc-cli");
+    assert.equal(writePolled.result.permissionPolicy, "allow_all");
+    assert.match(writePolled.result.response, /CC_WROTE_FILE/);
+    assert.ok(writePolled.result.scopeAudit.changedFiles.includes("cc-edit.txt"));
+
+    // 3. Plain read-only turn stays synchronous.
+    const readRes = await call("tools/call", {
+      name: "cc_run",
+      arguments: {
+        prompt: "CC_READ_ONLY_TURN",
+        cwd: repoDir,
+        model: "claude-sonnet-mock",
+      },
+    });
+    assert.notEqual(readRes.result.isError, true);
+    const read = JSON.parse(readRes.result.content[0].text);
+    assert.equal(read.jobId, undefined);
+    assert.equal(read.permissionPolicy, "read_only");
+    assert.match(read.response, /CC_READ_ONLY/);
+
+    // 4. cc_close closes a tracked session and reports unknown sessions cleanly.
+    const closeRes = await call("tools/call", {
+      name: "cc_close",
+      arguments: { sessionId: verdict.sessionId },
+    });
+    const closed = JSON.parse(closeRes.result.content[0].text);
+    assert.equal(closed.closed, true);
+    assert.equal(closed.sessionId, verdict.sessionId);
+    const closeAgainRes = await call("tools/call", {
+      name: "cc_close",
+      arguments: { sessionId: verdict.sessionId },
+    });
+    assert.equal(JSON.parse(closeAgainRes.result.content[0].text).closed, false);
+
+    // 5. Real token usage from all three turns is persisted in telemetry.
+    const finalStatus = readPayload(
+      await call("tools/call", { name: "orchestrator_status", arguments: {} })
+    );
+    const bucket = finalStatus.telemetry.todayByModel["cc:claude-sonnet-mock"];
+    assert.ok(bucket, "expected cc:claude-sonnet-mock telemetry bucket");
+    assert.equal(bucket.calls, 3);
+    assert.equal(bucket.inputTokens, 360);
+    assert.equal(bucket.cachedInputTokens, 90);
+    assert.equal(bucket.outputTokens, 135);
+    assert.equal(finalStatus.telemetry.todayCallsByPool.cc, 3);
+
+    // 6. DAG worker and review nodes dispatch through the cc backend.
+    const dagRes = await call(
+      "tools/call",
+      {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: false,
+          timeoutMs: 60_000,
+          nodes: [
+            {
+              id: "cc-worker",
+              kind: "worker",
+              backend: "cc",
+              permissionPolicy: "read_only",
+              prompt: "CC_DAG_WORKER",
+            },
+            {
+              id: "cc-review",
+              kind: "review",
+              backend: "cc",
+              dependsOn: ["cc-worker"],
+              prompt: "CC_DAG_REVIEW",
+            },
+          ],
+        },
+      },
+      60_000
+    );
+    const dag = readPayload(dagRes);
+    assert.equal(dag.status, "completed");
+    const workerNode = dag.nodes.find((node) => node.id === "cc-worker");
+    assert.equal(workerNode.status, "completed");
+    assert.equal(workerNode.backend, "cc");
+    const reviewNode = dag.nodes.find((node) => node.id === "cc-review");
+    assert.equal(reviewNode.status, "completed");
+    assert.equal(reviewNode.backend, "cc");
+
+    // 7. Quota errors install a cc cooldown that blocks the next dispatch.
+    const quotaRes = await call("tools/call", {
+      name: "cc_run",
+      arguments: {
+        prompt: "CC_QUOTA_EXHAUSTED",
+        cwd: repoDir,
+        model: "claude-quota-mock",
+      },
+    });
+    assert.equal(quotaRes.result.isError, true);
+    const quotaText = quotaRes.result.content[0].text;
+    assert.match(quotaText, /quota_exhausted/);
+    assert.match(quotaText, /reportBeforeFallback/);
+    const blockedRes = await call("tools/call", {
+      name: "cc_run",
+      arguments: {
+        prompt: "CC_SHOULD_BE_COOLDOWN_BLOCKED",
+        cwd: repoDir,
+        model: "claude-quota-mock",
+      },
+    });
+    assert.equal(blockedRes.result.isError, true);
+    assert.match(blockedRes.result.content[0].text, /cooldown/i);
+    const cooldownStatus = readPayload(
+      await call("tools/call", { name: "orchestrator_status", arguments: {} })
+    );
+    assert.equal(
+      cooldownStatus.telemetry.activeCooldowns["cc:claude-quota-mock"].backend,
+      "cc"
+    );
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio: CC_DISABLED=1 cleanly disables Claude Code without spawning it", async () => {
+  const tmpDir = makeTempDir("trihelm-cc-disabled-e2e-");
+  const repoDir = path.join(tmpDir, "repo");
+  initRepo(repoDir);
+  const absent = path.join(tmpDir, "absent-backend");
+  const mockDsh = writeMockDsh(tmpDir, { promptDelay: 5 });
+
+  // Logging mock Claude: records every spawn so the test can prove the Claude
+  // subprocess is NEVER started while the backend is disabled.
+  const spawnMarker = path.join(tmpDir, "cc-spawned.marker");
+  const mockClaude = path.join(tmpDir, "claude-logging-mock.mjs");
+  fs.writeFileSync(
+    mockClaude,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+const MARKER = ${JSON.stringify(spawnMarker)};
+fs.appendFileSync(MARKER, "SPAWNED\\n", "utf8");
+process.stdout.write("2.1.0 (disabled mock)\\n");
+`,
+    "utf8"
+  );
+  fs.chmodSync(mockClaude, 0o755);
+
+  const server = startMcpServer({
+    ...baseEnv(tmpDir, {
+      dshBin: mockDsh,
+      zcodeBin: absent,
+      codexBin: absent,
+      claudeBin: mockClaude,
+    }),
+    CC_DISABLED: "1",
+  });
+
+  try {
+    const init = await server.call("initialize", { protocolVersion: "2025-03-26" });
+    assert.equal(init.result.serverInfo.version, EXPECTED_VERSION);
+
+    const status = readPayload(
+      await server.call("tools/call", {
+        name: "orchestrator_status",
+        arguments: {},
+      })
+    );
+    assert.equal(status.cc.exists, true);
+    assert.equal(status.cc.disabled, true);
+    assert.equal(status.cc.versionProbe, null);
+    assert.equal(status.routing.byTaskType.feature.recommendedPool, "dsh");
+    assert.equal(
+      status.routing.byTaskType.feature.candidates.find((c) => c.poolId === "cc").available,
+      false
+    );
+
+    const runRes = await server.call("tools/call", {
+      name: "cc_run",
+      arguments: { prompt: "must not run", cwd: repoDir },
+    });
+    assert.equal(runRes.result.isError, true);
+    assert.match(runRes.result.content[0].text, /CC_DISABLED/);
+
+    const closeRes = await server.call("tools/call", {
+      name: "cc_close",
+      arguments: { sessionId: "never-created-cc-session" },
+    });
+    assert.deepEqual(JSON.parse(closeRes.result.content[0].text), {
+      closed: false,
+      disabled: true,
+      sessionId: "never-created-cc-session",
+    });
+
+    const dagRes = await server.call(
+      "tools/call",
+      {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: false,
+          timeoutMs: 60_000,
+          nodes: [
+            {
+              id: "auto-worker",
+              kind: "worker",
+              backend: "auto",
+              taskType: "feature",
+              prompt: "AUTO_WORKER_ROUTES_TO_DSH",
+            },
+          ],
+        },
+      },
+      60_000
+    );
+    const dag = readPayload(dagRes);
+    assert.equal(dag.status, "completed");
+    const autoNode = dag.nodes.find((node) => node.id === "auto-worker");
+    assert.equal(autoNode.status, "completed");
+    assert.equal(autoNode.backend, "dsh");
+
+    assert.equal(
+      fs.existsSync(spawnMarker),
+      false,
+      "Claude Code subprocess must never be spawned while CC_DISABLED=1"
+    );
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test("MCP E2E: write-mode delegations default to async, honor async:false, and keep read-only/verdictMode sync", async () => {
   const tmpDir = makeTempDir("trihelm-default-async-e2e-");
   const jobsDir = path.join(tmpDir, "jobs");
@@ -2017,6 +2626,7 @@ test("MCP E2E: write-mode delegations default to async, honor async:false, and k
     DSH_MAX_CONCURRENCY: "2",
     ZCODE_BIN: mockZcode,
     ZCODE_MAX_CONCURRENCY: "2",
+    CLAUDE_BIN: path.join(tmpDir, "no-claude-here"),
     ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: "",
     ZCODE_DEFAULT_MODEL: "",
     ZCODE_DEFAULT_PROVIDER: "",
