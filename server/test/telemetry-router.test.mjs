@@ -747,10 +747,23 @@ test("router prefers ZCode for large_context, skips blocked pools, and yields sa
       zcode: { alpha: 0, beta: 50, samples: 5 },
     },
   };
+  // Explicit fixture: only one pool carries the large_context capability so the
+  // boost is deterministic regardless of the shipped WORKER_PROFILES defaults.
+  const largeContextProfiles = {
+    dsh: {
+      ...WORKER_PROFILES.dsh,
+      capabilities: { largeContext: false, parallelPool: true },
+    },
+    zcode: {
+      ...WORKER_PROFILES.zcode,
+      capabilities: { largeContext: true, parallelPool: true },
+    },
+  };
   const large = recommendWorkerPool({
     taskType: "large_context",
     routingStats: largeContextStats,
     poolStates: pools,
+    profiles: largeContextProfiles,
     rng: mulberry32(11),
   });
   assert.equal(large.recommendedPool, "zcode");
@@ -2613,6 +2626,10 @@ test("normalizePreference validates strictly or degrades safely", () => {
 test("resolveWorkerProfiles applies only positive finite env overrides and never mutates base profiles", () => {
   assert.equal(WORKER_PROFILES.dsh.costWeight, 1.0);
   assert.equal(WORKER_PROFILES.zcode.costWeight, 1.0);
+  // Both shipped pools advertise the large_context capability: DeepSeek 1214
+  // (dsh) has native 1M context alongside ZCode's 1M-context models.
+  assert.equal(WORKER_PROFILES.dsh.capabilities.largeContext, true);
+  assert.equal(WORKER_PROFILES.zcode.capabilities.largeContext, true);
 
   const defaults = resolveWorkerProfiles(WORKER_PROFILES, {});
   assert.equal(defaults.dsh.costWeight, 1.0);

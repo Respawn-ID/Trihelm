@@ -13,7 +13,7 @@ export const WORKER_PROFILES = {
   dsh: {
     id: "dsh",
     tool: "dsh_run",
-    capabilities: { largeContext: false, parallelPool: true },
+    capabilities: { largeContext: true, parallelPool: true },
     prior: { alpha: 2, beta: 1 },
     costWeight: 1.0,
   },

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.8.2"><img src="https://img.shields.io/badge/version-v1.8.2-2563eb" alt="Version v1.8.2" /></a>
+  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.8.3"><img src="https://img.shields.io/badge/version-v1.8.3-2563eb" alt="Version v1.8.3" /></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A518-339933" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/MCP%20%E5%B7%A5%E5%85%B7-15-7c3aed" alt="15 个 MCP 工具" />
   <img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT 协议" />
@@ -36,8 +36,8 @@ flowchart TB
   Main -->|"连卡 2 次 / 深层疑难死锁"| L2["Codex Astra（gpt-6.3-astra）<br/>低频只读诊断"]
 
   subgraph Pools["Git Worktree 隔离 · 共用 WorkerPool 底座"]
-    L1A --> DSH["DSH ACP 池（3 路并发）<br/>dsh_run / dsh_close（DeepSeek 1214）"]
-    L1A --> ZCode["ZCode App-Server 池（3 路并发）<br/>zcode_run / zcode_close（1M 上下文）"]
+    L1A --> DSH["DSH ACP 池（3 路并发）<br/>dsh_run / dsh_close（DeepSeek 1214 · 1M 上下文）"]
+    L1A -.->|"可选 / ZCODE_DISABLED=1 软停用"| ZCode["ZCode App-Server 池（暂时停用）<br/>zcode_run / zcode_close"]
     DAG --> DSH
     DAG --> ZCode
     DAG --> Review
@@ -84,13 +84,13 @@ node install.mjs
 | 层级 | 使用模型 / 工具 | 负责场景 |
 | :--- | :--- | :--- |
 | **L0 · 主控** | **Antigravity 主模型**（如 Gemini 4 Neon） | 方案拆解、读代码、改文档配置、30 行以内的单文件微调、跑本地测试、审查 `git diff` 并依次合并代码。 |
-| **L1A · 编码、重构与测试主力** | **DSH（`dsh_run`，DeepSeek 1214）+ ZCode（`zcode_run`）** | 涉及 `≥ 2` 个文件或 `> 30` 行的功能、修 Bug、中重度重构、算法与单元测试默认走这两个 3 路并发池。升级后的 **DeepSeek 1214**（支持 `xhigh`）可承担更复杂的重构、算法与跨家族复查以节省 Sol / Opus 额度；**ZCode** 保留 1M 大上下文与双池并行优势。2～4 条独立任务拆到多个 Git Worktree 并行跑；单任务按上下文体量、多目标加权推荐（`preference`）和池子空闲度分流。 |
-| **L1B · 初版前端与高危架构重构** | **内建 Claude Opus 5.5** | 初版前端视觉设计与极高难度架构重构。在非 Opus 会话里会先一句话询问是否切换；常规及中重度重构与视觉定型后的增改交给 DSH（1214）/ ZCode 省额度。 |
-| **复查与生图主力** | **Codex Sol（`gpt-6.2-sol`）** | 日常跨家族代码复查（与 DSH 1214 协同分担）、跨文件排错、L1A 池子忙碌/缺额时的兜底编码，以及优先调用 **ChatGPT 内置 `image_gen`** 生图/修图/抠图（支持本地参考图 `images`）。 |
-| **L2 · 低频攻坚** | **Codex Astra（`gpt-6.3-astra`）** | 严格控频，仅用于极难算法、久攻不下的并发死锁或连卡 2 次后的单次只读诊断（支持 `persistent` 逃生舱），落地实现和后续复查交回 L1A / Sol。 |
+| **L1A · 编码、1M 大上下文与重构主力** | **DSH（`dsh_run`，DeepSeek 1214 · 1M）** *（ZCode 暂通过 `ZCODE_DISABLED=1` 软停用）* | 涉及 `≥ 2` 个文件或 `> 30` 行的功能、修 Bug、中重度重构、1M 整仓大上下文、算法与单元测试统一走 DSH 3 路并发池。升级后的 **DeepSeek 1214** 具备原生 1M 上下文、并行工具调用与 `xhigh` 档位，可承担更复杂的重构、算法与跨家族复查以节省 Sol / Opus 额度。ZCode 保留底层代码，移除 `ZCODE_DISABLED` 即可随时恢复。 |
+| **L1B · 初版前端与高危架构重构** | **内建 Claude Opus 5.5** | 初版前端视觉设计与极高难度架构重构。在非 Opus 会话里会先一句话询问是否切换；常规及中重度重构与视觉定型后的增改交给 DSH（1214）省额度。 |
+| **复查与生图主力** | **Codex Sol（`gpt-6.2-sol`）** | 负责 DSH 改动的跨家族代码复查（`verdictMode`）、跨文件排错、DSH 缺额时的兜底编码，以及优先调用 **ChatGPT 内置 `image_gen`** 生图/修图/抠图（支持本地参考图 `images`）。 |
+| **L2 · 低频攻坚** | **Codex Astra（`gpt-6.3-astra`）** | 严格控频，仅用于极难算法、久攻不下的并发死锁或连卡 2 次后的单次只读诊断（`persistent` 档位严禁自动启用，仅用户点名并配 2–4 小时超时），落地实现和后续复查交回 DSH / Sol。 |
 
 **跨家族复查与额度透明保护：**
-- 中高风险改动必须换**不同家族模型**开全新只读会话复查（DSH 写 → ZCode 或 Codex Sol 审；ZCode 写 → DSH 或 Codex Sol 审；Neon / Opus 写 → Codex Sol / DSH / ZCode 审）。
+- 中高风险改动必须换**不同家族模型**开全新只读会话复查（DSH 写 → Codex Sol 审；Neon / Opus / Codex Sol 写 → DSH DeepSeek 1214 或 Codex Sol 审）。
 - **绝不静默切通道**：限流（冷却 3 分钟）、额度耗尽（冷却 30 分钟）、登录失效（仅提示不锁死）均自动拦截，并第一时间一句话说明报错与备选方案，等你确认后再切。
 
 ---
@@ -148,7 +148,7 @@ node install.mjs --uninstall --purge-data        # 卸载并清理本地任务�
 
 如需固定默认模型，可在 `~/.gemini/config/mcp_config.json` 的 `codex-dsh-orchestrator.env` 中配置（不设则自动沿用各工具本机当前模型）：
 - **DSH**：`DSH_DEFAULT_PROVIDER`、`DSH_DEFAULT_MODEL`、`DSH_MAX_CONCURRENCY`、`DSH_COST_WEIGHT`、`DSH_DAILY_SOFT_CALLS`
-- **ZCode**：`ZCODE_DEFAULT_PROVIDER`、`ZCODE_DEFAULT_MODEL`、`ZCODE_MAX_CONCURRENCY`、`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`、`ZCODE_COST_WEIGHT`、`ZCODE_DAILY_SOFT_CALLS`
+- **ZCode**：`ZCODE_DISABLED`（设为 `"1"` 可软停用 ZCode，零进程启动且自动退出路由与 DAG）、`ZCODE_DEFAULT_PROVIDER`、`ZCODE_DEFAULT_MODEL`、`ZCODE_MAX_CONCURRENCY`、`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`、`ZCODE_COST_WEIGHT`、`ZCODE_DAILY_SOFT_CALLS`
 
 `*_COST_WEIGHT` 和 `*_DAILY_SOFT_CALLS` 只接受正数。软预算只用来影响 `preference` 的排序，不会阻止调用；填 0、负数或非数字会被安全忽略。
 
@@ -194,7 +194,7 @@ trihelm/
     │   ├── errors.mjs          # 报错与额度/限流分类
     │   ├── output.mjs          # 日志折叠与超长输出落盘
     │   └── paths.mjs           # 跨平台路径与配置探测
-    └── test/                   # 250 项单元、集成、通用性与端到端测试
+    └── test/                   # 251 项单元、集成、通用性与端到端测试
 ```
 
 本地运行全套测试：

@@ -897,6 +897,130 @@ test("MCP stdio: initialize reports the package version, 15 tools, and strict mu
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+test("MCP stdio: ZCODE_DISABLED=1 cleanly disables the ZCode backend without spawning it", async () => {
+  const tmpDir = makeTempDir("trihelm-zcode-disabled-e2e-");
+  const repoDir = path.join(tmpDir, "repo");
+  initRepo(repoDir);
+  const mockDsh = writeMockDsh(tmpDir, { promptDelay: 5 });
+  const absentCodex = path.join(tmpDir, "no-codex");
+
+  // Logging mock ZCode: records every spawn so the test can prove the ZCode
+  // subprocess is NEVER started while the backend is disabled.
+  const spawnMarker = path.join(tmpDir, "zcode-spawned.marker");
+  const mockZcode = path.join(tmpDir, "zcode-logging-mock.mjs");
+  fs.writeFileSync(
+    mockZcode,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+const MARKER = ${JSON.stringify(spawnMarker)};
+fs.appendFileSync(MARKER, "SPAWNED\\n", "utf8");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.method === "runtime/capabilities") {
+    send({ id: msg.id, result: { protocolVersion: "mock-status-1" } });
+    return;
+  }
+  send({ id: msg.id, result: {} });
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(mockZcode, 0o755);
+
+  const server = startMcpServer({
+    ...baseEnv(tmpDir, { dshBin: mockDsh, zcodeBin: mockZcode, codexBin: absentCodex }),
+    ZCODE_DISABLED: "1",
+  });
+
+  try {
+    const init = await server.call("initialize", { protocolVersion: "2025-03-26" });
+    assert.equal(init.result.serverInfo.version, EXPECTED_VERSION);
+
+    // orchestrator_status still reports the configured bin, but marks the
+    // backend disabled, skips the app-server handshake entirely, and routes
+    // every adaptive task type (including large_context) to dsh.
+    const status = readPayload(
+      await server.call("tools/call", {
+        name: "orchestrator_status",
+        arguments: {},
+      })
+    );
+    assert.equal(status.version, EXPECTED_VERSION);
+    assert.equal(status.zcode.exists, true);
+    assert.equal(status.zcode.disabled, true);
+    assert.equal(status.zcode.appServerHandshake, null);
+    assert.equal(status.routing.byTaskType.feature.recommendedPool, "dsh");
+    assert.equal(status.routing.byTaskType.large_context.recommendedPool, "dsh");
+    assert.equal(
+      status.routing.byTaskType.large_context.candidates.find((c) => c.poolId === "zcode")
+        .available,
+      false
+    );
+
+    // zcode_run fails fast with a clear ZCODE_DISABLED error before touching
+    // the pool.
+    const runRes = await server.call("tools/call", {
+      name: "zcode_run",
+      arguments: { prompt: "must not run", cwd: repoDir },
+    });
+    assert.equal(runRes.result.isError, true);
+    assert.match(runRes.result.content[0].text, /ZCODE_DISABLED/);
+
+    // zcode_close returns a clean disabled payload without touching zcodePool.
+    const closeRes = await server.call("tools/call", {
+      name: "zcode_close",
+      arguments: { sessionId: "never-created-session" },
+    });
+    const closed = JSON.parse(closeRes.result.content[0].text);
+    assert.deepEqual(closed, {
+      closed: false,
+      disabled: true,
+      sessionId: "never-created-session",
+    });
+
+    // dag_run with an auto worker node routes to dsh and never spawns ZCode.
+    const dagRes = await server.call(
+      "tools/call",
+      {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: false,
+          timeoutMs: 60_000,
+          nodes: [
+            {
+              id: "auto-worker",
+              kind: "worker",
+              backend: "auto",
+              taskType: "feature",
+              prompt: "AUTO_WORKER_ROUTES_TO_DSH",
+            },
+          ],
+        },
+      },
+      60_000
+    );
+    const dag = readPayload(dagRes);
+    assert.equal(dag.status, "completed");
+    const autoNode = dag.nodes.find((node) => node.id === "auto-worker");
+    assert.equal(autoNode.status, "completed");
+    assert.equal(autoNode.backend, "dsh");
+
+    assert.equal(
+      fs.existsSync(spawnMarker),
+      false,
+      "ZCode subprocess must never be spawned while ZCODE_DISABLED=1"
+    );
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
 test("MCP stdio: dag_run executes parallel dsh/zcode workers, a zero-LLM shell, and a cross-family review with clean telemetry", async () => {
   const tmpDir = makeTempDir("trihelm-v18-e2e-dag-");
   const repoDir = path.join(tmpDir, "repo");

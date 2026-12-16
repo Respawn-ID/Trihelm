@@ -49,13 +49,22 @@ import { worktreeCleanup, worktreeCreate, worktreeCreateAsync, worktreeList } fr
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WAIT_JOB_SCRIPT = path.join(__dirname, "wait-job.mjs");
 
-const SERVER_VERSION = "1.8.2";
+const SERVER_VERSION = "1.8.3";
 const CODEX_BIN = resolveCodexBin();
 const DSH_BIN = resolveDshBin();
 const DSH_MAX_CONCURRENCY = normalizeConcurrency(process.env.DSH_MAX_CONCURRENCY);
 const ZCODE_BIN = resolveZcodeBin();
 const ZCODE_BUILTIN_CONFIG = resolveZcodeBuiltinConfig(ZCODE_BIN);
 const ZCODE_MAX_CONCURRENCY = normalizeConcurrency(process.env.ZCODE_MAX_CONCURRENCY);
+// Soft-disable switch for the ZCode backend. `ZCODE_DISABLED=1` (or the
+// alias `TRIHELM_DISABLE_ZCODE`) treats ZCode as entirely unavailable: no
+// ZCode subprocess is ever spawned, ZCode tools fail fast with a clear error,
+// and routing/DAG auto-selection skips the pool. This is a runtime opt-out for
+// installs that keep ZCODE_BIN configured (e.g. for detection/status) but must
+// not dispatch to it.
+const ZCODE_DISABLED = /^(1|true|yes|on)$/i.test(
+  String(process.env.ZCODE_DISABLED || process.env.TRIHELM_DISABLE_ZCODE || "").trim()
+);
 const JOBS_DIR =
   process.env.JOBS_DIR ||
   path.join(
@@ -705,7 +714,16 @@ const zcodePool = new ZcodeAppServerPool({
   log,
 });
 
+function isZcodeAvailable() {
+  return !ZCODE_DISABLED && fs.existsSync(ZCODE_BIN);
+}
+
 function validateZcodeArgs(args) {
+  if (ZCODE_DISABLED) {
+    throw new Error(
+      "ZCode backend is disabled (ZCODE_DISABLED=1). Remove ZCODE_DISABLED from mcp_config.json env to re-enable."
+    );
+  }
   if (!args?.prompt || typeof args.prompt !== "string") {
     throw new Error("`prompt` (string) is required.");
   }
@@ -1022,7 +1040,7 @@ function recommendDagPool({ taskType = "general", preference = "balanced", cwd }
         maxConcurrency: dshStats.maxConcurrency,
       },
       zcode: {
-        available: fs.existsSync(ZCODE_BIN),
+        available: isZcodeAvailable(),
         busyWorkers: zcodeStats.busyWorkers,
         maxConcurrency: zcodeStats.maxConcurrency,
       },
@@ -1045,7 +1063,7 @@ function isDagBackendAvailable(backend) {
   const normalized = normalizeDagBackend(backend);
   if (normalized === "codex") return fs.existsSync(CODEX_BIN);
   if (normalized === "dsh") return fs.existsSync(DSH_BIN);
-  if (normalized === "zcode") return fs.existsSync(ZCODE_BIN);
+  if (normalized === "zcode") return isZcodeAvailable();
   return false;
 }
 
@@ -1855,6 +1873,7 @@ async function checkStatus(args = {}) {
     zcode: {
       bin: ZCODE_BIN,
       exists: fs.existsSync(ZCODE_BIN),
+      disabled: ZCODE_DISABLED,
       builtinConfig: ZCODE_BUILTIN_CONFIG,
       builtinConfigExists: Boolean(ZCODE_BUILTIN_CONFIG && fs.existsSync(ZCODE_BUILTIN_CONFIG)),
       appServerHandshake: null,
@@ -1903,8 +1922,9 @@ async function checkStatus(args = {}) {
       })()
     : Promise.resolve();
 
-  const zcodeCheck = result.zcode.exists
-    ? (async () => {
+  const zcodeCheck =
+    !ZCODE_DISABLED && result.zcode.exists
+      ? (async () => {
         try {
           const capabilities = await zcodePool.ensurePrimaryHandshake();
           result.zcode.appServerHandshake = {
@@ -1935,7 +1955,10 @@ async function checkStatus(args = {}) {
         maxConcurrency: dshPoolStats.maxConcurrency,
       },
       zcode: {
-        available: result.zcode.exists && result.zcode.appServerHandshake?.ok !== false,
+        available:
+          !ZCODE_DISABLED &&
+          result.zcode.exists &&
+          result.zcode.appServerHandshake?.ok !== false,
         busyWorkers: zcodePoolStats.busyWorkers,
         maxConcurrency: zcodePoolStats.maxConcurrency,
       },
@@ -2356,7 +2379,8 @@ const TOOLS = [
         reasoningEffort: {
           type: "string",
           enum: ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
-          description: "Optional reasoning effort level.",
+          description:
+            "Optional reasoning effort level. 'persistent' is user-opt-in only (high quota usage; requires a larger timeoutMs).",
         },
         images: {
           type: "array",
@@ -2407,7 +2431,8 @@ const TOOLS = [
         reasoningEffort: {
           type: "string",
           enum: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
-          description: "Optional reasoning effort level for the review.",
+          description:
+            "Optional reasoning effort level for the review. 'persistent' is user-opt-in only (high quota usage; requires a larger timeoutMs).",
         },
         prompt: { type: "string", description: "Optional custom review focus / instructions." },
         taskId: TASK_CONTROL_PROPERTIES.taskId,
@@ -2812,7 +2837,11 @@ async function handleMcpRequest(msg) {
       } else if (name === "dsh_close") {
         payload = await dshPool.closeSession(toolArgs.sessionId);
       } else if (name === "zcode_close") {
-        payload = await zcodePool.closeSession(toolArgs.sessionId);
+        if (ZCODE_DISABLED) {
+          payload = { closed: false, disabled: true, sessionId: toolArgs.sessionId };
+        } else {
+          payload = await zcodePool.closeSession(toolArgs.sessionId);
+        }
       } else if (name === "worktree_create") {
         payload = worktreeCreate({ ...toolArgs, copyEnv: toolArgs?.copyEnv === true });
       } else if (name === "worktree_list") {

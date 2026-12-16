@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.8.2"><img src="https://img.shields.io/badge/version-v1.8.2-2563eb" alt="Version v1.8.2" /></a>
+  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.8.3"><img src="https://img.shields.io/badge/version-v1.8.3-2563eb" alt="Version v1.8.3" /></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A518-339933" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/MCP%20tools-15-7c3aed" alt="15 MCP Tools" />
   <img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" />
@@ -36,8 +36,8 @@ flowchart TB
   Main -->|"2-Failure Escalation / Hard Deadlocks"| L2["Codex Astra (gpt-6.3-astra)<br/>Read-Only Diagnosis"]
 
   subgraph Pools["Isolated Git Worktrees · Shared WorkerPool Base"]
-    L1A --> DSH["DSH ACP Pool (3 workers)<br/>dsh_run / dsh_close (DeepSeek 1214)"]
-    L1A --> ZCode["ZCode App-Server Pool (3 workers)<br/>zcode_run / zcode_close (1M Context)"]
+    L1A --> DSH["DSH ACP Pool (3 workers)<br/>dsh_run / dsh_close (DeepSeek 1214 · 1M Context)"]
+    L1A -.->|"Optional / ZCODE_DISABLED=1 to pause"| ZCode["ZCode App-Server Pool (3 workers)<br/>zcode_run / zcode_close (Temporarily Paused)"]
     DAG --> DSH
     DAG --> ZCode
     DAG --> Review
@@ -86,13 +86,13 @@ Trihelm applies routing automatically (`rules/AGENTS.md` + `skills/orchestrate-r
 | Tier | Model / Backend | Best Used For |
 | :--- | :--- | :--- |
 | **L0 · Controller** | **Antigravity Main Model** (e.g., Gemini 4 Neon) | Planning, codebase reading, docs/config edits, single-file tweaks `< 30` lines, local test execution, `git diff` review, and sequential merges. |
-| **L1A · Coding, Refactors & Tests** | **DSH (`dsh_run`, DeepSeek 1214) + ZCode (`zcode_run`)** | Default pool for any feature, bugfix, mid-to-heavy refactor, algorithm, or unit test touching `>= 2` files or `> 30` lines. Both run 3 concurrent workers on a shared hardened `WorkerPool`. Upgraded **DeepSeek 1214** (`xhigh`-capable) absorbs tougher refactors, algorithms, and cross-family reviews to save Sol/Opus quota; **ZCode** retains its edge on 1M-context repo-wide tasks and parallel dual-pool fan-out across Git worktrees. |
-| **L1B · Aesthetic UI & High-Stakes Refactors** | **Built-in Claude Opus 5.5** | First-pass frontend visual design and high-stakes architectural refactors. In non-Opus sessions, asks in one line before switching; routine and mid-heavy follow-ups return to DSH (1214) / ZCode. |
-| **Review & Image Gen** | **Codex Sol (`gpt-6.2-sol`)** | Daily cross-family `verdictMode` reviews (sharing load with DSH 1214), cross-file debugging, fallback coding when L1A pools are depleted, and priority raster image generation/editing via ChatGPT built-in `image_gen` (`images: [...]`). |
-| **L2 · Escalation Only** | **Codex Astra (`gpt-6.3-astra`)** | Throttled specialist for frontier algorithms, deep unresolved deadlocks, or 2-failure escalations (single `read-only` diagnosis; supports `persistent` escape hatch; implementation returns to L1A/Sol). |
+| **L1A · Coding, 1M Context & Refactors** | **DSH (`dsh_run`, DeepSeek 1214 · 1M)** *(ZCode temporarily paused via `ZCODE_DISABLED=1`)* | Default 3-worker ACP pool for features, bugfixes, mid-to-heavy refactors, algorithms, 1M repo-wide edits, and unit tests (`>= 2` files or `> 30` lines). Parallel tool calling + `xhigh` support absorb tougher work and cross-family reviews to save Sol/Opus quota. ZCode remains built-in behind `ZCODE_DISABLED=1` for one-line re-enable whenever needed. |
+| **L1B · Aesthetic UI & High-Stakes Refactors** | **Built-in Claude Opus 5.5** | First-pass frontend visual design and high-stakes architectural refactors. In non-Opus sessions, asks in one line before switching; routine and mid-heavy follow-ups return to DSH (1214). |
+| **Review & Image Gen** | **Codex Sol (`gpt-6.2-sol`)** | Daily cross-family `verdictMode` reviews for DSH changes, cross-file debugging, fallback coding when DSH is depleted, and priority raster image generation/editing via ChatGPT built-in `image_gen` (`images: [...]`). |
+| **L2 · Escalation Only** | **Codex Astra (`gpt-6.3-astra`)** | Throttled specialist for frontier algorithms, deep unresolved deadlocks, or 2-failure escalations (single `read-only` diagnosis; `persistent` is strictly user-opt-in with extended `timeoutMs`; implementation returns to DSH/Sol). |
 
 **Cross-Family Verification & Quota Safety:**
-- Medium/high-risk changes are verified by a **different model family** in a fresh read-only context (DSH → ZCode / Codex Sol; ZCode → DSH / Codex Sol; Neon / Opus → Codex Sol / DSH / ZCode).
+- Medium/high-risk changes are verified by a **different model family** in a fresh read-only context (DSH → Codex Sol; Neon / Opus / Codex Sol → DSH DeepSeek 1214 or Codex Sol).
 - **Never silent-switch on quota errors:** rate limits (`3m`), quota exhaustion (`30m`), and auth errors (`advisory`) are tracked in cooldowns, reported in one line with ranked fallback options, and paused for your confirmation.
 
 ---
@@ -150,7 +150,7 @@ node install.mjs --uninstall --purge-data        # Uninstall and delete saved jo
 
 Optional environment overrides inside `codex-dsh-orchestrator.env` in `~/.gemini/config/mcp_config.json`:
 - **DSH**: `DSH_DEFAULT_PROVIDER`, `DSH_DEFAULT_MODEL`, `DSH_MAX_CONCURRENCY`, `DSH_COST_WEIGHT`, `DSH_DAILY_SOFT_CALLS`
-- **ZCode**: `ZCODE_DEFAULT_PROVIDER`, `ZCODE_DEFAULT_MODEL`, `ZCODE_MAX_CONCURRENCY`, `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`, `ZCODE_COST_WEIGHT`, `ZCODE_DAILY_SOFT_CALLS`
+- **ZCode**: `ZCODE_DISABLED` (set `"1"` to soft-disable ZCode with zero subprocess spawning and automatic router/DAG exclusion), `ZCODE_DEFAULT_PROVIDER`, `ZCODE_DEFAULT_MODEL`, `ZCODE_MAX_CONCURRENCY`, `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`, `ZCODE_COST_WEIGHT`, `ZCODE_DAILY_SOFT_CALLS`
 
 `*_COST_WEIGHT` and `*_DAILY_SOFT_CALLS` accept positive numbers. Soft call budgets are a scoring signal for `preference` routing; they do not block calls. Invalid/zero/negative values are ignored safely.
 
@@ -196,7 +196,7 @@ trihelm/
     │   ├── errors.mjs          # Error & quota/rate-limit classifier
     │   ├── output.mjs          # Log compaction & oversized output spillover
     │   └── paths.mjs           # Cross-platform binary & config discovery
-    └── test/                   # 250 automated unit, integration, portability & E2E tests
+    └── test/                   # 251 automated unit, integration, portability & E2E tests
 ```
 
 Run the full test suite locally:
