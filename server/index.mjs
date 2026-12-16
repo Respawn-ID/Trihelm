@@ -32,7 +32,7 @@ import {
 } from "./lib/paths.mjs";
 import { auditScopeAfterRun, captureGitSnapshot, resolveScopeConfig } from "./lib/scope.mjs";
 import { TelemetryStore, VALID_TASK_TYPES } from "./lib/telemetry.mjs";
-import { parseVerdictResponse, prepareVerdictArgs } from "./lib/verdict.mjs";
+import { parseVerdictResponse, prepareVerdictArgs, validateVerdictObject } from "./lib/verdict.mjs";
 import {
   normalizePreference,
   recommendWorkerPool,
@@ -789,6 +789,32 @@ const ccPool = new ClaudeCodePool({
   env: RUNTIME_ENV,
 });
 
+// Track R1 adds pool-side `onBeforeExecute` admission hook support to
+// ClaudeCodePool. Detect it so older pool builds still get a pre-run snapshot
+// for scope auditing instead of silently dropping scopeAudit.
+function ccPoolSupportsPreExecuteHook(pool) {
+  try {
+    let proto = pool;
+    while (proto && proto !== Object.prototype) {
+      for (const key of Object.getOwnPropertyNames(proto)) {
+        if (key === "constructor") continue;
+        const desc = Object.getOwnPropertyDescriptor(proto, key);
+        if (
+          typeof desc?.value === "function" &&
+          /\bonBeforeExecute\b/.test(Function.prototype.toString.call(desc.value))
+        ) {
+          return true;
+        }
+      }
+      proto = Object.getPrototypeOf(proto);
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+const CC_POOL_SUPPORTS_PRE_EXECUTE_HOOK = ccPoolSupportsPreExecuteHook(ccPool);
+
 function isCcAvailable() {
   return !CC_DISABLED && Boolean(CLAUDE_BIN) && ccBinaryExists();
 }
@@ -829,12 +855,19 @@ async function runCcTurn(
   const scopeConfig = resolveScopeConfig(args);
   const shouldAuditScope =
     permissionPolicy === "allow_all" || scopeConfig.hasExplicitScope;
-  const beforeSnapshot = shouldAuditScope ? captureGitSnapshot(cwd) : null;
+  let beforeSnapshot = null;
+  if (shouldAuditScope && !CC_POOL_SUPPORTS_PRE_EXECUTE_HOOK) {
+    beforeSnapshot = captureGitSnapshot(cwd);
+  }
 
   const timeoutMs = resolveTimeoutMs(args, isAsync);
   let effectiveTimeoutMs = timeoutMs;
-  if (Number.isFinite(deadlineAt)) {
-    const remaining = deadlineAt - Date.now();
+  const effectiveDeadlineAt =
+    deadlineAt !== null && deadlineAt !== undefined && Number.isFinite(Number(deadlineAt))
+      ? Number(deadlineAt)
+      : Date.now() + timeoutMs;
+  if (deadlineAt !== null && deadlineAt !== undefined && Number.isFinite(Number(deadlineAt))) {
+    const remaining = effectiveDeadlineAt - Date.now();
     if (remaining <= 0) {
       const err = new Error(
         `Claude Code timed out after ${timeoutMs}ms (deadline exhausted before the backend prompt could start)`
@@ -860,12 +893,17 @@ async function runCcTurn(
           : null,
       forbiddenPaths: scopeConfig.forbiddenPaths,
       isolateMcp: Boolean(args.isolateMcp || verdictPrep.active),
+      allowSensitiveFiles: Boolean(args.allowSensitiveFiles),
+      deadlineAt: effectiveDeadlineAt,
+      onBeforeExecute: () => {
+        if (shouldAuditScope) beforeSnapshot = captureGitSnapshot(cwd);
+      },
       timeoutMs: effectiveTimeoutMs,
       signal,
       onProgress,
     });
   } catch (err) {
-    if (beforeSnapshot && err && typeof err === "object") {
+    if (beforeSnapshot !== null && err && typeof err === "object") {
       try {
         const partialScopeAudit = auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig);
         if (partialScopeAudit) err.scopeAudit = partialScopeAudit;
@@ -888,7 +926,12 @@ async function runCcTurn(
   };
   if (verdictPrep.active) {
     payload.verdictMode = true;
-    const parsed = parseVerdictResponse(rawResponse, { cwd, strictEvidence: true });
+    const hasStructured =
+      result.structuredOutput &&
+      typeof result.structuredOutput === "object";
+    const parsed = hasStructured
+      ? validateVerdictObject(result.structuredOutput, { cwd, strictEvidence: true })
+      : parseVerdictResponse(rawResponse, { cwd, strictEvidence: true });
     if (parsed.ok) {
       payload.parsedVerdict = parsed.verdict;
       if (parsed.consistencyWarning) {
@@ -933,7 +976,7 @@ async function runCcTurn(
     payload.outputFile = spilled.outputFile;
   }
 
-  if (beforeSnapshot) {
+  if (beforeSnapshot !== null) {
     payload.scopeAudit = auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig);
   }
   return payload;
@@ -2809,7 +2852,7 @@ const TOOLS = [
   {
     name: "cc_run",
     description:
-      "Send a prompt to local Claude Code CLI via a pooled `claude -p --output-format stream-json` backend (up to 3 concurrent workers with sessionId affinity). Defaults to permissionPolicy='read_only'; set 'allow_all' only when delegating edits. Supports verdictMode=true (fresh read-only JSON verdict), allowedPaths/forbiddenPaths scope enforcement, and async=true.",
+      "Send a prompt to local Claude Code CLI via a pooled `claude -p --output-format stream-json` backend (up to 3 concurrent workers with sessionId affinity). Defaults to permissionPolicy='read_only'; set 'allow_all' only when delegating edits. Write turns enforce forbiddenPaths on Edit/Write via temporary --settings permissions.deny and audit all workspace/shell/commit changes post-run via scopeAudit; read-only and verdictMode turns enforce physical --tools Read,Grep,Glob, isolated MCP, and disabled hooks. Supports verdictMode=true (fresh read-only JSON verdict), allowedPaths/forbiddenPaths scope enforcement, and async=true.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3227,12 +3270,25 @@ rl.on("line", (line) => {
   void handleMcpRequest(msg);
 });
 
+let cleanupPromise = null;
 function cleanup() {
-  jobManager.cancelAll();
-  dshPool.dispose();
-  zcodePool.dispose();
-  ccPool.dispose();
-  process.exit(0);
+  if (cleanupPromise) return cleanupPromise;
+  cleanupPromise = (async () => {
+    try {
+      jobManager.cancelAll();
+    } catch {}
+    try {
+      dshPool.dispose();
+    } catch {}
+    try {
+      zcodePool.dispose();
+    } catch {}
+    try {
+      await Promise.resolve(ccPool.dispose());
+    } catch {}
+    process.exit(0);
+  })();
+  return cleanupPromise;
 }
 
 rl.on("close", cleanup);

@@ -30,6 +30,25 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ID = "codex-dsh-orchestrator";
 const COPY_ITEMS = ["plugin.json", "assets", "rules", "skills", "server"];
 const SKIP_NAMES = new Set(["node_modules", ".git", ".DS_Store", "test"]);
+const PRESERVED_ENV_KEYS = [
+  "DSH_DISABLED",
+  "TRIHELM_DISABLE_DSH",
+  "CC_DISABLED",
+  "TRIHELM_DISABLE_CC",
+  "ZCODE_DISABLED",
+  "TRIHELM_DISABLE_ZCODE",
+  "CC_COST_WEIGHT",
+  "CC_DAILY_SOFT_CALLS",
+  "DSH_COST_WEIGHT",
+  "DSH_DAILY_SOFT_CALLS",
+  "ZCODE_COST_WEIGHT",
+  "ZCODE_DAILY_SOFT_CALLS",
+  "CC_MAX_CONCURRENCY",
+  "DSH_DEFAULT_PROVIDER",
+  "DSH_DEFAULT_MODEL",
+  "ZCODE_DEFAULT_PROVIDER",
+  "ZCODE_DEFAULT_MODEL",
+];
 
 function parseConcurrency(value, flag) {
   try {
@@ -185,6 +204,13 @@ function runNpmInstall(serverDir) {
 function install(opts) {
   checkNodeVersion();
 
+  const existingMcpDoc = readJsonFileSafe(opts.mcpConfig);
+  const existingEntryEnv =
+    existingMcpDoc?.mcpServers?.[PLUGIN_ID]?.env &&
+    typeof existingMcpDoc.mcpServers[PLUGIN_ID].env === "object"
+      ? existingMcpDoc.mcpServers[PLUGIN_ID].env
+      : {};
+
   const resolvedCodex = opts.codexBin || resolveCodexBin();
   const resolvedDsh = opts.dshBin || resolveDshBin();
   const resolvedZcode = opts.zcodeBin || resolveZcodeBin();
@@ -222,6 +248,21 @@ function install(opts) {
     envBlock.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = resolvedZcodeBuiltin;
   }
   if (opts.zcodeConcurrency) envBlock.ZCODE_MAX_CONCURRENCY = String(opts.zcodeConcurrency);
+  for (const key of PRESERVED_ENV_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(envBlock, key)) continue;
+    const parentValue = process.env[key];
+    if (typeof parentValue === "string" && parentValue.trim() !== "") {
+      envBlock[key] = parentValue;
+      continue;
+    }
+    if (!Object.prototype.hasOwnProperty.call(existingEntryEnv, key)) continue;
+    const existingValue = existingEntryEnv[key];
+    if (typeof existingValue === "string" && existingValue.trim() !== "") {
+      envBlock[key] = existingValue;
+    } else if (typeof existingValue === "number" || typeof existingValue === "boolean") {
+      envBlock[key] = String(existingValue);
+    }
+  }
 
   const mcpEntry = {
     command: opts.nodeBin,
@@ -272,7 +313,7 @@ function install(opts) {
   }
 
   // 3. Merge into global ~/.gemini/config/mcp_config.json without clobbering other servers
-  const mcpDoc = readJsonFileSafe(opts.mcpConfig);
+  const mcpDoc = existingMcpDoc;
   if (!mcpDoc.mcpServers || typeof mcpDoc.mcpServers !== "object") {
     mcpDoc.mcpServers = {};
   }

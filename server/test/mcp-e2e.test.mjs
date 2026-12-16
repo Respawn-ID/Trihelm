@@ -132,6 +132,7 @@ send({
 
 let response;
 let structured = null;
+const isProseVerdict = hasSchema && prompt.includes("CC_VERDICT_PROSE");
 if (hasSchema) {
   structured = {
     verdict: "ACCEPTED",
@@ -140,7 +141,7 @@ if (hasSchema) {
     findings: [],
     unverified: [],
   };
-  response = JSON.stringify(structured);
+  response = isProseVerdict ? "Checking..." : JSON.stringify(structured);
 } else if (isWrite) {
   fs.writeFileSync(path.join(process.cwd(), "cc-edit.txt"), "written by mock claude\\n", "utf8");
   response = "CC_WROTE_FILE:" + prompt;
@@ -2500,6 +2501,47 @@ test("MCP stdio E2E: cc_run runs verdict/read-only/write turns, records real tok
       cooldownStatus.telemetry.activeCooldowns["cc:claude-quota-mock"].backend,
       "cc"
     );
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio E2E: cc_run verdictMode prefers structured_output over prose response text", async () => {
+  const tmpDir = makeTempDir("trihelm-cc-verdict-structured-");
+  const repoDir = path.join(tmpDir, "repo");
+  initRepo(repoDir);
+  const absent = path.join(tmpDir, "absent-backend");
+  const mockClaude = writeMockClaude(tmpDir);
+
+  const server = startMcpServer(
+    baseEnv(tmpDir, {
+      dshBin: absent,
+      zcodeBin: absent,
+      codexBin: absent,
+      claudeBin: mockClaude,
+    })
+  );
+  const call = server.call;
+
+  try {
+    await call("initialize", { protocolVersion: "2025-03-26" });
+    const res = await call("tools/call", {
+      name: "cc_run",
+      arguments: {
+        prompt: "CC_VERDICT_PROSE",
+        cwd: repoDir,
+        verdictMode: true,
+        timeoutMs: 20_000,
+      },
+    });
+    assert.notEqual(res.result.isError, true);
+    const body = JSON.parse(res.result.content[0].text);
+    assert.equal(body.verdictMode, true);
+    assert.equal(body.response, "Checking...");
+    assert.equal(body.parsedVerdict.verdict, "ACCEPTED");
+    assert.equal(body.verdictParseWarning, undefined);
+    assert.equal(body.verdictConsistencyWarning, undefined);
   } finally {
     await server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
