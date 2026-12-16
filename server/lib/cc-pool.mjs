@@ -43,6 +43,15 @@ export function parseClaudeStreamLine(line) {
 export function extractClaudeUsage(resultEvent) {
   const event = resultEvent && typeof resultEvent === "object" ? resultEvent : {};
   const usage = event.usage && typeof event.usage === "object" ? event.usage : {};
+  const outDetails =
+    usage.output_tokens_details && typeof usage.output_tokens_details === "object"
+      ? usage.output_tokens_details
+      : {};
+  const modelUsageValues =
+    event.modelUsage && typeof event.modelUsage === "object"
+      ? Object.values(event.modelUsage).filter((m) => m && typeof m === "object")
+      : [];
+  const modelThinking = modelUsageValues.reduce((sum, m) => sum + toCount(m.thinkingTokens), 0);
   const cost = event.total_cost_usd ?? event.cost_usd ?? event.costUsd;
   return {
     inputTokens: toCount(usage.input_tokens ?? usage.inputTokens ?? event.input_tokens),
@@ -51,7 +60,14 @@ export function extractClaudeUsage(resultEvent) {
         usage.cachedInputTokens ?? usage.cache_creation_input_tokens
     ),
     outputTokens: toCount(usage.output_tokens ?? usage.outputTokens ?? event.output_tokens),
-    thinkingTokens: toCount(usage.thinking_tokens ?? usage.thinkingTokens ?? event.thinking_tokens),
+    thinkingTokens: toCount(
+      outDetails.thinking_tokens ??
+        outDetails.thinkingTokens ??
+        usage.thinking_tokens ??
+        usage.thinkingTokens ??
+        event.thinking_tokens ??
+        modelThinking
+    ),
     costUsd: typeof cost === "number" && Number.isFinite(cost) ? cost : null,
   };
 }
@@ -159,11 +175,12 @@ export class ClaudeCodePool {
     let tempDir = null;
     if (opts.effectivePolicy === "allow_all") {
       args.push("--permission-mode", "bypassPermissions");
-      if (Array.isArray(opts.forbiddenPaths) && opts.forbiddenPaths.length > 0) {
+      const denyRules = buildForbiddenDenyRules(opts.forbiddenPaths);
+      if (denyRules.length > 0) {
         tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "trihelm-cc-"));
         const settingsFile = path.join(tempDir, "settings.json");
         try {
-          fs.writeFileSync(settingsFile, JSON.stringify({ permissions: { deny: buildForbiddenDenyRules(opts.forbiddenPaths) } }), "utf8");
+          fs.writeFileSync(settingsFile, JSON.stringify({ permissions: { deny: denyRules } }), "utf8");
         } catch (err) { try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ } throw err; }
         args.push("--settings", settingsFile);
       }
@@ -193,7 +210,7 @@ export class ClaudeCodePool {
       if (block.type === "text" && typeof block.text === "string") { if (event.type === "assistant") turn.response += block.text; touched = true; }
       else if (block.type === "thinking") { turn.thoughtChars += String(block.thinking || block.text || "").length; touched = true; }
       else if (block.type === "tool_use") {
-        const entry = { id: block.id || null, name: block.name || "tool", input: block.input ?? null, status: "running" };
+        const entry = { id: block.id || null, name: block.name || "tool", title: block.name || "tool", input: block.input ?? null, status: "running" };
         turn.toolCalls.push(entry);
         if (entry.id) turn.toolById.set(entry.id, entry);
         turn.latestTool = entry;
@@ -278,14 +295,23 @@ export class ClaudeCodePool {
               { exitCode: code ?? null }
             );
           }
+          const structuredOutput =
+            turn.result && turn.result.structured_output !== undefined
+              ? turn.result.structured_output
+              : null;
+          const finalResponse =
+            turn.response ||
+            (structuredOutput !== null && structuredOutput !== undefined
+              ? JSON.stringify(structuredOutput)
+              : "");
           if (turn.sessionId) this.sessions.set(turn.sessionId, { lastUsedAt: Date.now(), model: turn.model });
           settle(() => resolve({
             backend: "cc-cli", workerId, sessionId: turn.sessionId,
             createdNew: !requestedSessionId, activeModel: turn.model, cwd,
             permissionPolicy: effectivePolicy,
             stopReason: turn.result?.stop_reason ?? turn.result?.subtype ?? null,
-            response: turn.response,
-            structuredOutput: turn.result && turn.result.structured_output !== undefined ? turn.result.structured_output : null,
+            response: finalResponse,
+            structuredOutput,
             toolCalls, usage: extractClaudeUsage(turn.result), queueWaitMs, stderr: trimmedStderr,
           }));
         };
