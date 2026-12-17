@@ -260,7 +260,7 @@ function validateTaskType(raw) {
 }
 
 function validateReasoningEffort(raw, toolLabel = "tool") {
-  if (raw === undefined || raw === null) return undefined;
+  if (raw === undefined) return undefined;
   if (typeof raw !== "string" || !raw.trim()) {
     throw new Error(
       `Invalid reasoningEffort for ${toolLabel} ${JSON.stringify(
@@ -1291,8 +1291,7 @@ function buildDagCallArgs(node, ctx, backend, { verdictMode = false } = {}) {
   if (
     node &&
     Object.prototype.hasOwnProperty.call(node, "reasoningEffort") &&
-    node.reasoningEffort !== undefined &&
-    node.reasoningEffort !== null
+    node.reasoningEffort !== undefined
   ) {
     callArgs.reasoningEffort = validateReasoningEffort(node.reasoningEffort, "dag");
   }

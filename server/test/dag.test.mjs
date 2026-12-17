@@ -3335,3 +3335,112 @@ test("selectCrossFamilyReviewBackend supports cc <-> codex cross-family review",
   });
   assert.equal(defaults.backend, "cc");
 });
+
+test("auto-selected Codex review preserves explicit reasoningEffort and model", async () => {
+  await withTempRoot(async (root) => {
+    let reviewedNode = null;
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      isBackendAvailable: (backend) => backend === "codex" || backend === "dsh",
+      poolFamilies: { cc: "deepseek", dsh: "deepseek", zcode: "glm", codex: "openai" },
+      executeWorker: async (node) => ({ summary: node.id, backend: node.backend }),
+      executeReview: async (node) => {
+        reviewedNode = node;
+        return {
+          summary: "accepted",
+          backend: node.backend,
+          parsedVerdict: acceptedVerdict("accepted"),
+        };
+      },
+    });
+    const result = await executor.run({
+      nodes: [
+        worker("W", { backend: "dsh", permissionPolicy: "read_only", cwd: root }),
+        review("R", {
+          backend: "auto",
+          permissionPolicy: "read_only",
+          cwd: root,
+          dependsOn: ["W"],
+          reasoningEffort: "  high  ",
+          model: "custom-review-model",
+        }),
+      ],
+    });
+    assert.equal(result.status, "completed");
+    assert.ok(reviewedNode, "review should run");
+    assert.equal(reviewedNode.backend, "codex");
+    assert.equal(reviewedNode.reasoningEffort, "high");
+    assert.equal(reviewedNode.model, "custom-review-model");
+  });
+});
+
+test("DAG validation rejects blank, non-string, and null reasoningEffort on worker and review nodes", () => {
+  const root = makeTempRoot();
+  try {
+    for (const bad of ["", "   ", 42, null]) {
+      assert.throws(
+        () =>
+          validateDagSpec(
+            { nodes: [worker("W", { backend: "dsh", cwd: root, reasoningEffort: bad })] },
+            { defaultCwd: root }
+          ),
+        /Invalid reasoningEffort/
+      );
+      assert.throws(
+        () =>
+          validateDagSpec(
+            { nodes: [review("R", { backend: "auto", cwd: root, reasoningEffort: bad })] },
+            { defaultCwd: root }
+          ),
+        /Invalid reasoningEffort/
+      );
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("dag_resume patchNodes and addNodes reject invalid reasoningEffort and trim valid values", async () => {
+  await withTempRoot(async (root) => {
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      executeWorker: async () => {
+        throw new Error("boom");
+      },
+    });
+    const first = await executor.run({
+      nodes: [worker("W", { backend: "dsh", cwd: root, permissionPolicy: "read_only" })],
+    });
+    assert.equal(first.status, "failed");
+
+    for (const bad of ["", 42, null]) {
+      await assert.rejects(
+        () => executor.resume(first.dagId, { patchNodes: [{ id: "W", reasoningEffort: bad }] }),
+        /Invalid reasoningEffort/
+      );
+      await assert.rejects(
+        () =>
+          executor.resume(first.dagId, {
+            addNodes: [
+              worker("N", {
+                backend: "dsh",
+                cwd: root,
+                permissionPolicy: "read_only",
+                reasoningEffort: bad,
+              }),
+            ],
+          }),
+        /Invalid reasoningEffort/
+      );
+    }
+
+    // Valid padded patch value is trimmed and applied.
+    const resumed = await executor.resume(first.dagId, {
+      patchNodes: [{ id: "W", reasoningEffort: "  high  " }],
+      retryFailed: false,
+    });
+    const checkpoint = executor.loadCheckpoint(first.dagId);
+    assert.ok(resumed);
+    assert.equal(checkpoint.spec.nodes.find((node) => node.id === "W").reasoningEffort, "high");
+  });
+});

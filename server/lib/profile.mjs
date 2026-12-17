@@ -329,18 +329,65 @@ function detectCodexConfig(configPath) {
       if (i >= len) break;
       // A top-level [table] or [[array_of_tables]] header ends the root table.
       if (raw[i] === "[") break;
-      if (!/[A-Za-z0-9_-]/.test(raw[i])) {
+      // Parse a full TOML key expression (bare, basic-quoted, literal-quoted,
+      // and dotted keys) before `=` so quoted/dotted keys with multiline
+      // string values never leave their embedded lines in root scope.
+      const keySegments = [];
+      let keyValid = true;
+      for (;;) {
+        while (i < len && isHorizontalWs(i)) i++;
+        if (i >= len) {
+          keyValid = false;
+          break;
+        }
+        let segment = null;
+        if (/[A-Za-z0-9_-]/.test(raw[i])) {
+          const segmentStart = i;
+          while (i < len && /[A-Za-z0-9_-]/.test(raw[i])) i++;
+          segment = raw.slice(segmentStart, i);
+        } else if (raw[i] === '"') {
+          if (raw.startsWith('"""', i)) {
+            keyValid = false;
+            break;
+          }
+          const content = skipBasicString();
+          if (content === null) {
+            keyValid = false;
+            break;
+          }
+          segment = decodeBasicTomlString(content);
+          if (segment === null) {
+            keyValid = false;
+            break;
+          }
+        } else if (raw[i] === "'") {
+          if (raw.startsWith("'''", i)) {
+            keyValid = false;
+            break;
+          }
+          const content = skipLiteralString();
+          if (content === null) {
+            keyValid = false;
+            break;
+          }
+          segment = content;
+        } else {
+          keyValid = false;
+          break;
+        }
+        keySegments.push(segment);
+        while (i < len && isHorizontalWs(i)) i++;
+        if (i < len && raw[i] === ".") {
+          i++;
+          continue;
+        }
+        break;
+      }
+      if (!keyValid || i >= len || raw[i] !== "=") {
         skipToLineEnd();
         continue;
       }
-      const keyStart = i;
-      while (i < len && /[A-Za-z0-9_-]/.test(raw[i])) i++;
-      const key = raw.slice(keyStart, i);
-      while (i < len && isHorizontalWs(i)) i++;
-      if (i >= len || raw[i] !== "=") {
-        skipToLineEnd();
-        continue;
-      }
+      const key = keySegments.length === 1 ? keySegments[0] : null;
       i++;
       while (i < len && isHorizontalWs(i)) i++;
       let scalar = null;

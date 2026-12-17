@@ -3830,6 +3830,9 @@ test("MCP E2E: reasoningEffort schemas are freeform strings and blank values fai
       { name: "dsh_run", arguments: { prompt: "x", cwd: tmpDir, reasoningEffort: "  " } },
       { name: "zcode_run", arguments: { prompt: "x", cwd: tmpDir, reasoningEffort: "\t" } },
       { name: "cc_run", arguments: { prompt: "x", cwd: tmpDir, reasoningEffort: "   " } },
+      { name: "codex_run", arguments: { prompt: "x", cwd: tmpDir, reasoningEffort: null } },
+      { name: "codex_review", arguments: { cwd: tmpDir, reasoningEffort: null } },
+      { name: "cc_run", arguments: { prompt: "x", cwd: tmpDir, reasoningEffort: null } },
     ];
     for (const call of invalidCalls) {
       const res = await server.call("tools/call", call);
@@ -4178,6 +4181,7 @@ rl.on("line", (line) => {
     for (const [label, effort] of [
       ["blank", ""],
       ["number", 42],
+      ["null", null],
     ]) {
       const res = await server.call("tools/call", {
         name: "dag_run",

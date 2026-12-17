@@ -526,6 +526,20 @@ function validateRetries(node, id) {
   return node.retries;
 }
 
+function normalizeNodeReasoningEffort(node, id) {
+  if (!Object.prototype.hasOwnProperty.call(node, "reasoningEffort")) return undefined;
+  const raw = node.reasoningEffort;
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw validationError(
+      `Invalid reasoningEffort for node "${id}" ${JSON.stringify(
+        raw
+      )}: expected a non-empty string (for example "low", "medium", "high", "xhigh", "max").`
+    );
+  }
+  return raw.trim();
+}
+
 function validateOptionalStringArray(value, fieldLabel, id) {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || !item.trim())) {
@@ -634,6 +648,9 @@ function normalizeNode(rawNode, index, baseCwd) {
     normalized.backend = backend;
     normalized.permissionPolicy = permissionPolicy;
     normalized.retries = retries;
+    const reasoningEffort = normalizeNodeReasoningEffort(rawNode, id);
+    if (reasoningEffort !== undefined) normalized.reasoningEffort = reasoningEffort;
+    else delete normalized.reasoningEffort;
   } else if (kind === "shell") {
     const hasCommand =
       typeof rawNode.command === "string" && rawNode.command.trim().length > 0;
@@ -684,6 +701,9 @@ function normalizeNode(rawNode, index, baseCwd) {
     }
     normalized.backend = backend;
     normalized.retries = retries;
+    const reasoningEffort = normalizeNodeReasoningEffort(rawNode, id);
+    if (reasoningEffort !== undefined) normalized.reasoningEffort = reasoningEffort;
+    else delete normalized.reasoningEffort;
   }
 
   // Preserve array fields without sharing the caller's mutable arrays.
@@ -2469,6 +2489,12 @@ export class DagExecutor {
         Object.prototype.hasOwnProperty.call(patch, "command") && patch.command !== undefined;
       const hasArgvPatch =
         Object.prototype.hasOwnProperty.call(patch, "argv") && patch.argv !== undefined;
+      const hasReasoningEffortPatch =
+        Object.prototype.hasOwnProperty.call(patch, "reasoningEffort") &&
+        patch.reasoningEffort !== undefined;
+      const patchedReasoningEffort = hasReasoningEffortPatch
+        ? normalizeNodeReasoningEffort(patch, patch.id)
+        : undefined;
       if (hasCommandPatch && hasArgvPatch) {
         throw new Error(
           `Cannot patch both \`command\` and \`argv\` on node "${patch.id}"; use exactly one execution mode.`
@@ -2497,6 +2523,9 @@ export class DagExecutor {
       if (hasArgvPatch) {
         target.argv = Array.isArray(patch.argv) ? [...patch.argv] : patch.argv;
         delete target.command;
+      }
+      if (hasReasoningEffortPatch) {
+        target.reasoningEffort = patchedReasoningEffort;
       }
       if (Object.prototype.hasOwnProperty.call(patch, "cwd") && patch.cwd == null) {
         delete target.cwd;
@@ -2547,8 +2576,10 @@ export class DagExecutor {
       if (nodeById.has(added.id)) {
         throw new Error(`Cannot add node "${added.id}"; the id already exists.`);
       }
+      const addedReasoningEffort = normalizeNodeReasoningEffort(added, added.id);
       const copy = { ...added };
       if (Array.isArray(copy.dependsOn)) copy.dependsOn = [...copy.dependsOn];
+      if (addedReasoningEffort !== undefined) copy.reasoningEffort = addedReasoningEffort;
       spec.nodes.push(copy);
       nodeById.set(copy.id, copy);
     }
@@ -3369,8 +3400,10 @@ export class DagExecutor {
         };
       }
       backend = recommendation.backend;
-      model = recommendation.model || model;
-      reasoningEffort = recommendation.reasoningEffort || reasoningEffort;
+      if (model === undefined && recommendation.model) model = recommendation.model;
+      if (reasoningEffort === undefined && recommendation.reasoningEffort !== undefined) {
+        reasoningEffort = recommendation.reasoningEffort;
+      }
       poolId = recommendation.poolId || poolId;
     }
 
@@ -3410,8 +3443,10 @@ export class DagExecutor {
         };
       }
       backend = selection.backend;
-      model = selection.model || model;
-      reasoningEffort = selection.reasoningEffort || reasoningEffort;
+      if (model === undefined && selection.model) model = selection.model;
+      if (reasoningEffort === undefined && selection.reasoningEffort !== undefined) {
+        reasoningEffort = selection.reasoningEffort;
+      }
       nodeState.sameFamilyFallback = selection.sameFamilyFallback === true ? true : undefined;
       recommendation = selection;
     } else if (nodeSpec.kind === "review" && backend !== "auto") {

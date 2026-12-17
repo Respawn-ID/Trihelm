@@ -615,3 +615,55 @@ test("getPoolFamilyMap returns effective family map with codex openai", () => {
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("detectLocalCliModels handles quoted, literal-quoted, and dotted TOML keys with multiline values", () => {
+  const home = makeTempDir();
+  try {
+    fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+    const configPath = path.join(home, ".codex", "config.toml");
+
+    // Basic-quoted key with a multiline basic string value must not leak the
+    // embedded `model = ...` line into root scope.
+    fs.writeFileSync(
+      configPath,
+      ['"notes" = """', 'model = "embedded"', '"""', 'model = "real"'].join("\n")
+    );
+    let detected = detectLocalCliModels({ homeDir: home });
+    assert.equal(detected.codex.model, "real");
+    assert.ok(!JSON.stringify(detected).includes("embedded"));
+
+    // Literal-quoted key with a multiline literal string value.
+    fs.writeFileSync(
+      configPath,
+      ["'notes' = '''", "model = 'embedded'", "'''", 'model = "real"'].join("\n")
+    );
+    detected = detectLocalCliModels({ homeDir: home });
+    assert.equal(detected.codex.model, "real");
+    assert.ok(!JSON.stringify(detected).includes("embedded"));
+
+    // Dotted key with a multiline basic string value.
+    fs.writeFileSync(
+      configPath,
+      ['a.b = """', 'model = "embedded"', '"""', 'model = "real"'].join("\n")
+    );
+    detected = detectLocalCliModels({ homeDir: home });
+    assert.equal(detected.codex.model, "real");
+    assert.ok(!JSON.stringify(detected).includes("embedded"));
+
+    // Dotted key with whitespace around the dot.
+    fs.writeFileSync(
+      configPath,
+      ['a . b = """', 'model_reasoning_effort = "embedded"', '"""', 'model_reasoning_effort = "high"'].join("\n")
+    );
+    detected = detectLocalCliModels({ homeDir: home });
+    assert.equal(detected.codex.effort, "high");
+
+    // Quoted root keys still resolve normally.
+    fs.writeFileSync(configPath, ['"model" = "real-quoted"', "'model_reasoning_effort' = 'low'"].join("\n"));
+    detected = detectLocalCliModels({ homeDir: home });
+    assert.equal(detected.codex.model, "real-quoted");
+    assert.equal(detected.codex.effort, "low");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
