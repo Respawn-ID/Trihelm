@@ -3147,6 +3147,149 @@ test("cc is a valid review backend and DagExecutor dispatches cc review nodes", 
     assert.equal(result.nodes.find((node) => node.id === "R").backend, "cc");
   });
 });
+test("selectCrossFamilyReviewBackend marks same-family fallback when no cross-family pool exists", () => {
+  const bothDeepseek = { cc: "deepseek", dsh: "deepseek", zcode: "glm", codex: "openai" };
+
+  // CC and DSH both deepseek; only CC and DSH available => must fall back and flag it.
+  const fallback = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["cc"],
+    availableBackends: { codex: false, dsh: true, zcode: false, cc: true },
+    poolFamilies: bothDeepseek,
+    preferredFallback: "codex",
+  });
+  assert.equal(fallback.backend, "dsh");
+  assert.equal(fallback.sameFamilyFallback, true);
+  assert.equal(fallback.metadata.sameFamilyFallback, true);
+  assert.match(fallback.metadata.reason, /same-family/i);
+  assert.match(fallback.metadata.reason, /dsh/);
+
+  // Same when the upstream backend is dsh and cc is the fallback.
+  const reverse = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["dsh"],
+    availableBackends: { codex: false, dsh: true, zcode: false, cc: true },
+    poolFamilies: bothDeepseek,
+  });
+  assert.equal(reverse.backend, "cc");
+  assert.equal(reverse.sameFamilyFallback, true);
+
+  // A real cross-family candidate is preferred without the fallback flag.
+  const cross = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["cc"],
+    availableBackends: { codex: false, dsh: true, zcode: true, cc: true },
+    poolFamilies: bothDeepseek,
+  });
+  assert.equal(cross.backend, "zcode");
+  assert.equal(cross.sameFamilyFallback, undefined);
+
+  // Family comparison is case-insensitive and treats "auto"/""/null as unknown.
+  const mixedCase = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["cc"],
+    availableBackends: { codex: false, dsh: true, zcode: false, cc: true },
+    poolFamilies: { cc: "DeepSeek", dsh: " deepseek ", zcode: "AUTO", codex: "openai" },
+  });
+  assert.equal(mixedCase.backend, "dsh");
+  assert.equal(mixedCase.sameFamilyFallback, true);
+
+  // Unknown families are treated as the same family as each other, but distinct from openai.
+  const unknownPair = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["cc"],
+    availableBackends: { codex: false, dsh: true, zcode: false, cc: true },
+    poolFamilies: { cc: "unknown", dsh: "auto", zcode: null, codex: "openai" },
+  });
+  assert.equal(unknownPair.backend, "dsh");
+  assert.equal(unknownPair.sameFamilyFallback, true);
+
+  const unknownVsOpenai = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["cc"],
+    availableBackends: { codex: true, dsh: false, zcode: false, cc: false },
+    poolFamilies: { cc: "auto", dsh: "deepseek", zcode: "glm", codex: "openai" },
+  });
+  assert.equal(unknownVsOpenai.backend, "codex");
+  assert.equal(unknownVsOpenai.sameFamilyFallback, undefined);
+});
+
+test("pinned review uses pool families to record sameFamilyFallback across resumes", async () => {
+  await withTempRoot(async (root) => {
+    let reviewCalls = 0;
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      poolFamilies: { cc: "deepseek", dsh: "deepseek", zcode: "glm", codex: "openai" },
+      executeWorker: async (node) => ({ summary: node.id, backend: node.backend }),
+      executeReview: async (node) => {
+        reviewCalls += 1;
+        if (reviewCalls === 1) throw quotaError("quota_exhausted", "review quota");
+        return {
+          summary: "accepted",
+          backend: node.backend,
+          parsedVerdict: acceptedVerdict("accepted"),
+        };
+      },
+    });
+    const spec = {
+      nodes: [
+        worker("W", { backend: "cc", permissionPolicy: "read_only", cwd: root }),
+        review("R", {
+          backend: "dsh",
+          permissionPolicy: "read_only",
+          cwd: root,
+          dependsOn: ["W"],
+        }),
+      ],
+    };
+
+    const first = await executor.run(spec);
+    assert.equal(first.status, "paused_quota");
+    let checkpoint = executor.loadCheckpoint(first.dagId);
+    assert.equal(
+      checkpoint.nodes.R.sameFamilyFallback,
+      true,
+      "pinned review on a different backend but same family must record sameFamilyFallback"
+    );
+
+    const second = await executor.resume(first.dagId, {
+      patchNodes: [{ id: "R", prompt: "review retry" }],
+    });
+    assert.equal(second.status, "completed");
+    checkpoint = executor.loadCheckpoint(second.dagId);
+    assert.equal(checkpoint.nodes.R.sameFamilyFallback, true);
+    assert.equal(second.nodes.find((node) => node.id === "R").sameFamilyFallback, true);
+  });
+});
+
+test("DagExecutor marks sameFamilyFallback when all available pools share upstream family", async () => {
+  await withTempRoot(async (root) => {
+    let reviewedBackend = null;
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      isBackendAvailable: (backend) => backend === "cc" || backend === "dsh",
+      poolFamilies: { cc: "deepseek", dsh: "deepseek", zcode: "glm", codex: "openai" },
+      executeWorker: async (node) => ({ summary: node.id, backend: node.backend }),
+      executeReview: async (node) => {
+        reviewedBackend = node.backend;
+        return {
+          summary: "accepted",
+          backend: node.backend,
+          parsedVerdict: acceptedVerdict("accepted"),
+        };
+      },
+    });
+    const result = await executor.run({
+      nodes: [
+        worker("W", { backend: "cc", permissionPolicy: "read_only", cwd: root }),
+        review("R", {
+          backend: "auto",
+          permissionPolicy: "read_only",
+          cwd: root,
+          dependsOn: ["W"],
+        }),
+      ],
+    });
+    assert.equal(result.status, "completed");
+    assert.equal(reviewedBackend, "dsh");
+    assert.equal(result.nodes.find((node) => node.id === "R").sameFamilyFallback, true);
+  });
+});
+
 test("selectCrossFamilyReviewBackend supports cc <-> codex cross-family review", () => {
   const onlyCodexAndCc = { codex: true, cc: true, dsh: false, zcode: false };
 

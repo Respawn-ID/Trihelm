@@ -419,6 +419,184 @@ test("resolveCodexModelAlias resolves role aliases and explicit slugs", () => {
   }
 });
 
+test("detectLocalCliModels ignores model lines embedded in multiline TOML strings, arrays, and tables", () => {
+  const home = makeTempDir();
+  try {
+    fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+    const configPath = path.join(home, ".codex", "config.toml");
+    fs.writeFileSync(
+      configPath,
+      [
+        'instructions = """',
+        'model = "https://example.invalid/?token=CANARY"',
+        'model_reasoning_effort = "high"',
+        '"""',
+        "notes = '''",
+        'model = "literal-canary"',
+        "'''",
+        'tags = [',
+        '  "model = \\"array-canary\\"",',
+        "]",
+        "inline = { model = \"inline-canary\" }",
+        'model = "gpt-6.3-astra" # trailing comment',
+        "model_reasoning_effort = 'medium'",
+        "[profiles.other]",
+        'model = "should-not-win"',
+      ].join("\n")
+    );
+
+    const detected = detectLocalCliModels({ homeDir: home });
+    assert.equal(detected.codex.model, "gpt-6.3-astra");
+    assert.equal(detected.codex.effort, "medium");
+    const serialized = JSON.stringify(detected);
+    assert.ok(!serialized.includes("CANARY"), "multiline string content must not leak");
+    assert.ok(!serialized.includes("canary"), "embedded lines must not leak");
+    assert.ok(!serialized.includes("example.invalid"), "URLs must not leak");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("detectLocalCliModels decodes TOML escapes and rejects malformed trailing tokens and credentials", () => {
+  const home = makeTempDir();
+  try {
+    fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
+    const configPath = path.join(home, ".codex", "config.toml");
+
+    // Escaped quotes, backslashes, and Unicode escapes decode properly.
+    fs.writeFileSync(
+      configPath,
+      [
+        'model = "gpt-6.3-astra\\"v2\\\\beta\\u0041\\U00000042"',
+        "model_reasoning_effort = 'h\\nigh' # literal keeps backslash",
+      ].join("\n")
+    );
+    let detected = detectLocalCliModels({ homeDir: home });
+    assert.equal(detected.codex.model, 'gpt-6.3-astra"v2\\betaAB');
+    assert.equal(detected.codex.effort, "h\\nigh");
+
+    // Trailing garbage after the closing quote is rejected.
+    fs.writeFileSync(
+      configPath,
+      [
+        'model = "gpt-6.3-astra" trailing-token',
+        'model_reasoning_effort = "high" extra',
+      ].join("\n")
+    );
+    detected = detectLocalCliModels({ homeDir: home });
+    assert.equal(detected.codex.model, null);
+    assert.equal(detected.codex.effort, null);
+
+    // URL / credential-looking values are rejected by sanitizeDetectedScalar.
+    for (const bad of [
+      'model = "https://example.invalid/endpoint"',
+      'model = "token=abc123"',
+      'model = "sk-live-secret"',
+      'model = "Bearer abc"',
+      'model = "key=value"',
+      'model = "secret=value"',
+      'model = "password=hunter2"',
+      `model = "${"a".repeat(129)}"`,
+    ]) {
+      fs.writeFileSync(configPath, bad);
+      const result = detectLocalCliModels({ homeDir: home });
+      assert.equal(result.codex.model, null, `must reject ${bad}`);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("loadTrihelmProfile resolves auto family for dsh and zcode from env defaults", () => {
+  const home = makeTempDir();
+  try {
+    const profilePath = path.join(home, "profile.json");
+    fs.writeFileSync(
+      profilePath,
+      JSON.stringify({
+        pools: {
+          cc: { family: " AUTO " },
+          dsh: { family: "auto" },
+          zcode: { family: "AUTO" },
+        },
+      })
+    );
+
+    const withoutEnv = loadTrihelmProfile({ profilePath, env: {}, homeDir: home });
+    assert.equal(withoutEnv.effective.pools.cc.family, "unknown");
+    assert.equal(withoutEnv.effective.pools.dsh.family, "deepseek");
+    assert.equal(withoutEnv.effective.pools.zcode.family, "glm");
+    const mapWithoutEnv = getPoolFamilyMap(withoutEnv.effective);
+    assert.equal(mapWithoutEnv.dsh, "deepseek");
+    assert.equal(mapWithoutEnv.zcode, "glm");
+    assert.ok(!Object.values(mapWithoutEnv).includes("auto"));
+
+    const withEnv = loadTrihelmProfile({
+      profilePath,
+      env: {
+        DSH_DEFAULT_MODEL: "qwen3-coder-plus",
+        ZCODE_DEFAULT_MODEL: "claude-sonnet-4-5",
+      },
+      homeDir: home,
+    });
+    assert.equal(withEnv.effective.pools.dsh.family, "qwen");
+    assert.equal(withEnv.effective.pools.zcode.family, "claude");
+    const mapWithEnv = getPoolFamilyMap(withEnv.effective);
+    assert.equal(mapWithEnv.dsh, "qwen");
+    assert.equal(mapWithEnv.zcode, "claude");
+
+    // Empty profile family resolves from env too.
+    fs.writeFileSync(
+      profilePath,
+      JSON.stringify({ pools: { dsh: { family: "" }, zcode: { family: "" } } })
+    );
+    const emptyFamily = loadTrihelmProfile({
+      profilePath,
+      env: { DSH_DEFAULT_MODEL: "kimi-k2", ZCODE_DEFAULT_MODEL: "glm-4.6" },
+      homeDir: home,
+    });
+    assert.equal(emptyFamily.effective.pools.dsh.family, "kimi");
+    assert.equal(emptyFamily.effective.pools.zcode.family, "glm");
+
+    // Explicit families are normalized to lowercase.
+    const explicit = getPoolFamilyMap({
+      pools: {
+        cc: { family: " CLAUDE " },
+        dsh: { family: " QWEN " },
+        zcode: { family: " Auto " },
+      },
+    });
+    assert.equal(explicit.cc, "claude");
+    assert.equal(explicit.dsh, "qwen");
+    assert.equal(explicit.zcode, "glm");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("loadTrihelmProfile accepts controller.notes as a single string or array", () => {
+  const home = makeTempDir();
+  try {
+    const profilePath = path.join(home, "profile.json");
+    fs.writeFileSync(
+      profilePath,
+      JSON.stringify({ controller: { notes: "  Reply in Chinese  " } })
+    );
+    const single = loadTrihelmProfile({ profilePath, env: {}, homeDir: home });
+    assert.deepEqual(single.effective.controller.notes, ["Reply in Chinese"]);
+
+    fs.writeFileSync(profilePath, JSON.stringify({ controller: { notes: "   " } }));
+    const blank = loadTrihelmProfile({ profilePath, env: {}, homeDir: home });
+    assert.deepEqual(blank.effective.controller.notes, []);
+
+    fs.writeFileSync(profilePath, JSON.stringify({ controller: { notes: ["a", " b "] } }));
+    const array = loadTrihelmProfile({ profilePath, env: {}, homeDir: home });
+    assert.deepEqual(array.effective.controller.notes, ["a", "b"]);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("getPoolFamilyMap returns effective family map with codex openai", () => {
   const home = makeTempDir();
   try {

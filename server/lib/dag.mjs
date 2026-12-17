@@ -1089,6 +1089,20 @@ export function interpolateNodeTemplate(text, completedNodeResults) {
 // Cross-family review selection
 // ---------------------------------------------------------------------------
 
+function normalizeFamilyValue(value) {
+  if (typeof value !== "string") return "unknown";
+  const clean = value.trim().toLowerCase();
+  if (!clean || clean === "auto") return "unknown";
+  return clean;
+}
+
+function familyForPool(families, backendName) {
+  if (!families || typeof families !== "object") return null;
+  const raw = families[backendName];
+  if (typeof raw === "string" && raw.trim()) return normalizeFamilyValue(raw);
+  return backendName === "codex" ? "openai" : "unknown";
+}
+
 /**
  * Pick a review backend from a different model family than the upstream workers.
  * `sameFamilyFallback` is surfaced both at the top level and in `metadata`.
@@ -1147,11 +1161,8 @@ export function selectCrossFamilyReviewBackend({
   // "unknown" families are treated conservatively as distinct from "openai"
   // unless the exact backend was already used upstream.
   const families = poolFamilies && typeof poolFamilies === "object" ? poolFamilies : null;
+  const unusedAvailable = availableNames.filter((name) => !used.has(name));
   if (families) {
-    const familyOfBackend = (name) => {
-      const raw = families[name];
-      return typeof raw === "string" && raw.trim() ? raw.trim().toLowerCase() : name;
-    };
     const upstreamFamilies = new Set();
     for (const value of rawUpstream) {
       const raw =
@@ -1161,15 +1172,17 @@ export function selectCrossFamilyReviewBackend({
       const backend = normalizeBackendName(raw);
       if (!backend) continue;
       if (backend === "codex" || backend === "dsh" || backend === "zcode" || backend === "cc") {
-        upstreamFamilies.add(familyOfBackend(backend));
+        upstreamFamilies.add(familyForPool(families, backend));
       } else {
-        upstreamFamilies.add(inferModelFamily(typeof raw === "string" ? raw : ""));
+        upstreamFamilies.add(normalizeFamilyValue(inferModelFamily(typeof raw === "string" ? raw : "")));
       }
     }
     const crossFamilyAvailable = availableNames.filter((name) => {
       if (used.has(name)) return false;
-      const family = familyOfBackend(name);
-      if (family === "unknown") return true;
+      const family = familyForPool(families, name);
+      // "unknown" is distinct from concrete families such as "openai" (same
+      // backend name is already excluded via `used`), but two "unknown"
+      // families are treated as the same family.
       return !upstreamFamilies.has(family);
     });
     if (crossFamilyAvailable.length > 0) {
@@ -1178,12 +1191,26 @@ export function selectCrossFamilyReviewBackend({
       if (choice === "codex") return codexChoice();
       return { backend: choice };
     }
+    if (availableNames.length === 0) {
+      return {
+        backend: null,
+        unavailable: true,
+        reason: "No review backend is currently available (all pools unavailable or in cooldown).",
+      };
+    }
+    const candidatePool = unusedAvailable.length > 0 ? unusedAvailable : availableNames;
+    const choice = order.find((name) => candidatePool.includes(name)) || candidatePool[0];
+    const choiceFamily = familyForPool(families, choice);
+    return fallbackResult(
+      choice,
+      `No cross-family review backend is available; falling back to same-family backend "${choice}" (family "${choiceFamily}") because every available pool shares an upstream worker's model family.`
+    );
   }
 
-  // Filter out every family already used anywhere upstream BEFORE applying the
-  // preference order. This catches multi-worker graphs such as
-  // upstream ["codex", "dsh"] and selects the still-unused zcode.
-  const unusedAvailable = availableNames.filter((name) => !used.has(name));
+  // Without a pool -> family map, fall back to backend-name matching. Filter
+  // out every backend already used anywhere upstream BEFORE applying the
+  // preference order. This catches multi-worker graphs such as upstream
+  // ["codex", "dsh"] and selects the still-unused zcode.
   if (unusedAvailable.length > 0) {
     const choice = order.find((name) => unusedAvailable.includes(name)) || unusedAvailable[0];
     if (choice === "codex") return codexChoice();
@@ -3393,10 +3420,16 @@ export class DagExecutor {
       // actual upstream authors so it is never silently dropped on resume.
       const upstreamBackends = this._upstreamWorkerBackends(state, nodeSpec);
       if (upstreamBackends.length > 0) {
-        const pinnedFamily = normalizeBackendName(backend);
-        const sameFamily = upstreamBackends.some(
-          (upstream) => normalizeBackendName(upstream) === pinnedFamily
-        );
+        const pinnedBackend = normalizeBackendName(backend);
+        const families = this.getPoolFamilies ? this.getPoolFamilies() : this.poolFamilies;
+        const sameFamily = upstreamBackends.some((upstream) => {
+          const upstreamBackend = normalizeBackendName(upstream);
+          if (upstreamBackend === pinnedBackend) return true;
+          if (!families || typeof families !== "object") return false;
+          return (
+            familyForPool(families, pinnedBackend) === familyForPool(families, upstreamBackend)
+          );
+        });
         nodeState.sameFamilyFallback = sameFamily ? true : undefined;
       }
     }

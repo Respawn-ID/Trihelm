@@ -110,14 +110,79 @@ function detectClaudeModel(settingsPath) {
   );
 }
 
-function parseTomlScalar(rawValue) {
-  const value = rawValue.trim();
-  if (!value) return null;
-  const doubleQuoted = value.match(/^"((?:[^"\\]|\\.)*)"/);
-  if (doubleQuoted) return doubleQuoted[1].trim() || null;
-  const singleQuoted = value.match(/^'([^']*)'/);
-  if (singleQuoted) return singleQuoted[1].trim() || null;
-  return null;
+const MAX_DETECTED_SCALAR_LENGTH = 128;
+const FORBIDDEN_DETECTED_SCALAR_PATTERNS = [
+  "token=",
+  "key=",
+  "secret=",
+  "password=",
+  "bearer ",
+  "sk-",
+];
+
+function sanitizeDetectedScalar(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > MAX_DETECTED_SCALAR_LENGTH) return null;
+  // Reject newlines, tabs/control characters, and DEL.
+  for (let i = 0; i < trimmed.length; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return null;
+  }
+  // Never surface URLs or credential-looking values through orchestrator_status.
+  if (trimmed.includes("://")) return null;
+  const lower = trimmed.toLowerCase();
+  for (const pattern of FORBIDDEN_DETECTED_SCALAR_PATTERNS) {
+    if (lower.includes(pattern)) return null;
+  }
+  return trimmed;
+}
+
+function decodeBasicTomlString(content) {
+  let out = "";
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i];
+    if (ch !== "\\") {
+      out += ch;
+      continue;
+    }
+    const next = content[i + 1];
+    if (next === undefined) return null;
+    if (next === '"') {
+      out += '"';
+      i++;
+    } else if (next === "\\") {
+      out += "\\";
+      i++;
+    } else if (next === "n") {
+      out += "\n";
+      i++;
+    } else if (next === "r") {
+      out += "\r";
+      i++;
+    } else if (next === "t") {
+      out += "\t";
+      i++;
+    } else if (next === "b") {
+      out += "\b";
+      i++;
+    } else if (next === "f") {
+      out += "\f";
+      i++;
+    } else if (next === "u" || next === "U") {
+      const width = next === "u" ? 4 : 8;
+      const hex = content.slice(i + 2, i + 2 + width);
+      if (hex.length !== width || !/^[0-9a-fA-F]+$/.test(hex)) return null;
+      const code = parseInt(hex, 16);
+      if (code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return null;
+      out += String.fromCodePoint(code);
+      i += 1 + width;
+    } else {
+      return null;
+    }
+  }
+  return out;
 }
 
 function detectCodexConfig(configPath) {
@@ -125,19 +190,205 @@ function detectCodexConfig(configPath) {
   try {
     if (!configPath || !fs.existsSync(configPath)) return result;
     const raw = fs.readFileSync(configPath, "utf8");
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith("#")) continue;
-      // Stop at the first [section] header: only top-level keys apply.
-      if (trimmed.startsWith("[")) break;
-      const eq = trimmed.indexOf("=");
-      if (eq <= 0) continue;
-      const key = trimmed.slice(0, eq).trim();
-      if (key !== "model" && key !== "model_reasoning_effort") continue;
-      const value = parseTomlScalar(trimmed.slice(eq + 1));
-      if (!value) continue;
-      if (key === "model" && !result.model) result.model = value;
-      if (key === "model_reasoning_effort" && !result.effort) result.effort = value;
+    const len = raw.length;
+    let i = 0;
+
+    const isNewline = (idx) => raw[idx] === "\n" || raw[idx] === "\r";
+    const isHorizontalWs = (idx) => raw[idx] === " " || raw[idx] === "\t";
+    const skipComment = () => {
+      while (i < len && raw[i] !== "\n" && raw[i] !== "\r") i++;
+    };
+    const skipToLineEnd = () => {
+      while (i < len && raw[i] !== "\n" && raw[i] !== "\r") i++;
+    };
+    const skipTrivia = () => {
+      for (;;) {
+        while (i < len && /\s/.test(raw[i])) i++;
+        if (i < len && raw[i] === "#") {
+          skipComment();
+          continue;
+        }
+        break;
+      }
+    };
+    const skipMultilineBasic = () => {
+      // Assumes raw starts with `"""` at i.
+      i += 3;
+      while (i < len) {
+        if (raw[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (raw.startsWith('"""', i)) {
+          i += 3;
+          // Consume any extra consecutive quotes (they are content or closing).
+          while (i < len && raw[i] === '"') i++;
+          return true;
+        }
+        i++;
+      }
+      return false;
+    };
+    const skipMultilineLiteral = () => {
+      // Assumes raw starts with `'''` at i.
+      i += 3;
+      while (i < len) {
+        if (raw.startsWith("'''", i)) {
+          i += 3;
+          while (i < len && raw[i] === "'") i++;
+          return true;
+        }
+        i++;
+      }
+      return false;
+    };
+    const skipBasicString = () => {
+      // Assumes raw starts with `"` at i. Returns raw inner content or null.
+      i += 1;
+      const start = i;
+      while (i < len) {
+        const ch = raw[i];
+        if (ch === "\\") {
+          i += 2;
+          continue;
+        }
+        if (ch === '"') {
+          const content = raw.slice(start, i);
+          i += 1;
+          return content;
+        }
+        if (ch === "\n" || ch === "\r") return null;
+        i++;
+      }
+      return null;
+    };
+    const skipLiteralString = () => {
+      // Assumes raw starts with `'` at i. Returns raw inner content or null.
+      i += 1;
+      const start = i;
+      while (i < len) {
+        const ch = raw[i];
+        if (ch === "'") {
+          const content = raw.slice(start, i);
+          i += 1;
+          return content;
+        }
+        if (ch === "\n" || ch === "\r") return null;
+        i++;
+      }
+      return null;
+    };
+    const skipDelimited = (open, close) => {
+      // Skips an array `[...]` or inline table `{...}` with nesting and strings.
+      let depth = 0;
+      while (i < len) {
+        const ch = raw[i];
+        if (ch === '"') {
+          if (raw.startsWith('"""', i)) {
+            if (!skipMultilineBasic()) return;
+            continue;
+          }
+          if (skipBasicString() === null) return;
+          continue;
+        }
+        if (ch === "'") {
+          if (raw.startsWith("'''", i)) {
+            if (!skipMultilineLiteral()) return;
+            continue;
+          }
+          if (skipLiteralString() === null) return;
+          continue;
+        }
+        if (ch === "#") {
+          skipComment();
+          continue;
+        }
+        if (ch === open) depth++;
+        else if (ch === close) {
+          depth--;
+          i++;
+          if (depth <= 0) return;
+          continue;
+        }
+        i++;
+      }
+    };
+    const remainderIsClean = () => {
+      // After a value, only whitespace and an optional # comment may remain on the line.
+      while (i < len && isHorizontalWs(i)) i++;
+      if (i >= len || isNewline(i)) return true;
+      if (raw[i] === "#") {
+        skipComment();
+        return true;
+      }
+      return false;
+    };
+
+    while (i < len) {
+      skipTrivia();
+      if (i >= len) break;
+      // A top-level [table] or [[array_of_tables]] header ends the root table.
+      if (raw[i] === "[") break;
+      if (!/[A-Za-z0-9_-]/.test(raw[i])) {
+        skipToLineEnd();
+        continue;
+      }
+      const keyStart = i;
+      while (i < len && /[A-Za-z0-9_-]/.test(raw[i])) i++;
+      const key = raw.slice(keyStart, i);
+      while (i < len && isHorizontalWs(i)) i++;
+      if (i >= len || raw[i] !== "=") {
+        skipToLineEnd();
+        continue;
+      }
+      i++;
+      while (i < len && isHorizontalWs(i)) i++;
+      let scalar = null;
+      let validValue = false;
+      if (raw.startsWith('"""', i)) {
+        if (!skipMultilineBasic()) break;
+        validValue = remainderIsClean();
+      } else if (raw.startsWith("'''", i)) {
+        if (!skipMultilineLiteral()) break;
+        validValue = remainderIsClean();
+      } else if (raw[i] === '"') {
+        const content = skipBasicString();
+        if (content !== null) {
+          const decoded = decodeBasicTomlString(content);
+          if (decoded !== null && remainderIsClean()) {
+            scalar = decoded;
+            validValue = true;
+          }
+        }
+      } else if (raw[i] === "'") {
+        const content = skipLiteralString();
+        if (content !== null && remainderIsClean()) {
+          scalar = content;
+          validValue = true;
+        }
+      } else if (raw[i] === "[") {
+        skipDelimited("[", "]");
+        validValue = remainderIsClean();
+      } else if (raw[i] === "{") {
+        skipDelimited("{", "}");
+        validValue = remainderIsClean();
+      } else {
+        // Non-string scalar (number, bool, date, etc.): not a model value.
+        skipToLineEnd();
+        validValue = true;
+      }
+      if (!validValue) {
+        if (i < len && !isNewline(i)) skipToLineEnd();
+        continue;
+      }
+      if (key === "model" && !result.model && typeof scalar === "string") {
+        const clean = sanitizeDetectedScalar(scalar);
+        if (clean) result.model = clean;
+      }
+      if (key === "model_reasoning_effort" && !result.effort && typeof scalar === "string") {
+        const clean = sanitizeDetectedScalar(scalar);
+        if (clean) result.effort = clean;
+      }
     }
   } catch {
     // Read-only and failure-tolerant: ignore unreadable/corrupt config.
@@ -210,11 +461,10 @@ function mergeProfileFromObject(base, raw) {
     for (const poolName of ["cc", "dsh", "zcode"]) {
       const poolRaw = raw.pools[poolName];
       if (!poolRaw || typeof poolRaw !== "object" || Array.isArray(poolRaw)) continue;
-      if ("family" in poolRaw) {
-        base.pools[poolName].family = sanitizeNonEmptyString(
-          poolRaw.family,
-          base.pools[poolName].family
-        );
+      if ("family" in poolRaw && typeof poolRaw.family === "string") {
+        // Preserve empty/blank as "auto" so loadTrihelmProfile can resolve it
+        // from env/detection; non-empty values are trimmed and normalized.
+        base.pools[poolName].family = poolRaw.family.trim();
       }
       if ("defaultEffort" in poolRaw) {
         base.pools[poolName].defaultEffort = sanitizeNonEmptyString(
@@ -233,6 +483,9 @@ function mergeProfileFromObject(base, raw) {
         .filter((note) => typeof note === "string")
         .map((note) => note.trim())
         .filter(Boolean);
+    } else if (typeof raw.controller.notes === "string") {
+      const trimmed = raw.controller.notes.trim();
+      base.controller.notes = trimmed ? [trimmed] : [];
     }
   }
   return base;
@@ -319,10 +572,21 @@ export function loadTrihelmProfile({
   const detected = detectLocalCliModels({ claudeSettingsPath, codexConfigPath, homeDir });
 
   const ccFamilyConfigured = profile.pools.cc.family;
-  const resolvedCcFamily =
-    !ccFamilyConfigured || ccFamilyConfigured.toLowerCase() === "auto"
-      ? detected.cc.family
-      : ccFamilyConfigured;
+  const resolvedCcFamily = normalizePoolFamily(
+    ccFamilyConfigured,
+    detected.cc.family,
+    "unknown"
+  );
+  const resolvedDshFamily = normalizePoolFamily(
+    profile.pools.dsh.family,
+    inferModelFamily(envValue(env, "DSH_DEFAULT_MODEL")),
+    "deepseek"
+  );
+  const resolvedZcodeFamily = normalizePoolFamily(
+    profile.pools.zcode.family,
+    inferModelFamily(envValue(env, "ZCODE_DEFAULT_MODEL")),
+    "glm"
+  );
 
   const resolvedDailyModel = profile.codex.dailyModel || detected.codex.model || null;
   const resolvedHeavyModel =
@@ -341,8 +605,8 @@ export function loadTrihelmProfile({
     },
     pools: {
       cc: { ...profile.pools.cc, family: resolvedCcFamily },
-      dsh: { ...profile.pools.dsh },
-      zcode: { ...profile.pools.zcode },
+      dsh: { ...profile.pools.dsh, family: resolvedDshFamily },
+      zcode: { ...profile.pools.zcode, family: resolvedZcodeFamily },
     },
     controller: {
       uiModel: profile.controller.uiModel,
@@ -377,17 +641,33 @@ export function resolveCodexModelAlias(requestedModel, effectiveProfile) {
   return trimmed;
 }
 
+function normalizePoolFamily(configured, detectedFamily, fallback) {
+  const raw = typeof configured === "string" ? configured.trim().toLowerCase() : "";
+  if (!raw || raw === "auto") {
+    const inferred =
+      typeof detectedFamily === "string" ? detectedFamily.trim().toLowerCase() : "";
+    return inferred && inferred !== "unknown" ? inferred : fallback;
+  }
+  return raw;
+}
+
 export function getPoolFamilyMap(effectiveProfile) {
   const pools = effectiveProfile?.pools || {};
-  const ccConfigured = pools.cc?.family;
+  const ccConfigured =
+    typeof pools.cc?.family === "string" ? pools.cc.family.trim().toLowerCase() : "";
   const ccFamily =
-    ccConfigured && String(ccConfigured).toLowerCase() !== "auto"
-      ? String(ccConfigured)
-      : effectiveProfile?.detected?.cc?.family || "unknown";
+    ccConfigured && ccConfigured !== "auto"
+      ? ccConfigured
+      : String(effectiveProfile?.detected?.cc?.family || "unknown")
+          .trim()
+          .toLowerCase() || "unknown";
+  const dshRaw = typeof pools.dsh?.family === "string" ? pools.dsh.family.trim().toLowerCase() : "";
+  const zcodeRaw =
+    typeof pools.zcode?.family === "string" ? pools.zcode.family.trim().toLowerCase() : "";
   return {
     cc: ccFamily,
-    dsh: pools.dsh?.family || "deepseek",
-    zcode: pools.zcode?.family || "glm",
+    dsh: dshRaw && dshRaw !== "auto" ? dshRaw : "deepseek",
+    zcode: zcodeRaw && zcodeRaw !== "auto" ? zcodeRaw : "glm",
     codex: "openai",
   };
 }
