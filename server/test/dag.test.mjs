@@ -325,8 +325,38 @@ test("interpolateNodeTemplate safely caps summaries and preserves unknowns", () 
 test("cross-family review selection prefers a different model family", () => {
   const codex = selectCrossFamilyReviewBackend({ upstreamBackends: ["dsh"] });
   assert.equal(codex.backend, "codex");
-  assert.equal(codex.model, "gpt-6.2-sol");
+  assert.equal(codex.model, null);
   assert.equal(codex.reasoningEffort, "medium");
+
+  const configuredCodex = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["dsh"],
+    codexReviewModel: "  gpt-6.3-astra  ",
+  });
+  assert.equal(configuredCodex.backend, "codex");
+  assert.equal(configuredCodex.model, "gpt-6.3-astra");
+
+  const familyAware = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["cc"],
+    availableBackends: { codex: true, dsh: true, zcode: true, cc: true },
+    poolFamilies: { cc: "openai", dsh: "deepseek", zcode: "glm", codex: "openai" },
+    preferredFallback: "codex",
+  });
+  assert.notEqual(familyAware.backend, "codex");
+  assert.notEqual(familyAware.backend, "cc");
+
+  const familyAwarePreferred = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["dsh"],
+    availableBackends: { codex: true, dsh: true, zcode: true, cc: true },
+    poolFamilies: { cc: "claude", dsh: "deepseek", zcode: "glm", codex: "openai" },
+  });
+  assert.equal(familyAwarePreferred.backend, "codex");
+
+  const unknownFamily = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["cc"],
+    availableBackends: { codex: true, dsh: false, zcode: false, cc: false },
+    poolFamilies: { cc: "unknown", dsh: "deepseek", zcode: "glm", codex: "openai" },
+  });
+  assert.equal(unknownFamily.backend, "codex");
 
   assert.equal(
     selectCrossFamilyReviewBackend({ upstreamBackends: ["zcode"] }).backend,
@@ -620,7 +650,7 @@ test("auto review selects Codex Sol after DSH/ZCode workers", async () => {
 
     assert.equal(result.status, "completed");
     assert.equal(reviewBackend, "codex");
-    assert.equal(reviewModel, "gpt-6.2-sol");
+    assert.ok(reviewModel == null, "unconfigured Codex review model is left to CLI default");
     assert.equal(result.nodes.find((node) => node.id === "R").backend, "codex");
   });
 });
@@ -3125,7 +3155,7 @@ test("selectCrossFamilyReviewBackend supports cc <-> codex cross-family review",
     availableBackends: onlyCodexAndCc,
   });
   assert.equal(afterCc.backend, "codex");
-  assert.equal(afterCc.model, "gpt-6.2-sol");
+  assert.equal(afterCc.model, null);
   assert.equal(afterCc.reasoningEffort, "medium");
 
   const afterCodex = selectCrossFamilyReviewBackend({

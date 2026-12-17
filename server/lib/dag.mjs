@@ -21,6 +21,7 @@ import { StringDecoder } from "node:string_decoder";
 
 import { classifyBackendError } from "./errors.mjs";
 import { DEFAULT_INLINE_LIMIT, spillLargeOutput } from "./output.mjs";
+import { inferModelFamily } from "./profile.mjs";
 import { validateVerdictObject } from "./verdict.mjs";
 
 export const DAG_LIMITS = {
@@ -1096,6 +1097,8 @@ export function selectCrossFamilyReviewBackend({
   upstreamBackends = [],
   availableBackends = { codex: true, dsh: true, zcode: true, cc: true },
   preferredFallback = "codex",
+  codexReviewModel = null,
+  poolFamilies = null,
 } = {}) {
   const availableSource = availableBackends && typeof availableBackends === "object"
     ? availableBackends
@@ -1107,8 +1110,9 @@ export function selectCrossFamilyReviewBackend({
     cc: availableSource.cc === true,
   };
   const availableNames = ["codex", "dsh", "zcode", "cc"].filter((name) => available[name]);
+  const rawUpstream = Array.isArray(upstreamBackends) ? upstreamBackends : [];
   const used = new Set(
-    (Array.isArray(upstreamBackends) ? upstreamBackends : [])
+    rawUpstream
       .map((value) =>
         normalizeBackendName(
           typeof value === "string"
@@ -1119,9 +1123,13 @@ export function selectCrossFamilyReviewBackend({
       .filter(Boolean)
   );
   const preferred = normalizeBackendName(preferredFallback) || "codex";
+  const normalizedCodexReviewModel =
+    typeof codexReviewModel === "string" && codexReviewModel.trim()
+      ? codexReviewModel.trim()
+      : null;
   const codexChoice = () => ({
     backend: "codex",
-    model: "gpt-6.2-sol",
+    model: normalizedCodexReviewModel,
     reasoningEffort: "medium",
   });
   const fallbackResult = (backend, reason) => ({
@@ -1130,14 +1138,53 @@ export function selectCrossFamilyReviewBackend({
     metadata: { sameFamilyFallback: true, reason },
   });
 
+  const order = [preferred, "codex", "dsh", "zcode", "cc"].filter(
+    (name, index, values) => values.indexOf(name) === index
+  );
+
+  // When a pool -> family map is supplied, exclude any available backend whose
+  // family matches an upstream worker's family (not just the same backend name).
+  // "unknown" families are treated conservatively as distinct from "openai"
+  // unless the exact backend was already used upstream.
+  const families = poolFamilies && typeof poolFamilies === "object" ? poolFamilies : null;
+  if (families) {
+    const familyOfBackend = (name) => {
+      const raw = families[name];
+      return typeof raw === "string" && raw.trim() ? raw.trim().toLowerCase() : name;
+    };
+    const upstreamFamilies = new Set();
+    for (const value of rawUpstream) {
+      const raw =
+        typeof value === "string"
+          ? value
+          : value?.backend || value?.poolId || value?.pool || value?.model;
+      const backend = normalizeBackendName(raw);
+      if (!backend) continue;
+      if (backend === "codex" || backend === "dsh" || backend === "zcode" || backend === "cc") {
+        upstreamFamilies.add(familyOfBackend(backend));
+      } else {
+        upstreamFamilies.add(inferModelFamily(typeof raw === "string" ? raw : ""));
+      }
+    }
+    const crossFamilyAvailable = availableNames.filter((name) => {
+      if (used.has(name)) return false;
+      const family = familyOfBackend(name);
+      if (family === "unknown") return true;
+      return !upstreamFamilies.has(family);
+    });
+    if (crossFamilyAvailable.length > 0) {
+      const choice =
+        order.find((name) => crossFamilyAvailable.includes(name)) || crossFamilyAvailable[0];
+      if (choice === "codex") return codexChoice();
+      return { backend: choice };
+    }
+  }
+
   // Filter out every family already used anywhere upstream BEFORE applying the
   // preference order. This catches multi-worker graphs such as
   // upstream ["codex", "dsh"] and selects the still-unused zcode.
   const unusedAvailable = availableNames.filter((name) => !used.has(name));
   if (unusedAvailable.length > 0) {
-    const order = [preferred, "codex", "dsh", "zcode", "cc"].filter(
-      (name, index, values) => values.indexOf(name) === index
-    );
     const choice = order.find((name) => unusedAvailable.includes(name)) || unusedAvailable[0];
     if (choice === "codex") return codexChoice();
     return { backend: choice };
@@ -1694,6 +1741,16 @@ export class DagExecutor {
       typeof options.isBackendAvailable === "function"
         ? options.isBackendAvailable
         : () => true;
+    this.getCodexReviewModel =
+      typeof options.getCodexReviewModel === "function" ? options.getCodexReviewModel : null;
+    this.codexReviewModel =
+      typeof options.codexReviewModel === "string" ? options.codexReviewModel : null;
+    this.getPoolFamilies =
+      typeof options.getPoolFamilies === "function" ? options.getPoolFamilies : null;
+    this.poolFamilies =
+      options.poolFamilies && typeof options.poolFamilies === "object"
+        ? options.poolFamilies
+        : null;
     this.now = typeof options.now === "function" ? options.now : Date.now;
     this.cleanupGraceMs =
       Number.isFinite(Number(options.cleanupGraceMs)) && Number(options.cleanupGraceMs) >= 0
@@ -3303,6 +3360,10 @@ export class DagExecutor {
         availableBackends,
         preferredFallback:
           nodeSpec.preferredFallback || state.spec.preferredFallback || "codex",
+        codexReviewModel: this.getCodexReviewModel
+          ? this.getCodexReviewModel()
+          : this.codexReviewModel,
+        poolFamilies: this.getPoolFamilies ? this.getPoolFamilies() : this.poolFamilies,
       });
       if (!selection.backend) {
         return {

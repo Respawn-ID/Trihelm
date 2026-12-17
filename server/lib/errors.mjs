@@ -107,7 +107,7 @@ export function classifyBackendError(errOrMessage, toolName = "") {
       retryable: false,
       reportBeforeFallback: true,
       message,
-      hint: "Backend quota exhausted. Notify the user in one line immediately; do NOT retry this backend and do NOT silently switch models—propose fallback options (avoid defaulting routine fallbacks to tighter-quota built-in Opus 5.5) and wait for confirmation.",
+      hint: "Backend quota exhausted. Notify the user in one line immediately; do NOT retry this backend and do NOT silently switch models—propose fallback options (avoid defaulting routine fallbacks to tighter-quota specialist or built-in models) and wait for confirmation.",
       ...resumable,
     };
   }
