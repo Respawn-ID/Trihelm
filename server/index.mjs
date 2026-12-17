@@ -48,12 +48,17 @@ import {
   validateDagSpec,
 } from "./lib/dag.mjs";
 import { normalizeConcurrency } from "./lib/worker-pool.mjs";
+import {
+  getPoolFamilyMap,
+  loadTrihelmProfile,
+  resolveCodexModelAlias,
+} from "./lib/profile.mjs";
 import { worktreeCleanup, worktreeCreate, worktreeCreateAsync, worktreeList } from "./lib/worktree.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WAIT_JOB_SCRIPT = path.join(__dirname, "wait-job.mjs");
 
-const SERVER_VERSION = "1.9.0";
+const SERVER_VERSION = "1.10.0";
 const CODEX_BIN = resolveCodexBin();
 const DSH_BIN = resolveDshBin();
 const DSH_MAX_CONCURRENCY = normalizeConcurrency(process.env.DSH_MAX_CONCURRENCY);
@@ -111,6 +116,13 @@ const JOBS_DIR =
 const METRICS_FILE =
   process.env.METRICS_FILE || path.join(path.dirname(JOBS_DIR), "metrics.json");
 const DAGS_DIR = path.join(JOBS_DIR, "dags");
+const PROFILE_FILE =
+  process.env.TRIHELM_PROFILE_FILE || path.join(path.dirname(JOBS_DIR), "profile.json");
+// Loaded fresh on every call so edits to profile.json hot-reload immediately
+// with zero MCP server restart.
+function getRuntimeProfile() {
+  return loadTrihelmProfile({ profilePath: PROFILE_FILE, env: process.env });
+}
 const telemetry = new TelemetryStore(METRICS_FILE);
 const workerProfiles = resolveWorkerProfiles(WORKER_PROFILES, process.env);
 // `resolveWorkerProfiles` embeds each pool's soft budget on its profile; expose
@@ -247,11 +259,41 @@ function validateTaskType(raw) {
   return normalized;
 }
 
+function validateReasoningEffort(raw, toolLabel = "tool") {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new Error(
+      `Invalid reasoningEffort for ${toolLabel} ${JSON.stringify(
+        raw
+      )}: expected a non-empty string (for example "low", "medium", "high", "xhigh", "max").`
+    );
+  }
+  return raw.trim();
+}
+
+/**
+ * Resolve Codex role aliases ("daily" / "heavy" / "image" / omitted) against
+ * the live profile before cooldown checks, job metadata, and telemetry, so
+ * those always record the actual concrete model slug. When no model resolves,
+ * `model` is omitted entirely so Codex CLI inherits ~/.codex/config.toml.
+ */
+function resolveEffectiveCodexArgs(args) {
+  const resolvedModel = resolveCodexModelAlias(args?.model, getRuntimeProfile().effective);
+  const next = { ...(args || {}) };
+  if (typeof resolvedModel === "string" && resolvedModel.trim()) {
+    next.model = resolvedModel.trim();
+  } else {
+    delete next.model;
+  }
+  return next;
+}
+
 function validateCodexArgs(args) {
   if (!args?.prompt || typeof args.prompt !== "string") {
     throw new Error("`prompt` (string) is required.");
   }
   validateTaskType(args.taskType);
+  validateReasoningEffort(args.reasoningEffort, "codex_run");
   const cwd = resolveCwd(args.cwd);
   resolveInputImages(args.images, cwd);
   const effectiveArgs = {
@@ -259,6 +301,12 @@ function validateCodexArgs(args) {
     prompt: applyAcceptanceToPrompt(args.prompt, args.acceptance),
   };
   return prepareVerdictArgs("codex", effectiveArgs);
+}
+
+function validateCodexReviewArgs(args) {
+  validateTaskType(args?.taskType);
+  validateReasoningEffort(args?.reasoningEffort, "codex_review");
+  resolveCwd(args?.cwd);
 }
 
 async function runCodex(args, { signal, onProgress, isAsync = false, deadlineAt = null } = {}) {
@@ -718,6 +766,7 @@ function validateDshArgs(args) {
     throw new Error("`prompt` (string) is required.");
   }
   validateTaskType(args.taskType);
+  validateReasoningEffort(args.reasoningEffort, "dsh_run");
   resolveCwd(args.cwd);
   const effectiveArgs = {
     ...args,
@@ -770,6 +819,7 @@ function validateZcodeArgs(args) {
     throw new Error("`prompt` (string) is required.");
   }
   validateTaskType(args.taskType);
+  validateReasoningEffort(args.reasoningEffort, "zcode_run");
   resolveCwd(args.cwd);
   const effectiveArgs = {
     ...args,
@@ -844,6 +894,7 @@ function validateCcArgs(args) {
     throw new Error("`prompt` (string) is required.");
   }
   validateTaskType(args.taskType);
+  validateReasoningEffort(args.reasoningEffort, "cc_run");
   resolveCwd(args.cwd);
   const effectiveArgs = {
     ...args,
@@ -1184,6 +1235,7 @@ function buildDagCallArgs(node, ctx, backend, { verdictMode = false } = {}) {
       : permissionPolicy === "allow_all"
         ? "workspace-write"
         : "read-only";
+    return resolveEffectiveCodexArgs(callArgs);
   }
   return callArgs;
 }
@@ -1198,11 +1250,13 @@ function validateDagCallArgs(backend, callArgs) {
 
 async function runDagBackend({ backend, callArgs, ctx, toolName }) {
   const startedAt = Date.now();
+  const effectiveCallArgs =
+    backend === "codex" ? resolveEffectiveCodexArgs(callArgs) : callArgs;
   // Per-attempt admission deadline: a node that expires while waiting for a
   // pool slot must fail without ever launching its backend prompt, and the
   // same budget bounds cold DSH startup. `timeoutMs` is the node's own budget
   // (or the sync/async default when the node did not pin one).
-  const attemptTimeoutMs = resolveTimeoutMs(callArgs, ctx?.isAsync === true);
+  const attemptTimeoutMs = resolveTimeoutMs(effectiveCallArgs, ctx?.isAsync === true);
   const attemptDeadlineAt =
     Number.isFinite(ctx?.deadlineAt) && ctx.deadlineAt > 0
       ? Math.min(ctx.deadlineAt, startedAt + attemptTimeoutMs)
@@ -1216,13 +1270,13 @@ async function runDagBackend({ backend, callArgs, ctx, toolName }) {
   try {
     const result =
       backend === "codex"
-        ? await runCodex(callArgs, hooks)
+        ? await runCodex(effectiveCallArgs, hooks)
         : backend === "cc"
-          ? await runCcTurn(callArgs, hooks)
+          ? await runCcTurn(effectiveCallArgs, hooks)
           : await runPooledBackend({
               backend,
               pool: backend === "dsh" ? dshPool : zcodePool,
-              args: callArgs,
+              args: effectiveCallArgs,
               hooks,
               toolCallsPrefix: backend === "zcode" ? "zcode-tool-calls" : null,
               spillPrefix: backend === "zcode" ? "zcode-run" : "dsh-run",
@@ -1244,7 +1298,7 @@ async function runDagBackend({ backend, callArgs, ctx, toolName }) {
       : null;
     telemetry.recordCall({
       tool: toolName,
-      args: callArgs,
+      args: effectiveCallArgs,
       ok: !resultFailed,
       durationMs: Date.now() - startedAt,
       usage: result?.usage || null,
@@ -1256,7 +1310,7 @@ async function runDagBackend({ backend, callArgs, ctx, toolName }) {
     const errorInfo = classifyBackendError(err, toolName);
     telemetry.recordCall({
       tool: toolName,
-      args: callArgs,
+      args: effectiveCallArgs,
       ok: false,
       durationMs: Date.now() - startedAt,
       errorInfo,
@@ -1357,6 +1411,8 @@ const dagExecutor = new DagExecutor({
   recommendPool: recommendDagPool,
   createWorktree: createDagWorktree,
   isBackendAvailable: isDagBackendAvailable,
+  getCodexReviewModel: () => getRuntimeProfile().effective.codex.dailyModel,
+  getPoolFamilies: () => getPoolFamilyMap(getRuntimeProfile().effective),
   spillOutput: spillLargeOutput,
 });
 
@@ -2287,6 +2343,43 @@ async function checkStatus(args = {}) {
     softBudgets,
   });
 
+  const runtimeProfile = getRuntimeProfile();
+  const availableBackends = ["cc", "dsh", "zcode", "codex"].filter((backend) => {
+    if (backend === "cc") {
+      return (
+        !CC_DISABLED &&
+        result.cc.exists &&
+        Boolean(result.cc.versionProbe?.ok)
+      );
+    }
+    if (backend === "dsh") {
+      return (
+        !DSH_DISABLED &&
+        result.dsh.exists &&
+        result.dsh.acpHandshake?.ok !== false
+      );
+    }
+    if (backend === "zcode") {
+      return (
+        !ZCODE_DISABLED &&
+        result.zcode.exists &&
+        result.zcode.appServerHandshake?.ok !== false
+      );
+    }
+    if (backend === "codex") {
+      return result.codex.exists && !result.codex.error;
+    }
+    return false;
+  });
+  const activeCodingPools = availableBackends.filter(
+    (backend) => backend === "cc" || backend === "dsh" || backend === "zcode"
+  );
+  result.profile = {
+    ...runtimeProfile,
+    availableBackends,
+    activeCodingPools,
+  };
+
   return result;
 }
 
@@ -2691,12 +2784,15 @@ const TOOLS = [
           enum: ["read-only", "workspace-write", "danger-full-access"],
           description: "Sandbox policy. Default: 'read-only'.",
         },
-        model: { type: "string", description: "Optional model slug override (e.g. 'gpt-6.2-sol', 'gpt-6.3-astra')." },
+        model: {
+          type: "string",
+          description:
+            "Optional Codex model override. Accepts role aliases 'daily', 'heavy', 'image' (resolved via profile.json / profile.effective.codex) or a concrete model slug; omit to inherit the profile daily model or Codex CLI's native config.toml default.",
+        },
         reasoningEffort: {
           type: "string",
-          enum: ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
           description:
-            "Optional reasoning effort level. 'persistent' is user-opt-in only (high quota usage; requires a larger timeoutMs).",
+            "Optional freeform reasoning effort level (typical values: 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'). 'persistent' is user-opt-in only (high quota usage; requires a larger timeoutMs).",
         },
         images: {
           type: "array",
@@ -2743,12 +2839,15 @@ const TOOLS = [
         base: { type: "string", description: "Review changes against this base branch (e.g. 'main')." },
         commit: { type: "string", description: "Review changes introduced by a specific commit SHA." },
         title: { type: "string", description: "Optional title for the review summary." },
-        model: { type: "string", description: "Optional Codex model slug override (e.g. 'gpt-6.2-sol', 'gpt-6.3-astra')." },
+        model: {
+          type: "string",
+          description:
+            "Optional Codex model override. Accepts role aliases 'daily', 'heavy', 'image' (resolved via profile.json / profile.effective.codex) or a concrete model slug; omit to inherit the profile daily model or Codex CLI's native config.toml default.",
+        },
         reasoningEffort: {
           type: "string",
-          enum: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
           description:
-            "Optional reasoning effort level for the review. 'persistent' is user-opt-in only (high quota usage; requires a larger timeoutMs).",
+            "Optional freeform reasoning effort level for the review (typical values: 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'). 'persistent' is user-opt-in only (high quota usage; requires a larger timeoutMs).",
         },
         prompt: { type: "string", description: "Optional custom review focus / instructions." },
         taskId: TASK_CONTROL_PROPERTIES.taskId,
@@ -2791,8 +2890,8 @@ const TOOLS = [
         },
         reasoningEffort: {
           type: "string",
-          enum: ["off", "low", "high", "xhigh", "max"],
-          description: "Optional DeepSeek reasoning_effort ACP config option.",
+          description:
+            "Optional freeform DeepSeek reasoning effort (typical values: 'off', 'low', 'medium', 'high', 'xhigh', 'max').",
         },
         verdictMode: {
           type: "boolean",
@@ -2851,8 +2950,8 @@ const TOOLS = [
         },
         reasoningEffort: {
           type: "string",
-          enum: ["off", "low", "medium", "high", "max"],
-          description: "Optional ZCode thoughtLevel override (unsupported levels are skipped cleanly).",
+          description:
+            "Optional freeform ZCode thoughtLevel override (typical values: 'off', 'low', 'medium', 'high', 'max'; unsupported levels are skipped cleanly).",
         },
         verdictMode: {
           type: "boolean",
@@ -2907,8 +3006,8 @@ const TOOLS = [
         },
         reasoningEffort: {
           type: "string",
-          enum: ["low", "medium", "high", "xhigh", "max"],
-          description: "Optional Claude Code reasoning effort level.",
+          description:
+            "Optional freeform Claude Code reasoning effort level (typical values: 'low', 'medium', 'high', 'xhigh', 'max').",
         },
         verdictMode: {
           type: "boolean",
@@ -3177,7 +3276,7 @@ async function handleMcpRequest(msg) {
       } else if (name === "codex_run") {
         payload = await dispatchBackendTool({
           toolName: name,
-          toolArgs,
+          toolArgs: resolveEffectiveCodexArgs(toolArgs),
           validate: validateCodexArgs,
           runner: runCodex,
           onProgress,
@@ -3186,11 +3285,8 @@ async function handleMcpRequest(msg) {
       } else if (name === "codex_review") {
         payload = await dispatchBackendTool({
           toolName: name,
-          toolArgs,
-          validate: (args) => {
-            validateTaskType(args?.taskType);
-            resolveCwd(args?.cwd);
-          },
+          toolArgs: resolveEffectiveCodexArgs(toolArgs),
+          validate: validateCodexReviewArgs,
           runner: runCodexReview,
           onProgress,
         });

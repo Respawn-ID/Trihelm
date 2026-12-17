@@ -48,7 +48,19 @@ const PRESERVED_ENV_KEYS = [
   "DSH_DEFAULT_MODEL",
   "ZCODE_DEFAULT_PROVIDER",
   "ZCODE_DEFAULT_MODEL",
+  "CODEX_DAILY_MODEL",
+  "CODEX_HEAVY_MODEL",
+  "CODEX_IMAGE_MODEL",
+  "CODEX_DAILY_EFFORT",
+  "CODEX_HEAVY_EFFORT",
+  "TRIHELM_IMAGE_GEN",
+  "TRIHELM_PRIMARY_POOL",
+  "CC_MODEL_FAMILY",
+  "TRIHELM_UI_MODEL",
+  "TRIHELM_PROFILE_FILE",
 ];
+const DISABLEABLE_BACKENDS = ["cc", "dsh", "zcode"];
+const BACKEND_ENV_PREFIX = { cc: "CC", dsh: "DSH", zcode: "ZCODE" };
 
 function parseConcurrency(value, flag) {
   try {
@@ -56,6 +68,26 @@ function parseConcurrency(value, flag) {
   } catch (err) {
     throw new Error(`${flag} ${err.message}`);
   }
+}
+
+function parseBackends(value, flag) {
+  const parts = String(value ?? "")
+    .split(",")
+    .map((part) => part.trim().toLowerCase())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    throw new Error(
+      `${flag} requires a comma-separated list of backends (${DISABLEABLE_BACKENDS.join(", ")})`
+    );
+  }
+  for (const backend of parts) {
+    if (!DISABLEABLE_BACKENDS.includes(backend)) {
+      throw new Error(
+        `Unknown backend ${JSON.stringify(backend)} for ${flag}; valid backends: ${DISABLEABLE_BACKENDS.join(", ")}`
+      );
+    }
+  }
+  return parts;
 }
 
 function parseArgs(argv) {
@@ -73,6 +105,10 @@ function parseArgs(argv) {
     dshConcurrency: null,
     zcodeBin: null,
     zcodeConcurrency: null,
+    claudeBin: null,
+    ccConcurrency: null,
+    disable: [],
+    enable: [],
     nodeBin:
       findInPath(process.platform === "win32" ? ["node.exe", "node"] : ["node"]) ||
       process.execPath,
@@ -94,6 +130,13 @@ function parseArgs(argv) {
     } else if (a === "--zcode-bin" && argv[i + 1]) opts.zcodeBin = argv[++i];
     else if (a === "--zcode-concurrency" && argv[i + 1]) {
       opts.zcodeConcurrency = parseConcurrency(argv[++i], "--zcode-concurrency");
+    } else if (a === "--claude-bin" && argv[i + 1]) opts.claudeBin = argv[++i];
+    else if (a === "--cc-concurrency" && argv[i + 1]) {
+      opts.ccConcurrency = parseConcurrency(argv[++i], "--cc-concurrency");
+    } else if (a === "--disable" && argv[i + 1]) {
+      opts.disable.push(...parseBackends(argv[++i], "--disable"));
+    } else if (a === "--enable" && argv[i + 1]) {
+      opts.enable.push(...parseBackends(argv[++i], "--enable"));
     }
     else if (a === "--node-bin" && argv[i + 1]) opts.nodeBin = argv[++i];
     else if (a === "-h" || a === "--help") {
@@ -103,6 +146,17 @@ function parseArgs(argv) {
       throw new Error(`Unknown argument: ${a} (use --help for usage)`);
     }
   }
+  const disableSet = new Set(opts.disable);
+  const enableSet = new Set(opts.enable);
+  for (const backend of disableSet) {
+    if (enableSet.has(backend)) {
+      throw new Error(
+        `Conflicting flags: backend "${backend}" cannot be both disabled (--disable) and enabled (--enable).`
+      );
+    }
+  }
+  opts.disable = Array.from(disableSet);
+  opts.enable = Array.from(enableSet);
   return opts;
 }
 
@@ -124,6 +178,10 @@ Options:
   --dsh-concurrency <1-6>  Override DSH_MAX_CONCURRENCY (default: 3)
   --zcode-bin <path>       Explicit path to local ZCode CLI/app-server binary (e.g. zcode.cjs)
   --zcode-concurrency <1-6> Override ZCODE_MAX_CONCURRENCY (default: 3)
+  --claude-bin <path>      Explicit path to local Claude Code CLI binary
+  --cc-concurrency <1-6>   Override CC_MAX_CONCURRENCY (default: 3)
+  --disable <backends>     Comma-separated backends to soft-disable: cc, dsh, zcode (repeatable)
+  --enable <backends>      Comma-separated backends to re-enable: cc, dsh, zcode (repeatable)
   --node-bin <path>        Override Node.js executable path written into mcp_config.json
   -h, --help               Show this help message
 `);
@@ -214,7 +272,7 @@ function install(opts) {
   const resolvedCodex = opts.codexBin || resolveCodexBin();
   const resolvedDsh = opts.dshBin || resolveDshBin();
   const resolvedZcode = opts.zcodeBin || resolveZcodeBin();
-  const resolvedClaude = resolveClaudeBin();
+  const resolvedClaude = opts.claudeBin || resolveClaudeBin();
   const codexFound = isFile(resolvedCodex);
   const dshFound = isFile(resolvedDsh);
   const zcodeFound = isFile(resolvedZcode);
@@ -244,13 +302,27 @@ function install(opts) {
     if (dshFound || opts.dshBin) block.DSH_BIN = resolvedDsh;
     if (opts.dshConcurrency) block.DSH_MAX_CONCURRENCY = String(opts.dshConcurrency);
     if (zcodeFound || opts.zcodeBin) block.ZCODE_BIN = resolvedZcode;
-    if (claudeFound) block.CLAUDE_BIN = resolvedClaude;
+    if (claudeFound || opts.claudeBin) block.CLAUDE_BIN = resolvedClaude;
+    if (opts.ccConcurrency) block.CC_MAX_CONCURRENCY = String(opts.ccConcurrency);
     if (zcodeBuiltinFound) {
       block.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = resolvedZcodeBuiltin;
     }
     if (opts.zcodeConcurrency) block.ZCODE_MAX_CONCURRENCY = String(opts.zcodeConcurrency);
+    for (const backend of opts.disable) {
+      const prefix = BACKEND_ENV_PREFIX[backend];
+      block[`${prefix}_DISABLED`] = "1";
+    }
+    // --enable must clear both the canonical and legacy alias disable keys,
+    // whether they came from the existing MCP entry or the parent process env.
+    const excludedKeys = new Set();
+    for (const backend of opts.enable) {
+      const prefix = BACKEND_ENV_PREFIX[backend];
+      excludedKeys.add(`${prefix}_DISABLED`);
+      excludedKeys.add(`TRIHELM_DISABLE_${prefix}`);
+    }
     for (const key of PRESERVED_ENV_KEYS) {
       if (Object.prototype.hasOwnProperty.call(block, key)) continue;
+      if (excludedKeys.has(key)) continue;
       const parentValue = process.env[key];
       if (typeof parentValue === "string" && parentValue.trim() !== "") {
         block[key] = parentValue;
@@ -283,6 +355,14 @@ function install(opts) {
   console.log(`  DSH CLI     : ${dshFound ? `FOUND (${resolvedDsh})` : `not found (${resolvedDsh}) — optional, install DeepSeek Harness for pooled DSH`}`);
   console.log(`  ZCode CLI   : ${zcodeFound ? `FOUND (${resolvedZcode})` : `not found (${resolvedZcode}) — optional, install ZCode for pooled app-server`}`);
   console.log(`  Claude CLI  : ${claudeFound ? `FOUND (${resolvedClaude})` : `not found (${resolvedClaude}) — optional, install Claude Code for pooled cc_run`}`);
+  const profilePath = path.join(opts.dataDir, "profile.json");
+  console.log(
+    `  Profile file: ${
+      fs.existsSync(profilePath)
+        ? `FOUND (preserved) (${profilePath})`
+        : `not created yet (auto-detected on first run) (${profilePath})`
+    }`
+  );
   if (zcodeBuiltinFound) {
     console.log(`  ZCode cfg   : FOUND (${resolvedZcodeBuiltin})`);
   }
@@ -335,7 +415,7 @@ function install(opts) {
   console.log(`[3/3] Registered "${PLUGIN_ID}" in ${opts.mcpConfig}`);
 
   console.log(`\nDone! Next steps:`);
-  console.log(`  1. Restart Antigravity (or reload MCP servers) to activate Trihelm v1.9.0.`);
+  console.log(`  1. Restart Antigravity (or reload MCP servers) to activate Trihelm v1.10.0.`);
   console.log(`  2. Verify inside Antigravity by asking: "检查编排器状态" (runs orchestrator_status).`);
   if (!codexFound) {
     console.log(`  - Optional: install Codex CLI and sign in to enable GPT-6.2 Sol / GPT-6.3 Astra & ChatGPT image_gen.`);

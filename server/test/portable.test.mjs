@@ -360,9 +360,9 @@ test("shipped runtime manifests and entrypoints report version 1.10.0", () => {
   assert.equal(pkg.version, "1.10.0");
 
   const indexSource = fs.readFileSync(path.join(REPO_ROOT, "server", "index.mjs"), "utf8");
-  assert.match(indexSource, /const SERVER_VERSION = "1\.(?:9|10)\.0";/);
+  assert.match(indexSource, /const SERVER_VERSION = "1\.10\.0";/);
   const installSource = fs.readFileSync(INSTALL_SCRIPT, "utf8");
-  assert.match(installSource, /Trihelm v1\.(?:9|10)\.0/);
+  assert.match(installSource, /Trihelm v1\.10\.0/);
 });
 
 test("shipped rules and skill are universal and profile-driven without personal model lock-ins", () => {

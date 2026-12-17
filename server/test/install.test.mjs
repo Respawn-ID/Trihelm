@@ -280,3 +280,289 @@ test("install.mjs preserves user disable/cost/routing env flags across dry-run a
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+test("install.mjs wires --claude-bin, --cc-concurrency, --disable/--enable and preserves profile env", () => {
+  const sandbox = makeTempDir("trihelm-v110-install-flags-");
+  try {
+    const pluginDir = path.join(sandbox, "plugins", "codex-dsh-orchestrator");
+    const mcpConfig = path.join(sandbox, "mcp_config.json");
+    const dataDir = path.join(sandbox, "plugin_data");
+    const fakeCodex = path.join(sandbox, "fake-codex");
+    const fakeClaude = path.join(sandbox, "bin", "claude");
+    fs.mkdirSync(path.dirname(fakeClaude), { recursive: true });
+    fs.writeFileSync(fakeCodex, "#!/bin/sh\n", { mode: 0o755 });
+    fs.writeFileSync(fakeClaude, "#!/bin/sh\n", { mode: 0o755 });
+
+    fs.writeFileSync(
+      mcpConfig,
+      JSON.stringify(
+        {
+          mcpServers: {
+            "existing-server": { command: "echo", args: ["hi"] },
+            "codex-dsh-orchestrator": {
+              command: "node",
+              args: ["old/index.mjs"],
+              env: {
+                DSH_DISABLED: "1",
+                TRIHELM_DISABLE_DSH: "1",
+                ZCODE_DISABLED: "1",
+                CODEX_DAILY_MODEL: "gpt-daily-env",
+                CODEX_HEAVY_MODEL: "gpt-heavy-env",
+                CODEX_IMAGE_MODEL: "gpt-image-env",
+                CODEX_DAILY_EFFORT: "low",
+                CODEX_HEAVY_EFFORT: "xhigh",
+                TRIHELM_IMAGE_GEN: "codex",
+                TRIHELM_PRIMARY_POOL: "cc",
+                CC_MODEL_FAMILY: "claude",
+                TRIHELM_UI_MODEL: "ui-env-model",
+                TRIHELM_PROFILE_FILE: "/tmp/trihelm-custom-profile.json",
+              },
+            },
+          },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const cleanEnv = { ...process.env };
+    for (const key of [
+      "DSH_DISABLED",
+      "TRIHELM_DISABLE_DSH",
+      "ZCODE_DISABLED",
+      "TRIHELM_DISABLE_ZCODE",
+      "CC_DISABLED",
+      "TRIHELM_DISABLE_CC",
+      "CODEX_DAILY_MODEL",
+      "CODEX_HEAVY_MODEL",
+      "CODEX_IMAGE_MODEL",
+      "CODEX_DAILY_EFFORT",
+      "CODEX_HEAVY_EFFORT",
+      "TRIHELM_IMAGE_GEN",
+      "TRIHELM_PRIMARY_POOL",
+      "CC_MODEL_FAMILY",
+      "TRIHELM_UI_MODEL",
+      "TRIHELM_PROFILE_FILE",
+      "CC_MAX_CONCURRENCY",
+      "CLAUDE_BIN",
+    ]) {
+      delete cleanEnv[key];
+    }
+
+    const out1 = execFileSync(
+      process.execPath,
+      [
+        INSTALL_SCRIPT,
+        "--skip-npm",
+        "--plugin-dir",
+        pluginDir,
+        "--mcp-config",
+        mcpConfig,
+        "--data-dir",
+        dataDir,
+        "--codex-bin",
+        fakeCodex,
+        "--claude-bin",
+        fakeClaude,
+        "--cc-concurrency",
+        "4",
+        "--disable",
+        "dsh,zcode",
+      ],
+      { encoding: "utf8", env: cleanEnv }
+    );
+    assert.match(out1, /Claude CLI\s+:\s+FOUND/);
+    assert.match(out1, /Trihelm v1\.10\.0/);
+
+    const merged = JSON.parse(fs.readFileSync(mcpConfig, "utf8"));
+    assert.deepEqual(merged.mcpServers["existing-server"], { command: "echo", args: ["hi"] });
+    const env = merged.mcpServers["codex-dsh-orchestrator"].env;
+    assert.equal(env.CLAUDE_BIN, fakeClaude);
+    assert.ok(env.PATH.split(path.delimiter).includes(path.dirname(fakeClaude)));
+    assert.equal(env.CC_MAX_CONCURRENCY, "4");
+    assert.equal(env.DSH_DISABLED, "1");
+    assert.equal(env.ZCODE_DISABLED, "1");
+    assert.equal(env.CODEX_DAILY_MODEL, "gpt-daily-env");
+    assert.equal(env.CODEX_HEAVY_MODEL, "gpt-heavy-env");
+    assert.equal(env.CODEX_IMAGE_MODEL, "gpt-image-env");
+    assert.equal(env.CODEX_DAILY_EFFORT, "low");
+    assert.equal(env.CODEX_HEAVY_EFFORT, "xhigh");
+    assert.equal(env.TRIHELM_IMAGE_GEN, "codex");
+    assert.equal(env.TRIHELM_PRIMARY_POOL, "cc");
+    assert.equal(env.CC_MODEL_FAMILY, "claude");
+    assert.equal(env.TRIHELM_UI_MODEL, "ui-env-model");
+    assert.equal(env.TRIHELM_PROFILE_FILE, "/tmp/trihelm-custom-profile.json");
+
+    // --enable dsh clears both DSH_DISABLED and TRIHELM_DISABLE_DSH from the
+    // existing entry AND from the parent env; ZCODE stays disabled and other
+    // preserved profile env keys survive.
+    execFileSync(
+      process.execPath,
+      [
+        INSTALL_SCRIPT,
+        "--skip-npm",
+        "--plugin-dir",
+        pluginDir,
+        "--mcp-config",
+        mcpConfig,
+        "--data-dir",
+        dataDir,
+        "--codex-bin",
+        fakeCodex,
+        "--enable",
+        "dsh",
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          ...cleanEnv,
+          DSH_DISABLED: "1",
+          TRIHELM_DISABLE_DSH: "1",
+        },
+      }
+    );
+    const enabled = JSON.parse(fs.readFileSync(mcpConfig, "utf8"));
+    const enabledEnv = enabled.mcpServers["codex-dsh-orchestrator"].env;
+    assert.equal(enabledEnv.DSH_DISABLED, undefined);
+    assert.equal(enabledEnv.TRIHELM_DISABLE_DSH, undefined);
+    assert.equal(enabledEnv.ZCODE_DISABLED, "1");
+    assert.equal(enabledEnv.CC_MAX_CONCURRENCY, "4");
+    assert.equal(enabledEnv.CODEX_DAILY_MODEL, "gpt-daily-env");
+    assert.equal(enabledEnv.TRIHELM_UI_MODEL, "ui-env-model");
+    assert.equal(enabledEnv.TRIHELM_PROFILE_FILE, "/tmp/trihelm-custom-profile.json");
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("install.mjs validates --disable/--enable backends and --cc-concurrency", () => {
+  const sandbox = makeTempDir("trihelm-v110-install-validate-");
+  try {
+    const baseArgs = [
+      INSTALL_SCRIPT,
+      "--dry-run",
+      "--skip-npm",
+      "--plugin-dir",
+      path.join(sandbox, "plugin"),
+      "--mcp-config",
+      path.join(sandbox, "mcp.json"),
+      "--data-dir",
+      path.join(sandbox, "data"),
+    ];
+
+    for (const badArgs of [
+      ["--disable", "bogus"],
+      ["--disable", "codex"],
+      ["--disable", "cc,bogus"],
+      ["--enable", "bogus"],
+      ["--enable", "dsh,bogus"],
+      ["--enable", "codex"],
+    ]) {
+      const res = spawnSync(process.execPath, [...baseArgs, ...badArgs], { encoding: "utf8" });
+      assert.notEqual(res.status, 0, `${badArgs.join(" ")} must fail`);
+      assert.match(res.stderr, /Unknown backend/);
+    }
+
+    for (const conflictArgs of [
+      ["--disable", "cc", "--enable", "cc"],
+      ["--disable", "dsh,zcode", "--enable", "zcode"],
+      ["--enable", "dsh", "--disable", "dsh"],
+    ]) {
+      const res = spawnSync(process.execPath, [...baseArgs, ...conflictArgs], {
+        encoding: "utf8",
+      });
+      assert.notEqual(res.status, 0, `${conflictArgs.join(" ")} must fail`);
+      assert.match(res.stderr, /Conflicting flags/);
+    }
+
+    for (const value of ["garbage", "0", "7", "2.5"]) {
+      const res = spawnSync(process.execPath, [...baseArgs, "--cc-concurrency", value], {
+        encoding: "utf8",
+      });
+      assert.notEqual(res.status, 0, `--cc-concurrency ${value} must fail`);
+      assert.match(res.stderr, /--cc-concurrency must be an integer from 1 to 6/);
+    }
+    for (const value of ["1", "6"]) {
+      const res = spawnSync(process.execPath, [...baseArgs, "--cc-concurrency", value], {
+        encoding: "utf8",
+      });
+      assert.equal(res.status, 0, `valid --cc-concurrency ${value} must be accepted`);
+      assert.match(res.stdout, new RegExp(`CC_MAX_CONCURRENCY": "${value}"`));
+    }
+
+    // Repeated --disable flags accumulate and reject repeated --enable overlap.
+    const repeatOut = execFileSync(
+      process.execPath,
+      [...baseArgs, "--disable", "cc", "--disable", "dsh,zcode"],
+      { encoding: "utf8" }
+    );
+    assert.match(repeatOut, /"CC_DISABLED": "1"/);
+    assert.match(repeatOut, /"DSH_DISABLED": "1"/);
+    assert.match(repeatOut, /"ZCODE_DISABLED": "1"/);
+
+    const repeatConflict = spawnSync(
+      process.execPath,
+      [...baseArgs, "--disable", "cc", "--enable", "dsh", "--enable", "cc"],
+      { encoding: "utf8" }
+    );
+    assert.notEqual(repeatConflict.status, 0);
+    assert.match(repeatConflict.stderr, /Conflicting flags/);
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("install.mjs reports profile.json state and never overwrites an existing profile", () => {
+  const sandbox = makeTempDir("trihelm-v110-install-profile-");
+  try {
+    const pluginDir = path.join(sandbox, "plugins", "codex-dsh-orchestrator");
+    const mcpConfig = path.join(sandbox, "mcp_config.json");
+    const dataDir = path.join(sandbox, "plugin_data");
+    const profilePath = path.join(dataDir, "profile.json");
+    const baseArgs = [
+      INSTALL_SCRIPT,
+      "--skip-npm",
+      "--plugin-dir",
+      pluginDir,
+      "--mcp-config",
+      mcpConfig,
+      "--data-dir",
+      dataDir,
+    ];
+
+    const freshOut = execFileSync(process.execPath, baseArgs, { encoding: "utf8" });
+    assert.match(
+      freshOut,
+      /Profile file:\s+not created yet \(auto-detected on first run\)/
+    );
+    assert.equal(fs.existsSync(profilePath), false, "installer must not create profile.json");
+
+    fs.mkdirSync(dataDir, { recursive: true });
+    const originalProfile = JSON.stringify(
+      {
+        codex: { dailyModel: "user-owned-daily-model" },
+        controller: { notes: ["keep me"] },
+        customField: { preserved: true },
+      },
+      null,
+      2
+    );
+    fs.writeFileSync(profilePath, originalProfile, "utf8");
+
+    const preservedOut = execFileSync(process.execPath, [...baseArgs, "--dry-run"], {
+      encoding: "utf8",
+    });
+    assert.match(preservedOut, /Profile file:\s+FOUND \(preserved\)/);
+
+    const reinstallOut = execFileSync(process.execPath, baseArgs, { encoding: "utf8" });
+    assert.match(reinstallOut, /Profile file:\s+FOUND \(preserved\)/);
+    assert.equal(
+      fs.readFileSync(profilePath, "utf8"),
+      originalProfile,
+      "existing profile.json must be preserved byte-for-byte"
+    );
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

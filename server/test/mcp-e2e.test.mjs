@@ -2300,13 +2300,8 @@ test("MCP stdio E2E: cc_run runs verdict/read-only/write turns, records real tok
 
     const listed = await call("tools/list", {});
     const tools = assertToolList(listed, ["cc_run", "cc_close", "orchestrator_status"]);
-    assert.deepEqual(tools.cc_run.inputSchema.properties.reasoningEffort.enum, [
-      "low",
-      "medium",
-      "high",
-      "xhigh",
-      "max",
-    ]);
+    assert.equal(tools.cc_run.inputSchema.properties.reasoningEffort.type, "string");
+    assert.equal(tools.cc_run.inputSchema.properties.reasoningEffort.enum, undefined);
     assert.match(
       tools.cc_run.inputSchema.properties.async.description,
       /Defaults to true for write turns/
@@ -3668,5 +3663,274 @@ test("MCP E2E: codex write-mode sandboxes default to async, return a job handle,
   } finally {
     await server.close();
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const PROFILE_ENV_KEYS = [
+  "CODEX_DAILY_MODEL",
+  "CODEX_HEAVY_MODEL",
+  "CODEX_IMAGE_MODEL",
+  "CODEX_DAILY_EFFORT",
+  "CODEX_HEAVY_EFFORT",
+  "TRIHELM_IMAGE_GEN",
+  "TRIHELM_PRIMARY_POOL",
+  "CC_MODEL_FAMILY",
+  "TRIHELM_UI_MODEL",
+  "TRIHELM_PROFILE_FILE",
+];
+
+function cleanProfileEnv(extra = {}) {
+  const env = {};
+  for (const key of PROFILE_ENV_KEYS) env[key] = "";
+  return { ...env, ...extra };
+}
+
+test("MCP E2E: orchestrator_status reports v1.10.0 profile and hot-reloads profile.json live", async () => {
+  const tmpDir = makeTempDir("trihelm-v110-profile-status-");
+  const absent = path.join(tmpDir, "absent-backend");
+  const profilePath = path.join(tmpDir, "profile.json");
+  const server = startMcpServer({
+    ...baseEnv(tmpDir, {
+      dshBin: absent,
+      zcodeBin: absent,
+      codexBin: absent,
+      claudeBin: absent,
+    }),
+    ...cleanProfileEnv({ TRIHELM_PROFILE_FILE: profilePath }),
+  });
+
+  try {
+    const init = await server.call("initialize", { protocolVersion: "2025-03-26" });
+    assert.equal(init.result.serverInfo.version, "1.10.0");
+
+    const first = readPayload(
+      await server.call("tools/call", { name: "orchestrator_status", arguments: {} })
+    );
+    assert.equal(first.version, "1.10.0");
+    assert.ok(first.profile, "orchestrator_status must expose profile");
+    assert.equal(first.profile.profilePath, profilePath);
+    assert.equal(first.profile.exists, false);
+    assert.equal(typeof first.profile.detected, "object");
+    assert.equal(typeof first.profile.effective, "object");
+    assert.deepEqual(first.profile.availableBackends, []);
+    assert.deepEqual(first.profile.activeCodingPools, []);
+    assert.equal(first.profile.effective.codex.dailyEffort, "medium");
+    assert.equal(first.profile.effective.codex.heavyEffort, "high");
+
+    // Write profile.json while the MCP server is already running.
+    fs.writeFileSync(
+      profilePath,
+      JSON.stringify(
+        {
+          primaryCodingPool: "cc",
+          codex: {
+            dailyModel: "gpt-daily-live",
+            heavyModel: "gpt-heavy-live",
+            imageModel: "gpt-image-live",
+          },
+          pools: { cc: { family: "custom-cc-family" } },
+          controller: {
+            uiModel: "ui-live-model",
+            notes: ["reply in Chinese", "prefer minimal diffs"],
+          },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const second = readPayload(
+      await server.call("tools/call", { name: "orchestrator_status", arguments: {} })
+    );
+    assert.equal(second.profile.exists, true);
+    assert.equal(second.profile.parseError, null);
+    assert.equal(second.profile.effective.primaryCodingPool, "cc");
+    assert.equal(second.profile.effective.codex.dailyModel, "gpt-daily-live");
+    assert.equal(second.profile.effective.codex.heavyModel, "gpt-heavy-live");
+    assert.equal(second.profile.effective.codex.imageModel, "gpt-image-live");
+    assert.equal(second.profile.effective.controller.uiModel, "ui-live-model");
+    assert.deepEqual(second.profile.effective.controller.notes, [
+      "reply in Chinese",
+      "prefer minimal diffs",
+    ]);
+    assert.equal(second.profile.effective.pools.cc.family, "custom-cc-family");
+    assert.deepEqual(second.profile.availableBackends, []);
+    assert.deepEqual(second.profile.activeCodingPools, []);
+
+    // A second edit must also be picked up on the very next tool call.
+    fs.writeFileSync(
+      profilePath,
+      JSON.stringify(
+        {
+          codex: { dailyModel: "gpt-daily-second-edit" },
+          controller: { uiModel: null, notes: ["updated live"] },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    const third = readPayload(
+      await server.call("tools/call", { name: "orchestrator_status", arguments: {} })
+    );
+    assert.equal(third.profile.effective.codex.dailyModel, "gpt-daily-second-edit");
+    assert.equal(third.profile.effective.controller.uiModel, null);
+    assert.deepEqual(third.profile.effective.controller.notes, ["updated live"]);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP E2E: reasoningEffort schemas are freeform strings and blank values fail fast", async () => {
+  const tmpDir = makeTempDir("trihelm-v110-effort-");
+  const absent = path.join(tmpDir, "absent-backend");
+  const profilePath = path.join(tmpDir, "profile.json");
+  const server = startMcpServer({
+    ...baseEnv(tmpDir, {
+      dshBin: absent,
+      zcodeBin: absent,
+      codexBin: absent,
+      claudeBin: absent,
+    }),
+    ...cleanProfileEnv({ TRIHELM_PROFILE_FILE: profilePath }),
+  });
+
+  try {
+    await server.call("initialize", { protocolVersion: "2025-03-26" });
+    const listed = await server.call("tools/list", {});
+    const tools = assertToolList(listed, [
+      "codex_run",
+      "codex_review",
+      "dsh_run",
+      "zcode_run",
+      "cc_run",
+    ]);
+    for (const toolName of ["codex_run", "codex_review", "dsh_run", "zcode_run", "cc_run"]) {
+      const effort = tools[toolName].inputSchema.properties.reasoningEffort;
+      assert.equal(effort.type, "string", `${toolName} reasoningEffort must be a string`);
+      assert.equal(effort.enum, undefined, `${toolName} reasoningEffort must not have a rigid enum`);
+      assert.match(effort.description, /freeform/i);
+    }
+    assert.match(tools.codex_run.inputSchema.properties.reasoningEffort.description, /persistent/);
+    assert.match(
+      tools.codex_review.inputSchema.properties.reasoningEffort.description,
+      /persistent/
+    );
+    assert.match(tools.codex_run.inputSchema.properties.model.description, /daily/);
+    assert.match(tools.codex_run.inputSchema.properties.model.description, /heavy/);
+    assert.match(tools.codex_run.inputSchema.properties.model.description, /image/);
+    assert.match(tools.codex_review.inputSchema.properties.model.description, /daily/);
+
+    const invalidCalls = [
+      { name: "codex_run", arguments: { prompt: "x", cwd: tmpDir, reasoningEffort: "   " } },
+      { name: "codex_run", arguments: { prompt: "x", cwd: tmpDir, reasoningEffort: 42 } },
+      { name: "codex_review", arguments: { cwd: tmpDir, reasoningEffort: "" } },
+      { name: "dsh_run", arguments: { prompt: "x", cwd: tmpDir, reasoningEffort: "  " } },
+      { name: "zcode_run", arguments: { prompt: "x", cwd: tmpDir, reasoningEffort: "\t" } },
+      { name: "cc_run", arguments: { prompt: "x", cwd: tmpDir, reasoningEffort: "   " } },
+    ];
+    for (const call of invalidCalls) {
+      const res = await server.call("tools/call", call);
+      expectMcpError(res, /Invalid reasoningEffort/);
+    }
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP E2E: codex_review resolves daily/heavy/image aliases from live profile.json", async () => {
+  const tmpDir = makeTempDir("trihelm-v110-codex-alias-");
+  const repoDir = path.join(tmpDir, "repo");
+  initRepo(repoDir);
+  const absent = path.join(tmpDir, "absent-backend");
+  const profilePath = path.join(tmpDir, "profile.json");
+  const mockCodex = writeMockCodex(tmpDir);
+  const metricsFile = path.join(tmpDir, "metrics.json");
+  const server = startMcpServer({
+    ...baseEnv(tmpDir, {
+      dshBin: absent,
+      zcodeBin: absent,
+      codexBin: mockCodex,
+      claudeBin: absent,
+    }),
+    ...cleanProfileEnv({ TRIHELM_PROFILE_FILE: profilePath }),
+  });
+
+  const review = async (args) =>
+    readPayload(
+      await server.call("tools/call", {
+        name: "codex_review",
+        arguments: { cwd: repoDir, timeoutMs: 20_000, ...args },
+      })
+    );
+
+  try {
+    await server.call("initialize", { protocolVersion: "2025-03-26" });
+    fs.writeFileSync(
+      profilePath,
+      JSON.stringify(
+        {
+          codex: {
+            dailyModel: "daily-slug-live",
+            heavyModel: "heavy-slug-live",
+            imageModel: "image-slug-live",
+          },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const daily = await review({ model: "daily", taskId: "alias-daily" });
+    assert.equal(daily.backend, "codex-review");
+    assert.equal(daily.model, "daily-slug-live");
+    assert.ok(daily.args.includes('model="daily-slug-live"'));
+    assert.ok(!daily.args.includes('model="daily"'));
+
+    const heavy = await review({ model: "heavy", taskId: "alias-heavy" });
+    assert.equal(heavy.model, "heavy-slug-live");
+    assert.ok(heavy.args.includes('model="heavy-slug-live"'));
+
+    const image = await review({ model: "image", taskId: "alias-image" });
+    assert.equal(image.model, "image-slug-live");
+    assert.ok(image.args.includes('model="image-slug-live"'));
+
+    // Omitted model inherits the configured daily model; explicit slugs pass through.
+    const omitted = await review({ taskId: "alias-default" });
+    assert.equal(omitted.model, "daily-slug-live");
+    const explicit = await review({ model: "gpt-custom-slug", taskId: "alias-explicit" });
+    assert.equal(explicit.model, "gpt-custom-slug");
+    assert.ok(explicit.args.includes('model="gpt-custom-slug"'));
+
+    // Hot-reload: rewrite profile.json and resolve the alias again without restart.
+    fs.writeFileSync(
+      profilePath,
+      JSON.stringify({ codex: { dailyModel: "daily-slug-hot-reloaded" } }, null, 2),
+      "utf8"
+    );
+    const reloaded = await review({ model: "daily", taskId: "alias-reloaded" });
+    assert.equal(reloaded.model, "daily-slug-hot-reloaded");
+    assert.ok(reloaded.args.includes('model="daily-slug-hot-reloaded"'));
+
+    // Telemetry records the resolved concrete model slug, never the raw alias.
+    const metrics = readMetrics(metricsFile);
+    assert.ok(
+      metrics.tasks["alias-daily"].modelsUsed.includes("codex:daily-slug-live"),
+      "telemetry must record resolved daily model slug"
+    );
+    assert.ok(
+      !metrics.tasks["alias-daily"].modelsUsed.includes("codex:daily"),
+      "telemetry must not record the raw alias"
+    );
+    assert.ok(metrics.tasks["alias-heavy"].modelsUsed.includes("codex:heavy-slug-live"));
+    assert.ok(metrics.tasks["alias-image"].modelsUsed.includes("codex:image-slug-live"));
+    assert.ok(metrics.tasks["alias-reloaded"].modelsUsed.includes("codex:daily-slug-hot-reloaded"));
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
