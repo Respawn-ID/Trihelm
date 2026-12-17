@@ -566,3 +566,144 @@ test("install.mjs reports profile.json state and never overwrites an existing pr
     fs.rmSync(sandbox, { recursive: true, force: true });
   }
 });
+
+test("install.mjs preserves explicit binary overrides across upgrades without repeating flags", () => {
+  const sandbox = makeTempDir("trihelm-v110-install-preserve-bins-");
+  try {
+    const pluginDir = path.join(sandbox, "plugins", "codex-dsh-orchestrator");
+    const mcpConfig = path.join(sandbox, "mcp_config.json");
+    const dataDir = path.join(sandbox, "plugin_data");
+    const fakeCodex = path.join(sandbox, "custom", "codex");
+    const fakeDsh = path.join(sandbox, "custom", "dsh");
+    const fakeZcode = path.join(sandbox, "custom", "zcode.cjs");
+    const fakeClaude = path.join(sandbox, "custom", "claude");
+    for (const file of [fakeCodex, fakeDsh, fakeZcode, fakeClaude]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, "#!/bin/sh\n", { mode: 0o755 });
+    }
+    const cleanEnv = { ...process.env };
+    for (const key of ["CLAUDE_BIN", "CODEX_BIN", "DSH_BIN", "ZCODE_BIN", "TRIHELM_PROFILE_FILE"]) {
+      delete cleanEnv[key];
+    }
+    const baseArgs = [
+      INSTALL_SCRIPT,
+      "--skip-npm",
+      "--plugin-dir",
+      pluginDir,
+      "--mcp-config",
+      mcpConfig,
+      "--data-dir",
+      dataDir,
+    ];
+
+    execFileSync(
+      process.execPath,
+      [
+        ...baseArgs,
+        "--codex-bin",
+        fakeCodex,
+        "--dsh-bin",
+        fakeDsh,
+        "--zcode-bin",
+        fakeZcode,
+        "--claude-bin",
+        fakeClaude,
+      ],
+      { encoding: "utf8", env: cleanEnv }
+    );
+    let env = JSON.parse(fs.readFileSync(mcpConfig, "utf8")).mcpServers[
+      "codex-dsh-orchestrator"
+    ].env;
+    assert.equal(env.CODEX_BIN, fakeCodex);
+    assert.equal(env.DSH_BIN, fakeDsh);
+    assert.equal(env.ZCODE_BIN, fakeZcode);
+    assert.equal(env.CLAUDE_BIN, fakeClaude);
+
+    // Upgrade without repeating binary flags (e.g. only toggling --disable dsh)
+    // must keep the previously saved explicit paths.
+    execFileSync(process.execPath, [...baseArgs, "--disable", "dsh"], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    env = JSON.parse(fs.readFileSync(mcpConfig, "utf8")).mcpServers["codex-dsh-orchestrator"].env;
+    assert.equal(env.CODEX_BIN, fakeCodex);
+    assert.equal(env.DSH_BIN, fakeDsh);
+    assert.equal(env.ZCODE_BIN, fakeZcode);
+    assert.equal(env.CLAUDE_BIN, fakeClaude);
+    assert.equal(env.DSH_DISABLED, "1");
+    assert.ok(env.PATH.split(path.delimiter).includes(path.dirname(fakeClaude)));
+    assert.ok(env.PATH.split(path.delimiter).includes(path.dirname(fakeCodex)));
+
+    // If a saved path disappears from disk, fall back to fresh auto-detection.
+    fs.rmSync(fakeClaude);
+    execFileSync(process.execPath, [...baseArgs, "--disable", "dsh"], {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    env = JSON.parse(fs.readFileSync(mcpConfig, "utf8")).mcpServers["codex-dsh-orchestrator"].env;
+    assert.notEqual(env.CLAUDE_BIN, fakeClaude);
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("install.mjs --dry-run displays the effective TRIHELM_PROFILE_FILE path from env and preserved config", () => {
+  const sandbox = makeTempDir("trihelm-v110-install-profile-path-");
+  try {
+    const pluginDir = path.join(sandbox, "plugin");
+    const mcpConfig = path.join(sandbox, "mcp.json");
+    const dataDir = path.join(sandbox, "data");
+    const envProfile = path.join(sandbox, "env-profile.json");
+    const savedProfile = path.join(sandbox, "saved-profile.json");
+    fs.writeFileSync(envProfile, JSON.stringify({ controller: { notes: ["env"] } }), "utf8");
+    fs.writeFileSync(savedProfile, JSON.stringify({ controller: { notes: ["saved"] } }), "utf8");
+    const cleanEnv = { ...process.env };
+    for (const key of ["TRIHELM_PROFILE_FILE", "CLAUDE_BIN", "CODEX_BIN", "DSH_BIN", "ZCODE_BIN"]) {
+      delete cleanEnv[key];
+    }
+    const baseArgs = [
+      INSTALL_SCRIPT,
+      "--dry-run",
+      "--skip-npm",
+      "--plugin-dir",
+      pluginDir,
+      "--mcp-config",
+      mcpConfig,
+      "--data-dir",
+      dataDir,
+    ];
+
+    const envOut = execFileSync(process.execPath, baseArgs, {
+      encoding: "utf8",
+      env: { ...cleanEnv, TRIHELM_PROFILE_FILE: envProfile },
+    });
+    assert.ok(envOut.includes(`Profile file: FOUND (preserved) (${envProfile})`));
+    assert.ok(!envOut.includes(path.join(dataDir, "profile.json")));
+
+    fs.writeFileSync(
+      mcpConfig,
+      JSON.stringify(
+        {
+          mcpServers: {
+            "codex-dsh-orchestrator": {
+              command: "node",
+              args: ["old/index.mjs"],
+              env: { TRIHELM_PROFILE_FILE: savedProfile },
+            },
+          },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    const savedOut = execFileSync(process.execPath, baseArgs, {
+      encoding: "utf8",
+      env: cleanEnv,
+    });
+    assert.ok(savedOut.includes(`Profile file: FOUND (preserved) (${savedProfile})`));
+    assert.ok(!savedOut.includes(path.join(dataDir, "profile.json")));
+  } finally {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  }
+});

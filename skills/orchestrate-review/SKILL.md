@@ -155,12 +155,23 @@ await cc_close({ sessionId });
 **Codex 角色别名派发示例**：
 
 ```js
-// 日常复查 / 轻量编码：解析 profile.effective.codex.dailyModel（null 时继承 ~/.codex/config.toml）
-await codex_review({ cwd, model: "daily", verdictMode: true, taskType: "review", prompt });
+// 日常结构化复查：用 codex_run + verdictMode 获取 JSON verdict（解析 profile.effective.codex.dailyModel；null 时继承 ~/.codex/config.toml）
+await codex_run({
+  cwd,
+  model: "daily",
+  reasoningEffort: "medium",
+  sandboxMode: "read-only",
+  verdictMode: true,
+  taskType: "review",
+  prompt,
+});
 // 生图：解析 imageModel -> dailyModel -> 默认
 await codex_run({ cwd, model: "image", reasoningEffort: "low", images: [refPath], prompt: "使用 $imagegen ..." });
 // 重型升级：解析 heavyModel -> dailyModel -> 默认
 await codex_run({ cwd, model: "heavy", reasoningEffort: "xhigh", sandboxMode: "read-only", async: true, prompt });
+
+// codex_review 是原生 CLI diff 复查（不支持结构化 verdictMode），仅支持 cwd / uncommitted / base / commit / model / reasoningEffort / prompt
+await codex_review({ cwd, model: "daily", reasoningEffort: "medium", uncommitted: true, prompt });
 ```
 
 ---

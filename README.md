@@ -123,12 +123,12 @@ To customize, edit the user-owned profile at **`profile.profilePath`** (`~/.gemi
   },
   "controller": {
     "uiModel": null,
-    "notes": ""
+    "notes": []
   },
   "pools": {
     "cc": { "family": "auto", "defaultEffort": "high" },
-    "dsh": { "family": "auto", "defaultEffort": "high" },
-    "zcode": { "family": "auto", "defaultEffort": "high" }
+    "dsh": { "family": "deepseek", "defaultEffort": "high" },
+    "zcode": { "family": "glm", "defaultEffort": "high" }
   }
 }
 ```

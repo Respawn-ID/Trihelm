@@ -121,12 +121,12 @@ Trihelm v1.10.0 在任何机器上零配置即可工作：自动从 `~/.claude/s
   },
   "controller": {
     "uiModel": null,
-    "notes": ""
+    "notes": []
   },
   "pools": {
     "cc": { "family": "auto", "defaultEffort": "high" },
-    "dsh": { "family": "auto", "defaultEffort": "high" },
-    "zcode": { "family": "auto", "defaultEffort": "high" }
+    "dsh": { "family": "deepseek", "defaultEffort": "high" },
+    "zcode": { "family": "glm", "defaultEffort": "high" }
   }
 }
 ```

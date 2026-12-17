@@ -269,10 +269,48 @@ function install(opts) {
       ? existingMcpDoc.mcpServers[PLUGIN_ID].env
       : {};
 
-  const resolvedCodex = opts.codexBin || resolveCodexBin();
-  const resolvedDsh = opts.dshBin || resolveDshBin();
-  const resolvedZcode = opts.zcodeBin || resolveZcodeBin();
-  const resolvedClaude = opts.claudeBin || resolveClaudeBin();
+  const hasAmbientBinEnv = (envKey) => {
+    const value = process.env[envKey];
+    return typeof value === "string" && value.trim() !== "";
+  };
+  const preservedBinFrom = (entryEnv, envKey) => {
+    const raw = entryEnv?.[envKey];
+    if (typeof raw !== "string") return null;
+    const trimmed = raw.trim();
+    return trimmed && isFile(trimmed) ? trimmed : null;
+  };
+  const resolveInstallerBin = ({ flagValue, envKey, entryEnv, fallback }) => {
+    if (flagValue) return flagValue;
+    if (hasAmbientBinEnv(envKey)) return fallback();
+    const preserved = preservedBinFrom(entryEnv, envKey);
+    if (preserved) return preserved;
+    return fallback();
+  };
+
+  const resolvedCodex = resolveInstallerBin({
+    flagValue: opts.codexBin,
+    envKey: "CODEX_BIN",
+    entryEnv: existingEntryEnv,
+    fallback: resolveCodexBin,
+  });
+  const resolvedDsh = resolveInstallerBin({
+    flagValue: opts.dshBin,
+    envKey: "DSH_BIN",
+    entryEnv: existingEntryEnv,
+    fallback: resolveDshBin,
+  });
+  const resolvedZcode = resolveInstallerBin({
+    flagValue: opts.zcodeBin,
+    envKey: "ZCODE_BIN",
+    entryEnv: existingEntryEnv,
+    fallback: resolveZcodeBin,
+  });
+  const resolvedClaude = resolveInstallerBin({
+    flagValue: opts.claudeBin,
+    envKey: "CLAUDE_BIN",
+    entryEnv: existingEntryEnv,
+    fallback: resolveClaudeBin,
+  });
   const codexFound = isFile(resolvedCodex);
   const dshFound = isFile(resolvedDsh);
   const zcodeFound = isFile(resolvedZcode);
@@ -286,23 +324,43 @@ function install(opts) {
 
   const serverEntry = path.join(opts.pluginDir, "server", "index.mjs");
   const buildEnvBlock = (entryEnv) => {
+    const effectiveCodexBin =
+      !opts.codexBin && !hasAmbientBinEnv("CODEX_BIN")
+        ? preservedBinFrom(entryEnv, "CODEX_BIN") || resolvedCodex
+        : resolvedCodex;
+    const effectiveDshBin =
+      !opts.dshBin && !hasAmbientBinEnv("DSH_BIN")
+        ? preservedBinFrom(entryEnv, "DSH_BIN") || resolvedDsh
+        : resolvedDsh;
+    const effectiveZcodeBin =
+      !opts.zcodeBin && !hasAmbientBinEnv("ZCODE_BIN")
+        ? preservedBinFrom(entryEnv, "ZCODE_BIN") || resolvedZcode
+        : resolvedZcode;
+    const effectiveClaudeBin =
+      !opts.claudeBin && !hasAmbientBinEnv("CLAUDE_BIN")
+        ? preservedBinFrom(entryEnv, "CLAUDE_BIN") || resolvedClaude
+        : resolvedClaude;
+    const effectiveCodexFound = isFile(effectiveCodexBin);
+    const effectiveDshFound = isFile(effectiveDshBin);
+    const effectiveZcodeFound = isFile(effectiveZcodeBin);
+    const effectiveClaudeFound = isFile(effectiveClaudeBin);
     const block = {
       PATH: buildRuntimePath({
         extraDirs: [
           path.dirname(opts.nodeBin),
-          codexFound ? path.dirname(resolvedCodex) : null,
-          dshFound ? path.dirname(resolvedDsh) : null,
-          zcodeFound ? path.dirname(resolvedZcode) : null,
-          claudeFound ? path.dirname(resolvedClaude) : null,
+          effectiveCodexFound ? path.dirname(effectiveCodexBin) : null,
+          effectiveDshFound ? path.dirname(effectiveDshBin) : null,
+          effectiveZcodeFound ? path.dirname(effectiveZcodeBin) : null,
+          effectiveClaudeFound ? path.dirname(effectiveClaudeBin) : null,
         ].filter(Boolean),
-        claudeBin: claudeFound ? resolvedClaude : null,
+        claudeBin: effectiveClaudeFound ? effectiveClaudeBin : null,
       }),
     };
-    if (codexFound || opts.codexBin) block.CODEX_BIN = resolvedCodex;
-    if (dshFound || opts.dshBin) block.DSH_BIN = resolvedDsh;
+    if (effectiveCodexFound || opts.codexBin) block.CODEX_BIN = effectiveCodexBin;
+    if (effectiveDshFound || opts.dshBin) block.DSH_BIN = effectiveDshBin;
     if (opts.dshConcurrency) block.DSH_MAX_CONCURRENCY = String(opts.dshConcurrency);
-    if (zcodeFound || opts.zcodeBin) block.ZCODE_BIN = resolvedZcode;
-    if (claudeFound || opts.claudeBin) block.CLAUDE_BIN = resolvedClaude;
+    if (effectiveZcodeFound || opts.zcodeBin) block.ZCODE_BIN = effectiveZcodeBin;
+    if (effectiveClaudeFound || opts.claudeBin) block.CLAUDE_BIN = effectiveClaudeBin;
     if (opts.ccConcurrency) block.CC_MAX_CONCURRENCY = String(opts.ccConcurrency);
     if (zcodeBuiltinFound) {
       block.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = resolvedZcodeBuiltin;
@@ -355,7 +413,7 @@ function install(opts) {
   console.log(`  DSH CLI     : ${dshFound ? `FOUND (${resolvedDsh})` : `not found (${resolvedDsh}) — optional, install DeepSeek Harness for pooled DSH`}`);
   console.log(`  ZCode CLI   : ${zcodeFound ? `FOUND (${resolvedZcode})` : `not found (${resolvedZcode}) — optional, install ZCode for pooled app-server`}`);
   console.log(`  Claude CLI  : ${claudeFound ? `FOUND (${resolvedClaude})` : `not found (${resolvedClaude}) — optional, install Claude Code for pooled cc_run`}`);
-  const profilePath = path.join(opts.dataDir, "profile.json");
+  const profilePath = envBlock.TRIHELM_PROFILE_FILE || path.join(opts.dataDir, "profile.json");
   console.log(
     `  Profile file: ${
       fs.existsSync(profilePath)

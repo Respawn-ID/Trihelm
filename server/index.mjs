@@ -271,21 +271,67 @@ function validateReasoningEffort(raw, toolLabel = "tool") {
   return raw.trim();
 }
 
+function normalizeReasoningEffortArgs(args, toolLabel = "tool") {
+  if (!args || typeof args !== "object") return args;
+  if (!Object.prototype.hasOwnProperty.call(args, "reasoningEffort")) return args;
+  const normalized = validateReasoningEffort(args.reasoningEffort, toolLabel);
+  const next = { ...args };
+  if (normalized === undefined) {
+    delete next.reasoningEffort;
+  } else {
+    next.reasoningEffort = normalized;
+  }
+  return next;
+}
+
+/**
+ * Resolve the concrete Codex model identity used for cooldown keys, job
+ * metadata, and telemetry. Unlike the CLI invocation, this falls back to the
+ * auto-detected ~/.codex/config.toml model so inherited defaults and explicit
+ * slugs share the exact same cooldown/telemetry key.
+ */
+function resolveCodexTelemetryModel(requestedModel, effectiveProfile) {
+  const codex =
+    (effectiveProfile && effectiveProfile.effective && effectiveProfile.effective.codex) ||
+    effectiveProfile?.codex ||
+    {};
+  if (requestedModel === undefined || requestedModel === null) {
+    return codex.resolvedDailyModel || null;
+  }
+  if (typeof requestedModel !== "string") return null;
+  const trimmed = requestedModel.trim();
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === "daily") return codex.resolvedDailyModel || null;
+  if (lower === "heavy") return codex.resolvedHeavyModel || codex.resolvedDailyModel || null;
+  if (lower === "image") return codex.resolvedImageModel || codex.resolvedDailyModel || null;
+  return trimmed;
+}
+
 /**
  * Resolve Codex role aliases ("daily" / "heavy" / "image" / omitted) against
  * the live profile before cooldown checks, job metadata, and telemetry, so
  * those always record the actual concrete model slug. When no model resolves,
  * `model` is omitted entirely so Codex CLI inherits ~/.codex/config.toml.
  */
-function resolveEffectiveCodexArgs(args) {
-  const resolvedModel = resolveCodexModelAlias(args?.model, getRuntimeProfile().effective);
-  const next = { ...(args || {}) };
+function resolveCodexArgsWithTelemetry(args) {
+  const effectiveProfile = getRuntimeProfile().effective;
+  const requestedModel = args?.model;
+  const resolvedModel = resolveCodexModelAlias(requestedModel, effectiveProfile);
+  const effectiveArgs = { ...(args || {}) };
   if (typeof resolvedModel === "string" && resolvedModel.trim()) {
-    next.model = resolvedModel.trim();
+    effectiveArgs.model = resolvedModel.trim();
   } else {
-    delete next.model;
+    delete effectiveArgs.model;
   }
-  return next;
+  const telemetryModel = resolveCodexTelemetryModel(requestedModel, effectiveProfile);
+  const telemetryArgs = { ...(args || {}) };
+  if (telemetryModel) telemetryArgs.model = telemetryModel;
+  else delete telemetryArgs.model;
+  return { effectiveArgs, telemetryArgs };
+}
+
+function resolveEffectiveCodexArgs(args) {
+  return resolveCodexArgsWithTelemetry(args).effectiveArgs;
 }
 
 function validateCodexArgs(args) {
@@ -293,20 +339,25 @@ function validateCodexArgs(args) {
     throw new Error("`prompt` (string) is required.");
   }
   validateTaskType(args.taskType);
-  validateReasoningEffort(args.reasoningEffort, "codex_run");
+  const reasoningEffort = validateReasoningEffort(args.reasoningEffort, "codex_run");
   const cwd = resolveCwd(args.cwd);
   resolveInputImages(args.images, cwd);
   const effectiveArgs = {
     ...args,
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     prompt: applyAcceptanceToPrompt(args.prompt, args.acceptance),
   };
-  return prepareVerdictArgs("codex", effectiveArgs);
+  return { ...prepareVerdictArgs("codex", effectiveArgs), reasoningEffort };
 }
 
 function validateCodexReviewArgs(args) {
   validateTaskType(args?.taskType);
-  validateReasoningEffort(args?.reasoningEffort, "codex_review");
+  const reasoningEffort = validateReasoningEffort(args?.reasoningEffort, "codex_review");
   resolveCwd(args?.cwd);
+  const effectiveArgs = { ...(args || {}) };
+  if (reasoningEffort !== undefined) effectiveArgs.reasoningEffort = reasoningEffort;
+  else delete effectiveArgs.reasoningEffort;
+  return effectiveArgs;
 }
 
 async function runCodex(args, { signal, onProgress, isAsync = false, deadlineAt = null } = {}) {
@@ -343,7 +394,9 @@ async function runCodex(args, { signal, onProgress, isAsync = false, deadlineAt 
     skipGitRepoCheck: args.skipGitRepoCheck ?? true,
   };
   if (args.model) threadOptions.model = String(args.model);
-  if (args.reasoningEffort) threadOptions.modelReasoningEffort = String(args.reasoningEffort);
+  if (verdictPrep.reasoningEffort) {
+    threadOptions.modelReasoningEffort = String(verdictPrep.reasoningEffort);
+  }
   if (Array.isArray(args.additionalDirectories) && args.additionalDirectories.length > 0) {
     threadOptions.additionalDirectories = args.additionalDirectories.map(String);
   }
@@ -378,7 +431,7 @@ async function runCodex(args, { signal, onProgress, isAsync = false, deadlineAt 
     stage: "starting",
     threadId: args.threadId ? String(args.threadId) : null,
     model: args.model ? String(args.model) : "default",
-    reasoningEffort: args.reasoningEffort ? String(args.reasoningEffort) : null,
+    reasoningEffort: verdictPrep.reasoningEffort ? String(verdictPrep.reasoningEffort) : null,
     verdictMode: verdictPrep.active,
     commandsRun: 0,
     filesChanged: 0,
@@ -766,13 +819,14 @@ function validateDshArgs(args) {
     throw new Error("`prompt` (string) is required.");
   }
   validateTaskType(args.taskType);
-  validateReasoningEffort(args.reasoningEffort, "dsh_run");
+  const reasoningEffort = validateReasoningEffort(args.reasoningEffort, "dsh_run");
   resolveCwd(args.cwd);
   const effectiveArgs = {
     ...args,
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     prompt: applyAcceptanceToPrompt(args.prompt, args.acceptance),
   };
-  return prepareVerdictArgs("dsh", effectiveArgs);
+  return { ...prepareVerdictArgs("dsh", effectiveArgs), reasoningEffort };
 }
 
 function isDshAvailable() {
@@ -819,13 +873,14 @@ function validateZcodeArgs(args) {
     throw new Error("`prompt` (string) is required.");
   }
   validateTaskType(args.taskType);
-  validateReasoningEffort(args.reasoningEffort, "zcode_run");
+  const reasoningEffort = validateReasoningEffort(args.reasoningEffort, "zcode_run");
   resolveCwd(args.cwd);
   const effectiveArgs = {
     ...args,
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     prompt: applyAcceptanceToPrompt(args.prompt, args.acceptance),
   };
-  return prepareVerdictArgs("zcode", effectiveArgs);
+  return { ...prepareVerdictArgs("zcode", effectiveArgs), reasoningEffort };
 }
 
 async function runZcode(args, hooks = {}) {
@@ -894,13 +949,14 @@ function validateCcArgs(args) {
     throw new Error("`prompt` (string) is required.");
   }
   validateTaskType(args.taskType);
-  validateReasoningEffort(args.reasoningEffort, "cc_run");
+  const reasoningEffort = validateReasoningEffort(args.reasoningEffort, "cc_run");
   resolveCwd(args.cwd);
   const effectiveArgs = {
     ...args,
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     prompt: applyAcceptanceToPrompt(args.prompt, args.acceptance),
   };
-  return prepareVerdictArgs("cc", effectiveArgs);
+  return { ...prepareVerdictArgs("cc", effectiveArgs), reasoningEffort };
 }
 
 async function runCcTurn(
@@ -951,7 +1007,9 @@ async function runCcTurn(
       cwd,
       sessionId: verdictPrep.active ? null : args.sessionId ? String(args.sessionId) : null,
       model: args.model ? String(args.model) : null,
-      reasoningEffort: args.reasoningEffort ? String(args.reasoningEffort) : null,
+      reasoningEffort: verdictPrep.reasoningEffort
+        ? String(verdictPrep.reasoningEffort)
+        : null,
       permissionPolicy,
       outputSchema:
         verdictPrep.outputSchema && typeof verdictPrep.outputSchema === "object"
@@ -1101,6 +1159,9 @@ async function runPooledBackend({
 
   const effectiveArgs = {
     ...args,
+    ...(verdictPrep.reasoningEffort !== undefined
+      ? { reasoningEffort: verdictPrep.reasoningEffort }
+      : {}),
     cwd,
     prompt: verdictPrep.prompt,
     permissionPolicy,
@@ -1217,7 +1278,6 @@ function buildDagCallArgs(node, ctx, backend, { verdictMode = false } = {}) {
     taskId,
     permissionPolicy,
     ...(node?.model ? { model: String(node.model) } : {}),
-    ...(node?.reasoningEffort ? { reasoningEffort: String(node.reasoningEffort) } : {}),
     ...(node?.taskType ? { taskType: node.taskType } : {}),
     ...(node?.acceptance ? { acceptance: String(node.acceptance) } : {}),
     ...(Array.isArray(node?.allowedPaths) ? { allowedPaths: [...node.allowedPaths] } : {}),
@@ -1228,6 +1288,14 @@ function buildDagCallArgs(node, ctx, backend, { verdictMode = false } = {}) {
       ? { timeoutMs: Math.floor(Number(node.timeoutMs)) }
       : {}),
   };
+  if (
+    node &&
+    Object.prototype.hasOwnProperty.call(node, "reasoningEffort") &&
+    node.reasoningEffort !== undefined &&
+    node.reasoningEffort !== null
+  ) {
+    callArgs.reasoningEffort = validateReasoningEffort(node.reasoningEffort, "dag");
+  }
   if (verdictMode) callArgs.verdictMode = true;
   if (backend === "codex") {
     callArgs.sandboxMode = verdictMode
@@ -1235,9 +1303,10 @@ function buildDagCallArgs(node, ctx, backend, { verdictMode = false } = {}) {
       : permissionPolicy === "allow_all"
         ? "workspace-write"
         : "read-only";
-    return resolveEffectiveCodexArgs(callArgs);
+    const resolved = resolveCodexArgsWithTelemetry(callArgs);
+    return { callArgs: resolved.effectiveArgs, telemetryArgs: resolved.telemetryArgs };
   }
-  return callArgs;
+  return { callArgs, telemetryArgs: callArgs };
 }
 
 function validateDagCallArgs(backend, callArgs) {
@@ -1248,10 +1317,15 @@ function validateDagCallArgs(backend, callArgs) {
   else throw new Error(`Unsupported DAG backend: ${backend}`);
 }
 
-async function runDagBackend({ backend, callArgs, ctx, toolName }) {
+async function runDagBackend({ backend, callArgs, ctx, toolName, telemetryArgs = null }) {
   const startedAt = Date.now();
   const effectiveCallArgs =
     backend === "codex" ? resolveEffectiveCodexArgs(callArgs) : callArgs;
+  const telemetryCallArgs =
+    telemetryArgs ||
+    (backend === "codex"
+      ? resolveCodexArgsWithTelemetry(callArgs).telemetryArgs
+      : effectiveCallArgs);
   // Per-attempt admission deadline: a node that expires while waiting for a
   // pool slot must fail without ever launching its backend prompt, and the
   // same budget bounds cold DSH startup. `timeoutMs` is the node's own budget
@@ -1298,7 +1372,7 @@ async function runDagBackend({ backend, callArgs, ctx, toolName }) {
       : null;
     telemetry.recordCall({
       tool: toolName,
-      args: effectiveCallArgs,
+      args: telemetryCallArgs,
       ok: !resultFailed,
       durationMs: Date.now() - startedAt,
       usage: result?.usage || null,
@@ -1310,7 +1384,7 @@ async function runDagBackend({ backend, callArgs, ctx, toolName }) {
     const errorInfo = classifyBackendError(err, toolName);
     telemetry.recordCall({
       tool: toolName,
-      args: effectiveCallArgs,
+      args: telemetryCallArgs,
       ok: false,
       durationMs: Date.now() - startedAt,
       errorInfo,
@@ -1330,13 +1404,13 @@ async function executeDagWorker(node, ctx = {}) {
     );
   }
   const toolName = dagToolForBackend(backend);
-  const callArgs = buildDagCallArgs(node, ctx, backend);
+  const { callArgs, telemetryArgs } = buildDagCallArgs(node, ctx, backend);
   // Validate and cooldown-check before consuming a backend turn. A blocked
   // cooldown throws with `reportBeforeFallback: true`, so DagExecutor pauses
   // the node as `paused_quota` instead of silently switching families.
   validateDagCallArgs(backend, callArgs);
-  enforceCooldownCheck(toolName, callArgs);
-  return runDagBackend({ backend, callArgs, ctx, toolName });
+  enforceCooldownCheck(toolName, telemetryArgs);
+  return runDagBackend({ backend, callArgs, ctx, toolName, telemetryArgs });
 }
 
 async function executeDagReview(node, ctx = {}) {
@@ -1349,10 +1423,12 @@ async function executeDagReview(node, ctx = {}) {
   const toolName = dagToolForBackend(backend);
   // Reviews always use a fresh read-only context: no sessionId/threadId is
   // copied from the node, and verdictMode forces read-only/read-only sandbox.
-  const callArgs = buildDagCallArgs(node, ctx, backend, { verdictMode: true });
+  const { callArgs, telemetryArgs } = buildDagCallArgs(node, ctx, backend, {
+    verdictMode: true,
+  });
   validateDagCallArgs(backend, callArgs);
-  enforceCooldownCheck(toolName, callArgs);
-  return runDagBackend({ backend, callArgs, ctx, toolName });
+  enforceCooldownCheck(toolName, telemetryArgs);
+  return runDagBackend({ backend, callArgs, ctx, toolName, telemetryArgs });
 }
 
 function recommendDagPool({ taskType = "general", preference = "balanced", cwd } = {}) {
@@ -2201,6 +2277,7 @@ async function checkStatus(args = {}) {
       bin: CODEX_BIN,
       exists: fs.existsSync(CODEX_BIN),
       version: null,
+      probeOk: false,
       sdkLoaded: typeof Codex === "function",
     },
     dsh: {
@@ -2245,9 +2322,27 @@ async function checkStatus(args = {}) {
           const ver = await runProcess(CODEX_BIN, ["--version"], {
             timeoutMs: 10_000,
           });
-          result.codex.version = (ver.stdout || ver.stderr).trim();
+          const versionText = (ver.stdout || ver.stderr || "").trim();
+          if (ver.timedOut || ver.signal || ver.code !== 0 || !versionText) {
+            const reasons = [];
+            if (ver.timedOut) reasons.push("timed out");
+            if (ver.signal) reasons.push(`signal ${ver.signal}`);
+            if (ver.code !== 0) reasons.push(`exit code ${ver.code}`);
+            if (!versionText) reasons.push("empty version output");
+            const stderrTail = truncate((ver.stderr || "").trim(), 200);
+            result.codex.version = null;
+            result.codex.error = `codex --version failed (${reasons.join(", ")})${
+              stderrTail ? `: ${stderrTail}` : ""
+            }`;
+            result.codex.probeOk = false;
+          } else {
+            result.codex.version = versionText;
+            result.codex.probeOk = true;
+          }
         } catch (err) {
-          result.codex.error = err.message;
+          result.codex.version = null;
+          result.codex.error = err?.message || String(err);
+          result.codex.probeOk = false;
         }
       })()
     : Promise.resolve();
@@ -2367,7 +2462,7 @@ async function checkStatus(args = {}) {
       );
     }
     if (backend === "codex") {
-      return result.codex.exists && !result.codex.error;
+      return result.codex.exists && result.codex.probeOk === true;
     }
     return false;
   });
@@ -2429,19 +2524,29 @@ function summarizeScopeAudit(scopeAudit) {
 async function dispatchBackendTool({
   toolName,
   toolArgs,
+  telemetryArgs = toolArgs,
   validate,
   runner,
   onProgress,
   includeUsage = false,
 }) {
-  validate(toolArgs);
-  enforceCooldownCheck(toolName, toolArgs);
+  const effectiveArgs = normalizeReasoningEffortArgs(toolArgs, toolName);
+  const effectiveTelemetryArgs =
+    telemetryArgs === toolArgs
+      ? effectiveArgs
+      : normalizeReasoningEffortArgs(telemetryArgs, toolName);
+  validate(effectiveArgs);
+  enforceCooldownCheck(toolName, effectiveTelemetryArgs);
 
-  if (shouldRunAsync(toolName, toolArgs)) {
-    return jobManager.start(toolName, toolArgs, (hooks) => runner(toolArgs, hooks));
+  if (shouldRunAsync(toolName, effectiveArgs)) {
+    return jobManager.start(
+      toolName,
+      effectiveTelemetryArgs,
+      (hooks) => runner(effectiveArgs, hooks)
+    );
   }
 
-  const syncTimeoutMs = resolveTimeoutMs(toolArgs, false);
+  const syncTimeoutMs = resolveTimeoutMs(effectiveArgs, false);
   const deadlineAt = Date.now() + syncTimeoutMs;
   const controller = new AbortController();
   const timeoutErr = new Error(`${toolName} timed out after ${syncTimeoutMs}ms`);
@@ -2455,7 +2560,7 @@ async function dispatchBackendTool({
 
   const t0 = Date.now();
   try {
-    const payload = await runner(toolArgs, {
+    const payload = await runner(effectiveArgs, {
       signal: controller.signal,
       onProgress,
       isAsync: false,
@@ -2463,7 +2568,7 @@ async function dispatchBackendTool({
     });
     const rec = telemetry.recordCall({
       tool: toolName,
-      args: toolArgs,
+      args: effectiveTelemetryArgs,
       ok: true,
       durationMs: Date.now() - t0,
       ...(includeUsage ? { usage: payload?.usage || null } : {}),
@@ -2492,7 +2597,7 @@ async function dispatchBackendTool({
     if (scopeAudit) errInfo.scopeAudit = scopeAudit;
     const rec = telemetry.recordCall({
       tool: toolName,
-      args: toolArgs,
+      args: effectiveTelemetryArgs,
       ok: false,
       durationMs: Date.now() - t0,
       errorInfo: errInfo,
@@ -3274,18 +3379,22 @@ async function handleMcpRequest(msg) {
       if (name === "orchestrator_status") {
         payload = await checkStatus(toolArgs);
       } else if (name === "codex_run") {
+        const resolvedCodexArgs = resolveCodexArgsWithTelemetry(toolArgs);
         payload = await dispatchBackendTool({
           toolName: name,
-          toolArgs: resolveEffectiveCodexArgs(toolArgs),
+          toolArgs: resolvedCodexArgs.effectiveArgs,
+          telemetryArgs: resolvedCodexArgs.telemetryArgs,
           validate: validateCodexArgs,
           runner: runCodex,
           onProgress,
           includeUsage: true,
         });
       } else if (name === "codex_review") {
+        const resolvedCodexArgs = resolveCodexArgsWithTelemetry(toolArgs);
         payload = await dispatchBackendTool({
           toolName: name,
-          toolArgs: resolveEffectiveCodexArgs(toolArgs),
+          toolArgs: resolvedCodexArgs.effectiveArgs,
+          telemetryArgs: resolvedCodexArgs.telemetryArgs,
           validate: validateCodexReviewArgs,
           runner: runCodexReview,
           onProgress,
