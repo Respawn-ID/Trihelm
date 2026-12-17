@@ -3934,3 +3934,317 @@ test("MCP E2E: codex_review resolves daily/heavy/image aliases from live profile
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("MCP E2E: inherited config.toml Codex default shares cooldown/telemetry key with explicit slug while omitting model on CLI", async () => {
+  const tmpDir = makeTempDir("trihelm-v110-codex-inherit-");
+  const repoDir = path.join(tmpDir, "repo");
+  initRepo(repoDir);
+  const fakeHome = path.join(tmpDir, "home");
+  fs.mkdirSync(path.join(fakeHome, ".codex"), { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, ".codex", "config.toml"), 'model = "gpt-x"\n', "utf8");
+  const absent = path.join(tmpDir, "absent-backend");
+  const profilePath = path.join(tmpDir, "profile.json");
+  const metricsFile = path.join(tmpDir, "metrics.json");
+  const argvLog = path.join(tmpDir, "codex-argv.log");
+  const mockCodex = path.join(tmpDir, "mock-codex-identity.mjs");
+  fs.writeFileSync(
+    mockCodex,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stdout.write("mock-codex 1.10.0\\n");
+  process.exit(0);
+}
+fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(args) + "\\n", "utf8");
+if (args[0] === "review") {
+  if (args.includes("QUOTA_TRIGGER")) {
+    process.stderr.write("HTTP 429: insufficient_quota\\n");
+    process.exit(1);
+  }
+  process.stdout.write("mock review ok\\n");
+  process.exit(0);
+}
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { input += chunk; });
+process.stdin.on("end", () => {
+  const events = [
+    { type: "thread.started", thread_id: "mock-thread-inherit" },
+    { type: "turn.started" },
+    { type: "item.completed", item: { type: "agent_message", text: "mock run ok" } },
+    { type: "turn.completed", usage: { input_tokens: 5, output_tokens: 2 } },
+  ];
+  for (const event of events) process.stdout.write(JSON.stringify(event) + "\\n");
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(mockCodex, 0o755);
+
+  const server = startMcpServer({
+    ...baseEnv(tmpDir, {
+      dshBin: absent,
+      zcodeBin: absent,
+      codexBin: mockCodex,
+      claudeBin: absent,
+    }),
+    ...cleanProfileEnv({ TRIHELM_PROFILE_FILE: profilePath }),
+    HOME: fakeHome,
+  });
+
+  try {
+    await server.call("initialize", { protocolVersion: "2025-03-26" });
+
+    const inherited = readPayload(
+      await server.call("tools/call", {
+        name: "codex_review",
+        arguments: { cwd: repoDir, taskId: "inherit-default" },
+      })
+    );
+    assert.equal(inherited.backend, "codex-review");
+    assert.equal(inherited.model, undefined);
+    assert.ok(!inherited.args.some((arg) => arg.startsWith("model=")));
+
+    const explicit = readPayload(
+      await server.call("tools/call", {
+        name: "codex_review",
+        arguments: { cwd: repoDir, model: "gpt-x", taskId: "explicit-slug" },
+      })
+    );
+    assert.equal(explicit.model, "gpt-x");
+    assert.ok(explicit.args.includes('model="gpt-x"'));
+
+    const inheritedRun = readPayload(
+      await server.call("tools/call", {
+        name: "codex_run",
+        arguments: { prompt: "inherited run", cwd: repoDir, taskId: "inherit-run" },
+      })
+    );
+    assert.equal(inheritedRun.backend, "codex-sdk");
+
+    const logged = fs
+      .readFileSync(argvLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    const sdkEntries = logged.filter((args) => args[0] !== "review");
+    assert.ok(sdkEntries.length >= 1, "expected codex_run SDK invocation to be logged");
+    assert.ok(
+      !sdkEntries[0].some((arg) => arg === "--model" || arg.includes("gpt-x")),
+      "inherited codex_run must omit --model and not inject detected slug"
+    );
+
+    const metrics = readMetrics(metricsFile);
+    assert.ok(metrics.tasks["inherit-default"].modelsUsed.includes("codex:gpt-x"));
+    assert.ok(!metrics.tasks["inherit-default"].modelsUsed.includes("codex:default-codex"));
+    assert.ok(metrics.tasks["explicit-slug"].modelsUsed.includes("codex:gpt-x"));
+    assert.ok(metrics.tasks["inherit-run"].modelsUsed.includes("codex:gpt-x"));
+    assert.ok(!metrics.tasks["inherit-run"].modelsUsed.includes("codex:default-codex"));
+
+    // Quota error on explicit slug installs a cooldown under codex:gpt-x that
+    // must also block the inherited-default (omitted model) call.
+    const quotaErr = await server.call("tools/call", {
+      name: "codex_review",
+      arguments: {
+        cwd: repoDir,
+        model: "gpt-x",
+        base: "QUOTA_TRIGGER",
+        taskId: "quota-explicit",
+      },
+    });
+    assert.equal(quotaErr.result.isError, true);
+    const blocked = await server.call("tools/call", {
+      name: "codex_review",
+      arguments: { cwd: repoDir, taskId: "blocked-inherited" },
+    });
+    assert.equal(blocked.result.isError, true);
+    assert.match(blocked.result.content[0].text, /"cooldownBlocked": true/);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP E2E: failing codex --version sets probeOk=false and excludes codex from availableBackends", async () => {
+  const tmpDir = makeTempDir("trihelm-v110-codex-probe-");
+  const absent = path.join(tmpDir, "absent-backend");
+  const profilePath = path.join(tmpDir, "profile.json");
+  const badCodex = path.join(tmpDir, "bad-codex.mjs");
+  fs.writeFileSync(
+    badCodex,
+    `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  process.stderr.write("version probe exploded\\n");
+  process.exit(3);
+}
+process.exit(0);
+`,
+    "utf8"
+  );
+  fs.chmodSync(badCodex, 0o755);
+  const server = startMcpServer({
+    ...baseEnv(tmpDir, {
+      dshBin: absent,
+      zcodeBin: absent,
+      codexBin: badCodex,
+      claudeBin: absent,
+    }),
+    ...cleanProfileEnv({ TRIHELM_PROFILE_FILE: profilePath }),
+  });
+
+  try {
+    await server.call("initialize", { protocolVersion: "2025-03-26" });
+    const status = readPayload(
+      await server.call("tools/call", { name: "orchestrator_status", arguments: {} })
+    );
+    assert.equal(status.codex.exists, true);
+    assert.equal(status.codex.version, null);
+    assert.equal(status.codex.probeOk, false);
+    assert.match(status.codex.error, /exit code 3/);
+    assert.match(status.codex.error, /version probe exploded/);
+    assert.ok(!status.profile.availableBackends.includes("codex"));
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP E2E: DAG reasoningEffort rejects blank/non-string nodes and trims padded values", async () => {
+  const tmpDir = makeTempDir("trihelm-v110-dag-effort-");
+  const repoDir = path.join(tmpDir, "repo");
+  initRepo(repoDir);
+  const absent = path.join(tmpDir, "absent-backend");
+  const configLog = path.join(tmpDir, "dsh-config.log");
+  const mockDsh = path.join(tmpDir, "dsh-effort-mock.mjs");
+  fs.writeFileSync(
+    mockDsh,
+    `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "mock-effort-dsh" } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s-" + Date.now(), configOptions: [] } });
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    fs.appendFileSync(${JSON.stringify(configLog)}, JSON.stringify({ configId: msg.params?.configId, value: msg.params?.value }) + "\\n", "utf8");
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [{ id: msg.params?.configId, currentValue: msg.params?.value }] } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params?.sessionId;
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+  if (msg.method === "session/close") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  send({ jsonrpc: "2.0", id: msg.id, result: {} });
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(mockDsh, 0o755);
+  const readConfigLog = () =>
+    fs.existsSync(configLog)
+      ? fs
+          .readFileSync(configLog, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+      : [];
+  const server = startMcpServer(
+    baseEnv(tmpDir, { dshBin: mockDsh, zcodeBin: absent, codexBin: absent })
+  );
+
+  try {
+    await server.call("initialize", { protocolVersion: "2025-03-26" });
+
+    for (const [label, effort] of [
+      ["blank", ""],
+      ["number", 42],
+    ]) {
+      const res = await server.call("tools/call", {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: false,
+          timeoutMs: 30_000,
+          nodes: [
+            {
+              id: `bad-${label}`,
+              kind: "worker",
+              backend: "dsh",
+              prompt: "invalid effort node",
+              reasoningEffort: effort,
+            },
+          ],
+        },
+      });
+      if (res.result.isError) {
+        assert.match(res.result.content[0].text, /Invalid reasoningEffort/);
+      } else {
+        const payload = readPayload(res);
+        const node = payload.nodes.find((entry) => entry.id === `bad-${label}`);
+        assert.equal(node.status, "failed");
+        const detail = `${node.errorTail || ""} ${node.errorInfo?.message || ""}`;
+        assert.match(detail, /Invalid reasoningEffort/);
+      }
+    }
+    assert.equal(
+      readConfigLog().filter((entry) => entry.configId === "reasoning_effort").length,
+      0,
+      "invalid reasoningEffort nodes must be rejected before spawning a backend turn"
+    );
+
+    const trimmedRes = await server.call("tools/call", {
+      name: "dag_run",
+      arguments: {
+        cwd: repoDir,
+        async: false,
+        timeoutMs: 30_000,
+        nodes: [
+          {
+            id: "trimmed-effort",
+            kind: "worker",
+            backend: "dsh",
+            prompt: "valid trimmed effort",
+            reasoningEffort: "  high  ",
+          },
+        ],
+      },
+    });
+    const trimmedPayload = readPayload(trimmedRes);
+    assert.equal(trimmedPayload.status, "completed");
+    const trimmedEntries = readConfigLog().filter((entry) => entry.configId === "reasoning_effort");
+    assert.ok(trimmedEntries.length >= 1);
+    assert.equal(trimmedEntries[trimmedEntries.length - 1].value, "high");
+
+    // Direct path also propagates the trimmed value to execution.
+    const directRes = await server.call("tools/call", {
+      name: "dsh_run",
+      arguments: { prompt: "direct trimmed effort", cwd: repoDir, reasoningEffort: "  high  " },
+    });
+    assert.notEqual(directRes.result.isError, true);
+    const directEntries = readConfigLog().filter((entry) => entry.configId === "reasoning_effort");
+    assert.equal(directEntries[directEntries.length - 1].value, "high");
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
