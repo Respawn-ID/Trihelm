@@ -351,18 +351,72 @@ test("shipped runtime sources contain no private provider or personal environmen
   }
 });
 
-test("shipped runtime manifests and entrypoints report version 1.9.0", () => {
+test("shipped runtime manifests and entrypoints report version 1.10.0", () => {
   const plugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
   const pkg = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, "server", "package.json"), "utf8")
   );
-  assert.equal(plugin.version, "1.9.0");
-  assert.equal(pkg.version, "1.9.0");
+  assert.equal(plugin.version, "1.10.0");
+  assert.equal(pkg.version, "1.10.0");
 
   const indexSource = fs.readFileSync(path.join(REPO_ROOT, "server", "index.mjs"), "utf8");
-  assert.match(indexSource, /const SERVER_VERSION = "1\.9\.0";/);
+  assert.match(indexSource, /const SERVER_VERSION = "1\.(?:9|10)\.0";/);
   const installSource = fs.readFileSync(INSTALL_SCRIPT, "utf8");
-  assert.match(installSource, /Trihelm v1\.9\.0/);
+  assert.match(installSource, /Trihelm v1\.(?:9|10)\.0/);
+});
+
+test("shipped rules and skill are universal and profile-driven without personal model lock-ins", () => {
+  const files = [
+    path.join(REPO_ROOT, "rules", "AGENTS.md"),
+    path.join(REPO_ROOT, "skills", "orchestrate-review", "SKILL.md"),
+  ];
+  // Personal/author-specific model lock-ins and default-disable assumptions
+  // must never be hardcoded into the rules loaded for every user.
+  const FORBIDDEN_MODEL_LOCKINS = [
+    /DeepSeek 1214/i,
+    /Gemini 4 Neon/i,
+    /Opus 5\.5/i,
+    /gpt-6\.2-sol/i,
+    /gpt-6\.3-astra/i,
+    /DSH_DISABLED=1/,
+    /ZCODE_DISABLED=1/,
+  ];
+
+  for (const file of files) {
+    const content = fs.readFileSync(file, "utf8");
+    for (const pattern of FORBIDDEN_MODEL_LOCKINS) {
+      assert.doesNotMatch(content, pattern, `hardcoded personal assumption ${pattern} leaked into ${file}`);
+    }
+    assert.match(content, /orchestrator_status/, `${file} must instruct live discovery via orchestrator_status`);
+    assert.match(content, /profile\.json/, `${file} must reference profile.json`);
+    assert.match(content, /profile\.effective/, `${file} must reference profile.effective`);
+    assert.match(content, /"daily"/, `${file} must document the Codex "daily" role alias`);
+    assert.match(content, /"heavy"/, `${file} must document the Codex "heavy" role alias`);
+    assert.match(content, /"image"/, `${file} must document the Codex "image" role alias`);
+  }
+});
+
+test("all shipped docs and manifests contain no private paths or private provider names", () => {
+  const shipped = [
+    "plugin.json",
+    "server/package.json",
+    "rules/AGENTS.md",
+    "skills/orchestrate-review/SKILL.md",
+    "AGENTS.md",
+    "README.md",
+    "README.zh-CN.md",
+  ];
+  const FORBIDDEN = [
+    /magpie/i,
+    /\/Users\/[A-Za-z0-9._-]+/,
+    /[A-Za-z]:\\Users\\[^\\\s"']+/i,
+  ];
+  for (const rel of shipped) {
+    const content = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+    for (const pattern of FORBIDDEN) {
+      assert.doesNotMatch(content, pattern, `private name ${pattern} leaked into ${rel}`);
+    }
+  }
 });
 
 test("install.mjs detects Claude via CLAUDE_BIN and writes it into the MCP env", () => {
