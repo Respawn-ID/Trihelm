@@ -75,15 +75,26 @@ export function toMs(v) {
   return null;
 }
 
-/** "just now" · "12s ago" · "4m ago" · "3h ago" · "2d ago" */
-export function fmtAgo(ms, now = Date.now()) {
+/** "just now" · "12s ago" · "4m ago" · "3h ago" · "2d ago" (or 刚刚 / 12秒前 / 4分钟前 / 3小时前 / 2天前) */
+export function fmtAgo(ms, now = Date.now(), lang = "en") {
   if (!isNum(ms)) return "—";
+  const zh = lang === "zh";
   const d = Math.max(0, now - ms);
-  if (d < 2000) return "just now";
-  if (d < 60_000) return `${Math.floor(d / 1000)}s ago`;
-  if (d < 3_600_000) return `${Math.floor(d / 60_000)}m ago`;
-  if (d < 86_400_000) return `${Math.floor(d / 3_600_000)}h ago`;
-  return `${Math.floor(d / 86_400_000)}d ago`;
+  if (d < 2000) return zh ? "刚刚" : "just now";
+  if (d < 60_000) {
+    const s = Math.floor(d / 1000);
+    return zh ? `${s}秒前` : `${s}s ago`;
+  }
+  if (d < 3_600_000) {
+    const m = Math.floor(d / 60_000);
+    return zh ? `${m}分钟前` : `${m}m ago`;
+  }
+  if (d < 86_400_000) {
+    const h = Math.floor(d / 3_600_000);
+    return zh ? `${h}小时前` : `${h}h ago`;
+  }
+  const days = Math.floor(d / 86_400_000);
+  return zh ? `${days}天前` : `${days}d ago`;
 }
 
 /** 14:32:05 (local) — with date prefix when not today. */

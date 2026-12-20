@@ -407,6 +407,38 @@ button:disabled {
   filter: brightness(1.06);
 }
 
+/* Compact bilingual switcher (中 / EN) */
+.btn.btn-lang {
+  gap: 1px;
+  padding: 0 5px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+.btn-lang .lang-opt {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 2px;
+  border-radius: 3px;
+  color: var(--tx-3);
+  line-height: 1;
+  transition: color 0.12s, background 0.12s;
+}
+
+.btn-lang .lang-opt.is-active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 700;
+}
+
+.btn-lang .lang-sep {
+  color: var(--tx-3);
+  opacity: 0.5;
+  font-weight: 400;
+}
+
 .btn-danger {
   background: var(--err-bg);
   border-color: var(--err-bd);

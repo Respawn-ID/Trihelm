@@ -1,6 +1,7 @@
 // Trihelm Live Monitor — Entry point & state loop.
 import { createBridge } from "./bridge.js";
 import { arr, fileUri, fmtAgo, fmtDuration, hash } from "./format.js";
+import { detectInitialLang, t } from "./i18n.js";
 import { emblem, icon } from "./icons.js";
 import {
   buildMarkdownSummary,
@@ -45,6 +46,9 @@ const state = {
 
   confirmCancelId: null,
   cancellingIds: new Set(),
+
+  lang: detectInitialLang(null), // "zh" | "en"
+  langManual: false,
 };
 
 let bridge = null;
@@ -83,8 +87,8 @@ function mountShell() {
       <main class="content" id="content">
         <div class="skeleton-wrap" id="loading">
           ${emblem({ size: 32 })}
-          <div style="font-weight:600;font-size:13px">Connecting to Trihelm…</div>
-          <div style="font-size:11.5px;color:var(--tx-3)">Waiting for initial orchestrator snapshot</div>
+          <div id="loading-title" style="font-weight:600;font-size:13px">Connecting to Trihelm…</div>
+          <div id="loading-sub" style="font-size:11.5px;color:var(--tx-3)">Waiting for initial orchestrator snapshot</div>
         </div>
         <div id="dash" style="display:none;flex-direction:column;gap:10px;min-width:0;width:100%">
           <section class="kpi-grid" id="kpis" aria-label="Summary KPIs"></section>
@@ -92,9 +96,9 @@ function mountShell() {
           <section class="pools-grid" id="pools" data-section="pools" aria-label="Concurrency Pools"></section>
           <div class="workspace">
             <div class="main-col">
-              <section class="panel" data-section="jobs" aria-label="Job Stream">
+              <section class="panel" id="jobs-panel" data-section="jobs" aria-label="Job Stream">
                 <div class="panel-hd">
-                  <div class="panel-title">${icon("layers", "ic-sm")} Live Job Stream <span class="panel-sub" id="jobs-sub"></span></div>
+                  <div class="panel-title">${icon("layers", "ic-sm")} <span id="jobs-title-label">Live Job Stream</span> <span class="panel-sub" id="jobs-sub"></span></div>
                 </div>
                 <div class="jobs-toolbar">
                   <div class="filter-pills" id="job-filters"></div>
@@ -125,10 +129,14 @@ function mountShell() {
   dom.topbar = document.getElementById("topbar");
   dom.banners = document.getElementById("banners");
   dom.loading = document.getElementById("loading");
+  dom.loadingTitle = document.getElementById("loading-title");
+  dom.loadingSub = document.getElementById("loading-sub");
   dom.dash = document.getElementById("dash");
   dom.kpis = document.getElementById("kpis");
   dom.navTabs = document.getElementById("nav-tabs");
   dom.pools = document.getElementById("pools");
+  dom.jobsPanel = document.getElementById("jobs-panel");
+  dom.jobsTitleLabel = document.getElementById("jobs-title-label");
   dom.jobsSub = document.getElementById("jobs-sub");
   dom.jobFilters = document.getElementById("job-filters");
   dom.jobSearch = document.getElementById("job-search");
@@ -142,6 +150,29 @@ function mountShell() {
   dom.toast = document.getElementById("toast");
 
   bindEvents();
+}
+
+function applyDocumentLang() {
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
+  }
+}
+
+/** Update static shell labels in place without recreating the search input. */
+function applyShellTexts() {
+  const lang = state.lang;
+  if (dom.loadingTitle) dom.loadingTitle.textContent = t(lang, "loading.title");
+  if (dom.loadingSub) dom.loadingSub.textContent = t(lang, "loading.sub");
+  if (dom.jobsTitleLabel) dom.jobsTitleLabel.textContent = t(lang, "jobs.title");
+  if (dom.jobsPanel) dom.jobsPanel.setAttribute("aria-label", t(lang, "jobs.title"));
+  if (dom.jobSearch) {
+    const ph = t(lang, "jobs.searchPlaceholder");
+    if (dom.jobSearch.placeholder !== ph) dom.jobSearch.placeholder = ph;
+  }
+  if (dom.jobSearchClear) {
+    const title = t(lang, "jobs.clearSearch");
+    if (dom.jobSearchClear.title !== title) dom.jobSearchClear.title = title;
+  }
 }
 
 function ensureSelection() {
@@ -161,6 +192,8 @@ function ensureSelection() {
 
 function render() {
   const now = Date.now();
+  applyDocumentLang();
+  applyShellTexts();
   dom.app.dataset.tab = state.narrowTab;
   dom.app.classList.toggle("is-narrow-inspect", Boolean(state.narrowInspect && state.selectedJobId));
 
@@ -178,21 +211,24 @@ function render() {
 
   ensureSelection();
 
-  patch(dom.kpis, renderKpis(state.snapshot));
+  patch(dom.kpis, renderKpis(state.snapshot, state.lang));
   patch(dom.navTabs, renderNavTabs(state));
-  patch(dom.pools, renderPools(state.snapshot));
+  patch(dom.pools, renderPools(state.snapshot, state.lang));
   patch(dom.jobFilters, renderJobFilters(state));
 
   const filtered = filterJobs(state.snapshot.jobs, { filter: state.jobFilter, query: state.jobQuery });
   const totalJobs = arr(state.snapshot.jobs).length;
-  dom.jobsSub.textContent = filtered.length === totalJobs ? `${totalJobs} total` : `${filtered.length} of ${totalJobs}`;
+  dom.jobsSub.textContent =
+    filtered.length === totalJobs
+      ? t(state.lang, "jobs.total", { n: totalJobs })
+      : t(state.lang, "jobs.ofTotal", { shown: filtered.length, total: totalJobs });
   dom.jobSearchClear.style.display = state.jobQuery ? "inline-flex" : "none";
 
   patch(dom.jobList, renderJobList(state, now), { preserveScroll: true });
-  patch(dom.models, renderModelTelemetry(state.snapshot));
-  patch(dom.routing, renderRoutingMatrix(state.snapshot));
-  patch(dom.worktrees, renderWorktrees(state.snapshot));
-  patch(dom.profile, renderProfile(state.snapshot));
+  patch(dom.models, renderModelTelemetry(state.snapshot, state.lang));
+  patch(dom.routing, renderRoutingMatrix(state.snapshot, state.lang));
+  patch(dom.worktrees, renderWorktrees(state.snapshot, state.lang));
+  patch(dom.profile, renderProfile(state.snapshot, state.lang));
 
   // Preserve inspector body scroll across refreshes
   const inspBody = dom.inspector.querySelector(".insp-body");
@@ -210,7 +246,7 @@ function tickInPlace() {
   // Header "updated Xs ago"
   const updEl = dom.topbar?.querySelector("[data-tick-updated]");
   if (updEl && state.receivedAt) {
-    updEl.textContent = fmtAgo(state.receivedAt, now);
+    updEl.textContent = fmtAgo(state.receivedAt, now, state.lang);
   }
 
   // Running job elapsed durations
@@ -305,11 +341,11 @@ async function handleCancelClick(jobId) {
 
   try {
     await bridge.callTool("job_cancel", { jobId });
-    showToast(`Cancel requested for ${jobId.slice(0, 10)}`);
+    showToast(t(state.lang, "toast.cancelRequested", { id: jobId.slice(0, 10) }));
     await pollSnapshot({ manual: true });
   } catch (err) {
     state.cancellingIds.delete(jobId);
-    showToast(`Cancel failed: ${err?.message || err}`);
+    showToast(t(state.lang, "toast.cancelFailed", { msg: err?.message || err }));
     render();
   }
 }
@@ -318,7 +354,7 @@ async function copyText(text) {
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text);
-      showToast("Copied to clipboard");
+      showToast(t(state.lang, "toast.copied"));
       return;
     }
   } catch {
@@ -332,9 +368,9 @@ async function copyText(text) {
     ta.select();
     document.execCommand("copy");
     ta.remove();
-    showToast("Copied to clipboard");
+    showToast(t(state.lang, "toast.copied"));
   } catch {
-    showToast("Copy unavailable in this frame");
+    showToast(t(state.lang, "toast.copyUnavailable"));
   }
 }
 
@@ -342,21 +378,21 @@ async function handleOpenFile(filePath) {
   if (!filePath || !bridge) return;
   const ok = await bridge.openFile(fileUri(filePath));
   if (ok) {
-    showToast("Opened file in side pane");
+    showToast(t(state.lang, "toast.openedFile"));
   } else {
-    showToast("Side pane unavailable here — path copied");
+    showToast(t(state.lang, "toast.sidePaneUnavailable"));
     copyText(filePath);
   }
 }
 
 async function handleSendToChat() {
   if (!bridge || !state.canMessage) return;
-  const md = buildMarkdownSummary(state.snapshot, Date.now(), state.receivedAt);
+  const md = buildMarkdownSummary(state.snapshot, Date.now(), state.receivedAt, state.lang);
   try {
     await bridge.sendMessage(md);
-    showToast("Snapshot sent to conversation");
+    showToast(t(state.lang, "toast.sent"));
   } catch (err) {
-    showToast(`Send failed: ${err?.message || err}`);
+    showToast(t(state.lang, "toast.sendFailed", { msg: err?.message || err }));
   }
 }
 
@@ -389,9 +425,17 @@ function bindEvents() {
     }
 
     switch (act) {
+      case "toggle-lang": {
+        state.lang = state.lang === "zh" ? "en" : "zh";
+        state.langManual = true;
+        applyDocumentLang();
+        render();
+        showToast(t(state.lang, "toast.langSwitched"));
+        break;
+      }
       case "toggle-pause":
         state.paused = !state.paused;
-        showToast(state.paused ? "Auto-refresh paused" : "Auto-refresh resumed");
+        showToast(t(state.lang, state.paused ? "toast.paused" : "toast.resumed"));
         render();
         if (!state.paused) pollSnapshot({ manual: true });
         break;
@@ -451,6 +495,7 @@ function bindEvents() {
 
 async function boot() {
   mountShell();
+  applyDocumentLang();
   render();
 
   const handlers = {
@@ -461,10 +506,15 @@ async function boot() {
       if (snap) receiveSnapshot(snap);
     },
     onCancelled: (reason) => {
-      if (reason) showToast(`Tool cancelled: ${reason}`);
+      if (reason) showToast(t(state.lang, "toast.toolCancelled", { reason }));
     },
-    onContext: () => {
-      // Theme / host CSS vars already applied by bridge.
+    onContext: (ctx) => {
+      // Theme / host CSS vars already applied by bridge; sync locale when not manually chosen.
+      if (!state.langManual && ctx?.locale) {
+        state.lang = detectInitialLang(ctx);
+        applyDocumentLang();
+        render();
+      }
     },
   };
 
@@ -478,6 +528,12 @@ async function boot() {
     state.connected = true;
     state.canCallTools = bridge.canCallTools();
     state.canMessage = bridge.canMessage();
+    // Pick up a locale exposed by mock/custom bridges that don't emit onContext.
+    if (!state.langManual && typeof bridge.hostContext === "function") {
+      const ctx = bridge.hostContext();
+      if (ctx?.locale) state.lang = detectInitialLang(ctx);
+    }
+    applyDocumentLang();
     render();
     startTimers();
 
@@ -489,7 +545,7 @@ async function boot() {
       }
     }, 400);
   } catch (err) {
-    state.pollError = `Bridge init failed: ${err?.message || err}`;
+    state.pollError = t(state.lang, "loading.bridgeFailed", { msg: err?.message || err });
     render();
   }
 }

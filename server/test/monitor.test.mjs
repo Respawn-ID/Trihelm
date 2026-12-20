@@ -239,6 +239,26 @@ test("MCP Apps: resources capability, monitor HTML fallback/override, tool metad
   }
 });
 
+test("MCP Apps: shipped monitor UI bundle ships bilingual switcher and no browser storage", () => {
+  const bundled = fs.readFileSync(new URL("../ui/monitor.html", import.meta.url), "utf8");
+
+  // Language switcher hook must exist in the shipped bundle.
+  assert.ok(bundled.includes("toggle-lang"), "bundle must wire the language toggle");
+  assert.ok(bundled.includes("btn-lang"), "bundle must style the language toggle");
+
+  // esbuild's default ASCII charset emits non-ASCII copy as \uXXXX escapes;
+  // decode them so assertions match the runtime strings.
+  const decoded = bundled.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) =>
+    String.fromCharCode(parseInt(hex, 16))
+  );
+  assert.ok(decoded.includes("实时任务流"), "bundle must contain Chinese job stream title");
+  assert.ok(decoded.includes("模型统计"), "bundle must contain Chinese model telemetry title");
+
+  // Strict MCP App sandbox policy: no browser storage APIs.
+  assert.ok(!bundled.includes("localStorage"), "bundle must not reference localStorage");
+  assert.ok(!bundled.includes("sessionStorage"), "bundle must not reference sessionStorage");
+});
+
 test("MCP Apps: TRIHELM_MONITOR_HTML override, live job snapshot, and worktree monitoring", async () => {
   const { root, repoDir } = makeTempGitRepo({
     prefix: "trihelm-monitor-live-",

@@ -22,6 +22,7 @@ import {
   toMs,
 } from "./format.js";
 import { emblem, icon } from "./icons.js";
+import { t } from "./i18n.js";
 
 const POOL_ORDER = ["cc", "codex", "dsh", "zcode"];
 
@@ -31,20 +32,20 @@ function poolBadgeClass(pool) {
   return "";
 }
 
-function statusMeta(status) {
+function statusMeta(status, lang = "en") {
   switch (status) {
     case "running":
-      return { cls: "badge-info", dot: "s-running", label: "Running" };
+      return { cls: "badge-info", dot: "s-running", label: t(lang, "status.running") };
     case "cancelling":
-      return { cls: "badge-warn", dot: "s-cancelling", label: "Cancelling" };
+      return { cls: "badge-warn", dot: "s-cancelling", label: t(lang, "status.cancelling") };
     case "completed":
-      return { cls: "badge-ok", dot: "s-completed", label: "Completed" };
+      return { cls: "badge-ok", dot: "s-completed", label: t(lang, "status.completed") };
     case "failed":
-      return { cls: "badge-err", dot: "s-failed", label: "Failed" };
+      return { cls: "badge-err", dot: "s-failed", label: t(lang, "status.failed") };
     case "cancelled":
-      return { cls: "", dot: "s-cancelled", label: "Cancelled" };
+      return { cls: "", dot: "s-cancelled", label: t(lang, "status.cancelled") };
     default:
-      return { cls: "", dot: "s-cancelled", label: status || "Unknown" };
+      return { cls: "", dot: "s-cancelled", label: status ? String(status) : t(lang, "status.unknown") };
   }
 }
 
@@ -106,10 +107,15 @@ export function jobCounts(jobs) {
 
 /* ==================== TOP BAR ==================== */
 export function renderTopbar(state) {
+  const lang = state.lang || "en";
   const ver = state.snapshot?.version ? `v${state.snapshot.version}` : "v1.11.0";
   const pillCls = state.pollError ? "is-err" : state.paused ? "is-paused" : "is-live";
-  const pillLabel = state.pollError ? "Error" : state.paused ? "Paused" : "Live";
-  const ago = state.receivedAt ? fmtAgo(state.receivedAt) : "connecting…";
+  const pillLabel = state.pollError
+    ? t(lang, "topbar.error")
+    : state.paused
+      ? t(lang, "topbar.paused")
+      : t(lang, "topbar.live");
+  const ago = state.receivedAt ? fmtAgo(state.receivedAt, Date.now(), lang) : t(lang, "topbar.connecting");
 
   return `
     <div class="brand">
@@ -118,25 +124,30 @@ export function renderTopbar(state) {
         <span class="brand-name">Trihelm</span>
         <span class="ver-pill">${esc(ver)}</span>
       </div>
-      <span class="live-pill ${pillCls}" title="${state.pollError ? esc(state.pollError) : "Auto-refresh every 2.5s"}">
+      <span class="live-pill ${pillCls}" title="${
+        state.pollError ? esc(t(lang, "topbar.errorTitle", { msg: state.pollError })) : esc(t(lang, "topbar.liveTitle"))
+      }">
         <span class="dot${!state.paused && !state.pollError ? " dot-pulse" : ""}"></span>
         <span>${pillLabel}</span>
       </span>
       <span class="updated-ago" data-tick-updated>${esc(ago)}</span>
     </div>
     <div class="actions">
-      <button class="btn" data-act="toggle-pause" title="${state.paused ? "Resume live polling" : "Pause live polling"}">
-        ${icon(state.paused ? "play" : "pause", "ic-sm")}
-        <span class="btn-label-hide-sm">${state.paused ? "Resume" : "Pause"}</span>
+      <button class="btn btn-lang" data-act="toggle-lang" title="${esc(t(lang, "topbar.langTitle"))}" aria-label="${esc(t(lang, "topbar.langTitle"))}">
+        <span class="lang-opt${lang === "zh" ? " is-active" : ""}">中</span><span class="lang-sep">/</span><span class="lang-opt${lang === "en" ? " is-active" : ""}">EN</span>
       </button>
-      <button class="btn btn-icon" data-act="refresh" title="Refresh snapshot now" ${state.polling ? "disabled" : ""}>
+      <button class="btn" data-act="toggle-pause" title="${state.paused ? esc(t(lang, "topbar.resumeTitle")) : esc(t(lang, "topbar.pauseTitle"))}">
+        ${icon(state.paused ? "play" : "pause", "ic-sm")}
+        <span class="btn-label-hide-sm">${state.paused ? t(lang, "topbar.resume") : t(lang, "topbar.pause")}</span>
+      </button>
+      <button class="btn btn-icon" data-act="refresh" title="${esc(t(lang, "topbar.refreshTitle"))}" ${state.polling ? "disabled" : ""}>
         ${icon("refresh", state.polling ? "ic-sm spin" : "ic-sm")}
       </button>
       ${
         state.canMessage
-          ? `<button class="btn btn-primary" data-act="send-chat" title="Send current telemetry summary to conversation">
+          ? `<button class="btn btn-primary" data-act="send-chat" title="${esc(t(lang, "topbar.sendTitle"))}">
               ${icon("send", "ic-sm")}
-              <span class="btn-label-hide-sm">Send</span>
+              <span class="btn-label-hide-sm">${t(lang, "topbar.send")}</span>
             </button>`
           : ""
       }
@@ -146,14 +157,15 @@ export function renderTopbar(state) {
 
 /* ==================== BANNERS (ERROR + COOLDOWNS) ==================== */
 export function renderBanners(state, now = Date.now()) {
+  const lang = state.lang || "en";
   const parts = [];
   if (state.pollError) {
     parts.push(`
       <div class="banner banner-err" role="alert">
         ${icon("alert", "ic-sm")}
-        <span class="trunc" style="flex:1">Refresh failed: ${esc(state.pollError)}</span>
-        <button class="btn btn-sm btn-danger" data-act="refresh">Retry</button>
-        <button class="btn btn-sm btn-icon" data-act="dismiss-error" title="Dismiss">${icon("x", "ic-sm")}</button>
+        <span class="trunc" style="flex:1">${esc(t(lang, "banner.refreshFailed", { msg: state.pollError }))}</span>
+        <button class="btn btn-sm btn-danger" data-act="refresh">${t(lang, "banner.retry")}</button>
+        <button class="btn btn-sm btn-icon" data-act="dismiss-error" title="${esc(t(lang, "banner.dismiss"))}">${icon("x", "ic-sm")}</button>
       </div>
     `);
   }
@@ -166,7 +178,7 @@ export function renderBanners(state, now = Date.now()) {
         const blocking = Boolean(cd.blocksDispatch);
         return `
           <span class="cd-chip${blocking ? " is-blocking" : ""}" title="${esc(cd.message || cd.errorKind || "")}">
-            <span class="cd-tag">${esc(cd.errorKind || "cooldown")}${blocking ? " · BLOCK" : ""}</span>
+            <span class="cd-tag">${esc(cd.errorKind || "cooldown")}${blocking ? esc(t(lang, "banner.block")) : ""}</span>
             <span class="mono" style="font-weight:600">${esc(cd.key || cd.backend || "unknown")}</span>
             <span class="cd-timer" data-tick-cd="${i}">${esc(fmtDuration(rem))}</span>
             ${cd.message ? `<span class="trunc cd-msg">${esc(cd.message)}</span>` : ""}
@@ -177,7 +189,7 @@ export function renderBanners(state, now = Date.now()) {
     parts.push(`
       <div class="banner banner-cd" role="status">
         ${icon("hourglass", "ic-sm")}
-        <span style="font-weight:650;white-space:nowrap">Cooldowns (${cds.length})</span>
+        <span style="font-weight:650;white-space:nowrap">${esc(t(lang, "banner.cooldowns", { n: cds.length }))}</span>
         <div class="cd-list">${chips}</div>
       </div>
     `);
@@ -186,7 +198,7 @@ export function renderBanners(state, now = Date.now()) {
 }
 
 /* ==================== KPI TICKER STRIP ==================== */
-export function renderKpis(snap) {
+export function renderKpis(snap, lang = "en") {
   const s = snap?.summary || {};
   const running = num(s.runningJobs, 0);
   const completed = num(s.completedJobs, 0);
@@ -203,52 +215,56 @@ export function renderKpis(snap) {
   const cooldowns = num(s.activeCooldownCount, arr(snap?.cooldowns).length);
 
   const callSubParts = [];
-  if (rework > 0) callSubParts.push(`${rework} rework`);
-  if (rejects > 0) callSubParts.push(`${rejects} reject`);
-  const callSub = callSubParts.length ? callSubParts.join(" · ") : "clean today";
+  if (rework > 0) callSubParts.push(t(lang, "kpi.rework", { n: rework }));
+  if (rejects > 0) callSubParts.push(t(lang, "kpi.reject", { n: rejects }));
+  const callSub = callSubParts.length ? callSubParts.join(" · ") : t(lang, "kpi.cleanToday");
+
+  const doneSub = cancelled
+    ? t(lang, "kpi.doneFailCxl", { done: fmtInt(completed), fail: fmtInt(failed), cxl: fmtInt(cancelled) })
+    : t(lang, "kpi.doneFail", { done: fmtInt(completed), fail: fmtInt(failed) });
 
   return `
     <div class="kpi">
-      <div class="kpi-head"><span>Running</span>${icon("activity", "ic-sm")}</div>
+      <div class="kpi-head"><span>${t(lang, "kpi.running")}</span>${icon("activity", "ic-sm")}</div>
       <div class="kpi-val${running > 0 ? " is-info" : ""}">
         ${running > 0 ? `<span class="dot dot-pulse" style="margin-right:1px"></span>` : ""}
         <span>${fmtInt(running)}</span>
       </div>
       <div class="kpi-sub trunc">
-        <span>${fmtInt(completed)} done · ${fmtInt(failed)} fail${cancelled ? ` · ${fmtInt(cancelled)} cxl` : ""}</span>
+        <span>${esc(doneSub)}</span>
       </div>
     </div>
     <div class="kpi">
-      <div class="kpi-head"><span>Calls Today</span>${icon("zap", "ic-sm")}</div>
+      <div class="kpi-head"><span>${t(lang, "kpi.callsToday")}</span>${icon("zap", "ic-sm")}</div>
       <div class="kpi-val">${fmtInt(calls)}</div>
       <div class="kpi-sub trunc">${esc(callSub)}</div>
     </div>
     <div class="kpi">
-      <div class="kpi-head"><span>Cost Today</span>${icon("coin", "ic-sm")}</div>
+      <div class="kpi-head"><span>${t(lang, "kpi.costToday")}</span>${icon("coin", "ic-sm")}</div>
       <div class="kpi-val">${esc(fmtUsd(cost))}</div>
-      <div class="kpi-sub mono trunc">${esc(fmtTokens(inTok))} in · ${esc(fmtTokens(outTok))} out</div>
+      <div class="kpi-sub mono trunc">${esc(t(lang, "kpi.inOut", { inTok: fmtTokens(inTok), outTok: fmtTokens(outTok) }))}</div>
     </div>
     <div class="kpi">
-      <div class="kpi-head"><span>Cache Hit</span>${icon("cache", "ic-sm")}</div>
+      <div class="kpi-head"><span>${t(lang, "kpi.cacheHit")}</span>${icon("cache", "ic-sm")}</div>
       <div class="kpi-val${cachePct !== null && cachePct >= 50 ? " is-ok" : ""}">${esc(fmtPct(cachePct, 0))}</div>
       <div class="kpi-sub">
         ${cachePct !== null ? `<span class="kpi-bar"><i style="width:${cachePct.toFixed(1)}%"></i></span>` : ""}
-        <span class="mono trunc">${esc(fmtTokens(cachedTok))} cached</span>
+        <span class="mono trunc">${esc(t(lang, "kpi.cached", { tok: fmtTokens(cachedTok) }))}</span>
       </div>
     </div>
     <div class="kpi">
-      <div class="kpi-head"><span>Cooldowns</span>${icon("shield", "ic-sm")}</div>
-      <div class="kpi-val${cooldowns > 0 ? " is-warn" : " is-ok"}">${cooldowns > 0 ? fmtInt(cooldowns) : "Clear"}</div>
-      <div class="kpi-sub trunc">${cooldowns > 0 ? "throttled routes" : "all routes nominal"}</div>
+      <div class="kpi-head"><span>${t(lang, "kpi.cooldowns")}</span>${icon("shield", "ic-sm")}</div>
+      <div class="kpi-val${cooldowns > 0 ? " is-warn" : " is-ok"}">${cooldowns > 0 ? fmtInt(cooldowns) : esc(t(lang, "kpi.clear"))}</div>
+      <div class="kpi-sub trunc">${esc(cooldowns > 0 ? t(lang, "kpi.throttledRoutes") : t(lang, "kpi.allNominal"))}</div>
     </div>
   `;
 }
 
 /* ==================== POOLS CONCURRENCY STRIP ==================== */
-export function renderPools(snap) {
+export function renderPools(snap, lang = "en") {
   const pools = arr(snap?.pools);
   if (pools.length === 0) {
-    return `<div class="panel"><div class="empty"><div class="empty-title">No pools reported</div></div></div>`;
+    return `<div class="panel"><div class="empty"><div class="empty-title">${esc(t(lang, "pools.empty"))}</div></div></div>`;
   }
   const sorted = [...pools].sort((a, b) => {
     const ia = POOL_ORDER.indexOf(a.id);
@@ -267,19 +283,19 @@ export function renderPools(snap) {
       const calls = Math.max(0, num(p.todayCalls, 0));
 
       let stCls = "";
-      let stLabel = "Disabled";
+      let stLabel = t(lang, "pools.disabled");
       if (!enabled) {
         stCls = "";
-        stLabel = "Disabled";
+        stLabel = t(lang, "pools.disabled");
       } else if (!avail) {
         stCls = "is-err";
-        stLabel = "Unavailable";
+        stLabel = t(lang, "pools.unavailable");
       } else if (busy > 0) {
         stCls = "is-busy";
-        stLabel = queued > 0 ? `Busy +${queued}q` : "Active";
+        stLabel = queued > 0 ? t(lang, "pools.busyQ", { q: queued }) : t(lang, "pools.active");
       } else {
         stCls = "is-ok";
-        stLabel = "Ready";
+        stLabel = t(lang, "pools.ready");
       }
 
       // Segmented slot bar (discrete segments up to 12; proportional fallback if > 12)
@@ -312,9 +328,9 @@ export function renderPools(snap) {
           </div>
           <div class="pool-meta">
             <div class="pool-meta-vals">
-              <span>Q <b>${queued}</b></span>
-              <span>Sess <b>${sessions}</b></span>
-              <span>Today <b>${fmtInt(calls)}</b></span>
+              <span>${esc(t(lang, "pools.q"))} <b>${queued}</b></span>
+              <span>${esc(t(lang, "pools.sess"))} <b>${sessions}</b></span>
+              <span>${esc(t(lang, "pools.today"))} <b>${fmtInt(calls)}</b></span>
             </div>
             ${p.version ? `<span class="pool-ver trunc" title="${esc(p.version)}">${esc(p.version)}</span>` : ""}
           </div>
@@ -326,20 +342,21 @@ export function renderPools(snap) {
 
 /* ==================== NARROW NAV TABS ==================== */
 export function renderNavTabs(state) {
+  const lang = state.lang || "en";
   const counts = jobCounts(state.snapshot?.jobs);
   const modelsCount = arr(state.snapshot?.todayByModel).length;
   const poolsCount = arr(state.snapshot?.pools).length;
   const tabs = [
-    { id: "jobs", label: "Jobs", count: counts.running > 0 ? counts.running : counts.all, live: counts.running > 0 },
-    { id: "telemetry", label: "Telemetry", count: modelsCount, live: false },
-    { id: "infra", label: "Pools & Config", count: poolsCount, live: false },
+    { id: "jobs", label: t(lang, "nav.jobs"), count: counts.running > 0 ? counts.running : counts.all, live: counts.running > 0 },
+    { id: "telemetry", label: t(lang, "nav.telemetry"), count: modelsCount, live: false },
+    { id: "infra", label: t(lang, "nav.infra"), count: poolsCount, live: false },
   ];
   return tabs
     .map(
-      (t) => `
-      <button class="nav-tab${state.narrowTab === t.id ? " is-active" : ""}" data-act="nav-tab" data-tab="${t.id}">
-        <span>${t.label}</span>
-        <span class="tab-count${t.live ? " is-live" : ""}">${fmtInt(t.count)}</span>
+      (tab) => `
+      <button class="nav-tab${state.narrowTab === tab.id ? " is-active" : ""}" data-act="nav-tab" data-tab="${tab.id}">
+        <span>${esc(tab.label)}</span>
+        <span class="tab-count${tab.live ? " is-live" : ""}">${fmtInt(tab.count)}</span>
       </button>
     `,
     )
@@ -348,18 +365,19 @@ export function renderNavTabs(state) {
 
 /* ==================== JOB STREAM ==================== */
 export function renderJobFilters(state) {
+  const lang = state.lang || "en";
   const c = jobCounts(state.snapshot?.jobs);
   const pills = [
-    { id: "all", label: "All", n: c.all },
-    { id: "running", label: "Running", n: c.running },
-    { id: "completed", label: "Done", n: c.completed },
-    { id: "failed", label: "Failed", n: c.failed },
+    { id: "all", label: t(lang, "filter.all"), n: c.all },
+    { id: "running", label: t(lang, "filter.running"), n: c.running },
+    { id: "completed", label: t(lang, "filter.done"), n: c.completed },
+    { id: "failed", label: t(lang, "filter.failed"), n: c.failed },
   ];
   return pills
     .map(
       (p) => `
       <button class="pill-btn${state.jobFilter === p.id ? " is-active" : ""}" data-act="job-filter" data-filter="${p.id}">
-        <span>${p.label}</span>
+        <span>${esc(p.label)}</span>
         <span class="pill-cnt">${p.n}</span>
       </button>
     `,
@@ -368,25 +386,22 @@ export function renderJobFilters(state) {
 }
 
 export function renderJobList(state, now = Date.now()) {
+  const lang = state.lang || "en";
   const filtered = filterJobs(state.snapshot?.jobs, { filter: state.jobFilter, query: state.jobQuery });
   if (filtered.length === 0) {
     const hasAny = arr(state.snapshot?.jobs).length > 0;
     return `
       <div class="empty">
         ${icon(hasAny ? "search" : "layers", "ic-lg")}
-        <div class="empty-title">${hasAny ? "No matching jobs" : "No jobs recorded yet"}</div>
-        <div class="empty-sub">${
-          hasAny
-            ? "Try clearing the search query or switching status filter."
-            : "Dispatched Trihelm jobs will stream here live."
-        }</div>
+        <div class="empty-title">${esc(t(lang, hasAny ? "jobs.emptyMatch" : "jobs.emptyNone"))}</div>
+        <div class="empty-sub">${esc(t(lang, hasAny ? "jobs.emptyMatchSub" : "jobs.emptyNoneSub"))}</div>
       </div>
     `;
   }
 
   return filtered
     .map((j) => {
-      const sm = statusMeta(j.status);
+      const sm = statusMeta(j.status, lang);
       const selected = state.selectedJobId === j.jobId;
       const elapsed = liveElapsed(j, now, state.receivedAt);
       const isRun = isRunningStatus(j.status);
@@ -397,15 +412,15 @@ export function renderJobList(state, now = Date.now()) {
 
       const badges = [];
       if (j.reasoningEffort) badges.push(`<span class="badge">${esc(j.reasoningEffort)}</span>`);
-      if (j.verdict === "ACCEPTED") badges.push(`<span class="badge badge-ok">ACCEPTED</span>`);
-      else if (j.verdict === "REJECTED") badges.push(`<span class="badge badge-err">REJECTED</span>`);
-      else if (j.verdictMode) badges.push(`<span class="badge badge-info">Verdict</span>`);
-      if (j.rolledBack) badges.push(`<span class="badge badge-warn">Rolled Back</span>`);
-      if (violCount > 0) badges.push(`<span class="badge badge-err">${violCount} scope</span>`);
-      if (hookCount > 0) badges.push(`<span class="badge badge-warn">${hookCount} guard</span>`);
+      if (j.verdict === "ACCEPTED") badges.push(`<span class="badge badge-ok">${esc(t(lang, "common.accepted"))}</span>`);
+      else if (j.verdict === "REJECTED") badges.push(`<span class="badge badge-err">${esc(t(lang, "common.rejected"))}</span>`);
+      else if (j.verdictMode) badges.push(`<span class="badge badge-info">${esc(t(lang, "jobs.badgeVerdict"))}</span>`);
+      if (j.rolledBack) badges.push(`<span class="badge badge-warn">${esc(t(lang, "jobs.rolledBack"))}</span>`);
+      if (violCount > 0) badges.push(`<span class="badge badge-err">${esc(t(lang, "jobs.badgeScope", { n: violCount }))}</span>`);
+      if (hookCount > 0) badges.push(`<span class="badge badge-warn">${esc(t(lang, "jobs.badgeGuard", { n: hookCount }))}</span>`);
 
       const tokTotal = isNum(j.usage?.inputTokens) || isNum(j.usage?.outputTokens)
-        ? `${fmtTokens(num(j.usage?.inputTokens, 0) + num(j.usage?.outputTokens, 0))} tok`
+        ? t(lang, "jobs.tokens", { v: fmtTokens(num(j.usage?.inputTokens, 0) + num(j.usage?.outputTokens, 0)) })
         : "";
       const costStr = isNum(j.usage?.costUsd) ? fmtUsd(j.usage.costUsd) : "";
       const usageMini = [tokTotal, costStr].filter(Boolean).join(" · ");
@@ -414,7 +429,7 @@ export function renderJobList(state, now = Date.now()) {
       if (isRun && j.progress) {
         const bits = [];
         if (j.progress.stage) bits.push(j.progress.stage);
-        if (j.progress.latestTool) bits.push(`tool:${j.progress.latestTool}`);
+        if (j.progress.latestTool) bits.push(t(lang, "jobs.activityTool", { name: j.progress.latestTool }));
         if (j.progress.lastActivity) bits.push(j.progress.lastActivity);
         if (bits.length) {
           activity = `<div class="job-activity"><span class="trunc">${esc(bits.join(" · "))}</span></div>`;
@@ -429,8 +444,8 @@ export function renderJobList(state, now = Date.now()) {
         ? `<button class="btn btn-sm ${confirming ? "btn-danger-solid" : "btn-danger"}"
              data-act="cancel-job" data-job="${esc(j.jobId)}"
              ${cancellingNow ? "disabled" : ""}
-             title="${confirming ? "Click again to confirm cancellation" : "Cancel running job"}">
-             ${cancellingNow ? "Stopping…" : confirming ? "Confirm?" : "Cancel"}
+             title="${confirming ? esc(t(lang, "jobs.cancelConfirmTitle")) : esc(t(lang, "jobs.cancelTitle"))}">
+             ${cancellingNow ? t(lang, "jobs.stopping") : confirming ? t(lang, "jobs.confirm") : t(lang, "jobs.cancel")}
            </button>`
         : "";
 
@@ -464,23 +479,24 @@ export function renderJobList(state, now = Date.now()) {
 
 /* ==================== JOB INSPECTOR ==================== */
 export function renderInspector(state, now = Date.now()) {
+  const lang = state.lang || "en";
   const jobs = arr(state.snapshot?.jobs);
   const job = jobs.find((j) => j.jobId === state.selectedJobId) || null;
 
   if (!job) {
     return `
       <div class="insp-back">
-        <button class="btn btn-sm" data-act="close-inspector">${icon("back", "ic-sm")} Back to Jobs</button>
+        <button class="btn btn-sm" data-act="close-inspector">${icon("back", "ic-sm")} ${esc(t(lang, "insp.backToJobs"))}</button>
       </div>
       <div class="empty" style="padding:48px 18px">
         ${icon("terminal", "ic-lg")}
-        <div class="empty-title">No job selected</div>
-        <div class="empty-sub">Select any job from the stream to inspect telemetry, scope audits, guard blocks, and output.</div>
+        <div class="empty-title">${esc(t(lang, "insp.noJobTitle"))}</div>
+        <div class="empty-sub">${esc(t(lang, "insp.noJobSub"))}</div>
       </div>
     `;
   }
 
-  const sm = statusMeta(job.status);
+  const sm = statusMeta(job.status, lang);
   const elapsed = liveElapsed(job, now, state.receivedAt);
   const isRun = isRunningStatus(job.status);
   const confirming = state.confirmCancelId === job.jobId;
@@ -489,33 +505,33 @@ export function renderInspector(state, now = Date.now()) {
   const hasErr = Boolean(job.error || job.errorInfo);
 
   const tabs = [
-    { id: "overview", label: "Overview" },
-    { id: "metrics", label: "Metrics" },
-    { id: "scope", label: "Scope & Guards", badge: scopeAlerts > 0 ? scopeAlerts : null, warn: true },
-    { id: "output", label: "Output", dot: hasErr },
+    { id: "overview", label: t(lang, "insp.tabOverview") },
+    { id: "metrics", label: t(lang, "insp.tabMetrics") },
+    { id: "scope", label: t(lang, "insp.tabScope"), badge: scopeAlerts > 0 ? scopeAlerts : null, warn: true },
+    { id: "output", label: t(lang, "insp.tabOutput"), dot: hasErr },
   ];
 
   const tabHtml = tabs
     .map(
-      (t) => `
-      <button class="insp-tab${state.inspectorTab === t.id ? " is-active" : ""}" data-act="insp-tab" data-tab="${t.id}">
-        <span>${t.label}</span>
-        ${t.badge ? `<span class="badge badge-err" style="height:15px;padding:0 4px">${t.badge}</span>` : ""}
-        ${t.dot ? `<span class="dot" style="color:var(--err-tx)"></span>` : ""}
+      (tab) => `
+      <button class="insp-tab${state.inspectorTab === tab.id ? " is-active" : ""}" data-act="insp-tab" data-tab="${tab.id}">
+        <span>${esc(tab.label)}</span>
+        ${tab.badge ? `<span class="badge badge-err" style="height:15px;padding:0 4px">${tab.badge}</span>` : ""}
+        ${tab.dot ? `<span class="dot" style="color:var(--err-tx)"></span>` : ""}
       </button>
     `,
     )
     .join("");
 
   let bodyHtml = "";
-  if (state.inspectorTab === "overview") bodyHtml = renderInspOverview(job, elapsed);
-  else if (state.inspectorTab === "metrics") bodyHtml = renderInspMetrics(job);
-  else if (state.inspectorTab === "scope") bodyHtml = renderInspScope(job);
-  else bodyHtml = renderInspOutput(job);
+  if (state.inspectorTab === "overview") bodyHtml = renderInspOverview(job, elapsed, lang);
+  else if (state.inspectorTab === "metrics") bodyHtml = renderInspMetrics(job, lang);
+  else if (state.inspectorTab === "scope") bodyHtml = renderInspScope(job, lang);
+  else bodyHtml = renderInspOutput(job, lang);
 
   return `
     <div class="insp-back">
-      <button class="btn btn-sm" data-act="close-inspector">${icon("back", "ic-sm")} Jobs</button>
+      <button class="btn btn-sm" data-act="close-inspector">${icon("back", "ic-sm")} ${esc(t(lang, "insp.backJobs"))}</button>
       <span class="trunc" style="flex:1;color:var(--tx-2)">${esc(job.taskId || shortId(job.jobId, 12))}</span>
     </div>
     <div class="insp-hd">
@@ -531,19 +547,20 @@ export function renderInspector(state, now = Date.now()) {
             isRun
               ? `<button class="btn btn-sm ${confirming ? "btn-danger-solid" : "btn-danger"}"
                    data-act="cancel-job" data-job="${esc(job.jobId)}"
+                   title="${confirming ? esc(t(lang, "jobs.cancelConfirmTitle")) : esc(t(lang, "jobs.cancelTitle"))}"
                    ${cancellingNow ? "disabled" : ""}>
-                   ${cancellingNow ? "Stopping…" : confirming ? "Confirm?" : "Cancel"}
+                   ${cancellingNow ? t(lang, "jobs.stopping") : confirming ? t(lang, "jobs.confirm") : t(lang, "jobs.cancel")}
                  </button>`
               : ""
           }
         </div>
       </div>
       <div class="insp-id-row">
-        <button class="copy-chip" data-act="copy" data-copy="${esc(job.jobId)}" title="Copy full Job ID">
+        <button class="copy-chip" data-act="copy" data-copy="${esc(job.jobId)}" title="${esc(t(lang, "insp.copyJobId"))}">
           <span class="trunc">${esc(job.jobId)}</span>
           ${icon("copy", "ic-sm")}
         </button>
-        ${job.workerId ? `<span class="mono">worker:${esc(job.workerId)}</span>` : ""}
+        ${job.workerId ? `<span class="mono">${esc(t(lang, "insp.worker", { id: job.workerId }))}</span>` : ""}
       </div>
     </div>
     <div class="insp-tabs">${tabHtml}</div>
@@ -551,7 +568,7 @@ export function renderInspector(state, now = Date.now()) {
   `;
 }
 
-function renderInspOverview(job, elapsed) {
+function renderInspOverview(job, elapsed, lang = "en") {
   const timeoutPct = isNum(job.timeoutMs) && job.timeoutMs > 0 ? clamp((elapsed / job.timeoutMs) * 100, 0, 100) : null;
   const p = job.progress;
 
@@ -559,13 +576,13 @@ function renderInspOverview(job, elapsed) {
     ? `
       <div class="sub-card">
         <div class="sub-card-title">
-          <span>Live Activity</span>
+          <span>${esc(t(lang, "insp.liveActivity"))}</span>
           ${p.stage ? `<span class="badge badge-info">${esc(p.stage)}</span>` : ""}
         </div>
         <div class="kv-grid">
-          ${p.latestTool ? `<div class="kv"><span class="kv-k">Latest Tool</span><span class="kv-v mono">${esc(p.latestTool)}</span></div>` : ""}
-          ${isNum(p.assistantTurns) ? `<div class="kv"><span class="kv-k">Turns / Tools</span><span class="kv-v mono">${p.assistantTurns} turns · ${num(p.toolCallCount, 0)} calls</span></div>` : ""}
-          ${p.lastActivity ? `<div class="kv span-2"><span class="kv-k">Last Activity</span><span class="kv-v">${esc(p.lastActivity)}</span></div>` : ""}
+          ${p.latestTool ? `<div class="kv"><span class="kv-k">${esc(t(lang, "insp.latestTool"))}</span><span class="kv-v mono">${esc(p.latestTool)}</span></div>` : ""}
+          ${isNum(p.assistantTurns) ? `<div class="kv"><span class="kv-k">${esc(t(lang, "insp.turnsTools"))}</span><span class="kv-v mono">${esc(t(lang, "insp.turnsCalls", { turns: p.assistantTurns, calls: num(p.toolCallCount, 0) }))}</span></div>` : ""}
+          ${p.lastActivity ? `<div class="kv span-2"><span class="kv-k">${esc(t(lang, "insp.lastActivity"))}</span><span class="kv-v">${esc(p.lastActivity)}</span></div>` : ""}
         </div>
       </div>
     `
@@ -573,49 +590,49 @@ function renderInspOverview(job, elapsed) {
 
   const verdictBadge =
     job.verdict === "ACCEPTED"
-      ? `<span class="badge badge-ok">ACCEPTED</span>`
+      ? `<span class="badge badge-ok">${esc(t(lang, "common.accepted"))}</span>`
       : job.verdict === "REJECTED"
-        ? `<span class="badge badge-err">REJECTED</span>`
+        ? `<span class="badge badge-err">${esc(t(lang, "common.rejected"))}</span>`
         : job.verdictMode
-          ? `<span class="badge badge-info">Verdict Mode</span>`
-          : `<span style="color:var(--tx-3)">Standard</span>`;
+          ? `<span class="badge badge-info">${esc(t(lang, "insp.verdictMode"))}</span>`
+          : `<span style="color:var(--tx-3)">${esc(t(lang, "insp.standard"))}</span>`;
 
   return `
     ${progressCard}
     <div class="kv-grid">
       <div class="kv span-2">
-        <span class="kv-k">Model & Reasoning</span>
+        <span class="kv-k">${esc(t(lang, "insp.modelReasoning"))}</span>
         <span class="kv-v">
-          <span class="mono">${esc(job.model || "default")}</span>
+          <span class="mono">${esc(job.model || t(lang, "common.default"))}</span>
           ${job.reasoningEffort ? `<span class="badge">${esc(job.reasoningEffort)}</span>` : ""}
         </span>
       </div>
       <div class="kv">
-        <span class="kv-k">Verdict</span>
+        <span class="kv-k">${esc(t(lang, "insp.verdict"))}</span>
         <span class="kv-v">${verdictBadge}</span>
       </div>
       <div class="kv">
-        <span class="kv-k">Checkpoint</span>
+        <span class="kv-k">${esc(t(lang, "insp.checkpoint"))}</span>
         <span class="kv-v">
           ${job.checkpointId ? `<span class="mono">${esc(shortId(job.checkpointId, 10))}</span>` : `<span style="color:var(--tx-3)">—</span>`}
-          ${job.rolledBack ? `<span class="badge badge-warn">${icon("rollback", "ic-sm")} Rolled Back</span>` : ""}
+          ${job.rolledBack ? `<span class="badge badge-warn">${icon("rollback", "ic-sm")} ${esc(t(lang, "common.rolledBack"))}</span>` : ""}
         </span>
       </div>
       ${
         job.acceptance
-          ? `<div class="kv span-2"><span class="kv-k">Acceptance Criteria</span><span class="kv-v">${esc(job.acceptance)}</span></div>`
+          ? `<div class="kv span-2"><span class="kv-k">${esc(t(lang, "insp.acceptance"))}</span><span class="kv-v">${esc(job.acceptance)}</span></div>`
           : ""
       }
       <div class="kv span-2">
-        <span class="kv-k">Working Directory</span>
+        <span class="kv-k">${esc(t(lang, "insp.cwd"))}</span>
         <span class="kv-v mono">${esc(job.cwd ? prettyPath(job.cwd) : "—")}</span>
       </div>
       ${
         job.sessionId
           ? `<div class="kv span-2">
-              <span class="kv-k">Session ID</span>
+              <span class="kv-k">${esc(t(lang, "insp.sessionId"))}</span>
               <span class="kv-v">
-                <button class="copy-chip" data-act="copy" data-copy="${esc(job.sessionId)}" title="Copy Session ID">
+                <button class="copy-chip" data-act="copy" data-copy="${esc(job.sessionId)}" title="${esc(t(lang, "insp.copySessionId"))}">
                   <span class="trunc">${esc(job.sessionId)}</span>${icon("copy", "ic-sm")}
                 </button>
               </span>
@@ -625,9 +642,9 @@ function renderInspOverview(job, elapsed) {
       ${
         job.threadId
           ? `<div class="kv span-2">
-              <span class="kv-k">Thread ID</span>
+              <span class="kv-k">${esc(t(lang, "insp.threadId"))}</span>
               <span class="kv-v">
-                <button class="copy-chip" data-act="copy" data-copy="${esc(job.threadId)}" title="Copy Thread ID">
+                <button class="copy-chip" data-act="copy" data-copy="${esc(job.threadId)}" title="${esc(t(lang, "insp.copyThreadId"))}">
                   <span class="trunc">${esc(job.threadId)}</span>${icon("copy", "ic-sm")}
                 </button>
               </span>
@@ -635,11 +652,11 @@ function renderInspOverview(job, elapsed) {
           : ""
       }
       <div class="kv">
-        <span class="kv-k">Started</span>
+        <span class="kv-k">${esc(t(lang, "insp.started"))}</span>
         <span class="kv-v mono">${esc(fmtClock(toMs(job.startedAt)))}</span>
       </div>
       <div class="kv">
-        <span class="kv-k">${job.finishedAt ? "Finished" : "Updated"}</span>
+        <span class="kv-k">${esc(t(lang, job.finishedAt ? "insp.finished" : "insp.updated"))}</span>
         <span class="kv-v mono">${esc(fmtClock(toMs(job.finishedAt || job.updatedAt)))}</span>
       </div>
     </div>
@@ -647,7 +664,7 @@ function renderInspOverview(job, elapsed) {
       timeoutPct !== null
         ? `<div class="sub-card">
             <div class="sub-card-title">
-              <span>Timeout Budget</span>
+              <span>${esc(t(lang, "insp.timeoutBudget"))}</span>
               <span class="mono">${esc(fmtDuration(elapsed))} / ${esc(fmtDuration(job.timeoutMs))}</span>
             </div>
             <div class="prog-bar ${timeoutPct > 85 ? "bar-err" : timeoutPct > 65 ? "bar-warn" : "bar-info"}">
@@ -659,7 +676,7 @@ function renderInspOverview(job, elapsed) {
   `;
 }
 
-function renderInspMetrics(job) {
+function renderInspMetrics(job, lang = "en") {
   const u = job.usage || {};
   const p = job.progress || {};
   const input = num(u.inputTokens, 0);
@@ -675,20 +692,20 @@ function renderInspMetrics(job) {
   return `
     <div class="sub-card">
       <div class="sub-card-title">
-        <span>Token Composition</span>
-        <span class="mono">${esc(fmtTokens(totalTok))} total</span>
+        <span>${esc(t(lang, "metrics.tokenComposition"))}</span>
+        <span class="mono">${esc(t(lang, "metrics.total", { total: fmtTokens(totalTok) }))}</span>
       </div>
-      <div class="tok-bar" title="Token breakdown">
+      <div class="tok-bar" title="${esc(t(lang, "metrics.tokenBreakdown"))}">
         ${uncached > 0 ? `<span class="tok-seg-uncached" style="width:${pct(uncached)}%"></span>` : ""}
         ${cached > 0 ? `<span class="tok-seg-cached" style="width:${pct(cached)}%"></span>` : ""}
         ${output > 0 ? `<span class="tok-seg-out" style="width:${pct(output)}%"></span>` : ""}
         ${thinking > 0 ? `<span class="tok-seg-think" style="width:${pct(thinking)}%"></span>` : ""}
       </div>
       <div class="tok-legend mono">
-        <span class="legend-item"><i class="legend-sw tok-seg-uncached"></i>Uncached ${esc(fmtTokens(uncached))}</span>
-        <span class="legend-item"><i class="legend-sw tok-seg-cached"></i>Cached ${esc(fmtTokens(cached))}</span>
-        <span class="legend-item"><i class="legend-sw tok-seg-out"></i>Output ${esc(fmtTokens(output))}</span>
-        ${thinking > 0 ? `<span class="legend-item"><i class="legend-sw tok-seg-think"></i>Think ${esc(fmtTokens(thinking))}</span>` : ""}
+        <span class="legend-item"><i class="legend-sw tok-seg-uncached"></i>${esc(t(lang, "metrics.uncached"))} ${esc(fmtTokens(uncached))}</span>
+        <span class="legend-item"><i class="legend-sw tok-seg-cached"></i>${esc(t(lang, "metrics.cached"))} ${esc(fmtTokens(cached))}</span>
+        <span class="legend-item"><i class="legend-sw tok-seg-out"></i>${esc(t(lang, "metrics.output"))} ${esc(fmtTokens(output))}</span>
+        ${thinking > 0 ? `<span class="legend-item"><i class="legend-sw tok-seg-think"></i>${esc(t(lang, "metrics.think"))} ${esc(fmtTokens(thinking))}</span>` : ""}
       </div>
     </div>
 
@@ -696,7 +713,7 @@ function renderInspMetrics(job) {
       cachePct !== null
         ? `<div class="sub-card">
             <div class="sub-card-title">
-              <span>Prompt Cache Hit Rate</span>
+              <span>${esc(t(lang, "metrics.cacheHitRate"))}</span>
               <span class="mono" style="color:var(--ok-tx)">${esc(fmtPct(cachePct, 1))}</span>
             </div>
             <div class="prog-bar bar-ok">
@@ -707,20 +724,20 @@ function renderInspMetrics(job) {
     }
 
     <div class="stat-tiles">
-      <div class="stat-tile"><div class="stat-tile-k">Cost</div><div class="stat-tile-v">${esc(fmtUsd(u.costUsd))}</div></div>
-      <div class="stat-tile"><div class="stat-tile-k">Input Tok</div><div class="stat-tile-v">${esc(fmtTokens(u.inputTokens))}</div></div>
-      <div class="stat-tile"><div class="stat-tile-k">Output Tok</div><div class="stat-tile-v">${esc(fmtTokens(u.outputTokens))}</div></div>
-      <div class="stat-tile"><div class="stat-tile-k">Turns</div><div class="stat-tile-v">${isNum(p.assistantTurns) ? fmtInt(p.assistantTurns) : "—"}</div></div>
-      <div class="stat-tile"><div class="stat-tile-k">Tool Calls</div><div class="stat-tile-v">${isNum(p.toolCallCount) ? fmtInt(p.toolCallCount) : "—"}</div></div>
-      <div class="stat-tile"><div class="stat-tile-k">Commands</div><div class="stat-tile-v">${isNum(p.commandsRun) ? fmtInt(p.commandsRun) : "—"}</div></div>
-      <div class="stat-tile"><div class="stat-tile-k">Files Chg</div><div class="stat-tile-v">${isNum(p.filesChanged) ? fmtInt(p.filesChanged) : "—"}</div></div>
-      <div class="stat-tile"><div class="stat-tile-k">Thought Ch</div><div class="stat-tile-v">${esc(fmtChars(p.thoughtChars))}</div></div>
-      <div class="stat-tile"><div class="stat-tile-k">Response Ch</div><div class="stat-tile-v">${esc(fmtChars(p.responseChars))}</div></div>
+      <div class="stat-tile"><div class="stat-tile-k">${esc(t(lang, "metrics.cost"))}</div><div class="stat-tile-v">${esc(fmtUsd(u.costUsd))}</div></div>
+      <div class="stat-tile"><div class="stat-tile-k">${esc(t(lang, "metrics.inputTok"))}</div><div class="stat-tile-v">${esc(fmtTokens(u.inputTokens))}</div></div>
+      <div class="stat-tile"><div class="stat-tile-k">${esc(t(lang, "metrics.outputTok"))}</div><div class="stat-tile-v">${esc(fmtTokens(u.outputTokens))}</div></div>
+      <div class="stat-tile"><div class="stat-tile-k">${esc(t(lang, "metrics.turns"))}</div><div class="stat-tile-v">${isNum(p.assistantTurns) ? fmtInt(p.assistantTurns) : "—"}</div></div>
+      <div class="stat-tile"><div class="stat-tile-k">${esc(t(lang, "metrics.toolCalls"))}</div><div class="stat-tile-v">${isNum(p.toolCallCount) ? fmtInt(p.toolCallCount) : "—"}</div></div>
+      <div class="stat-tile"><div class="stat-tile-k">${esc(t(lang, "metrics.commands"))}</div><div class="stat-tile-v">${isNum(p.commandsRun) ? fmtInt(p.commandsRun) : "—"}</div></div>
+      <div class="stat-tile"><div class="stat-tile-k">${esc(t(lang, "metrics.filesChg"))}</div><div class="stat-tile-v">${isNum(p.filesChanged) ? fmtInt(p.filesChanged) : "—"}</div></div>
+      <div class="stat-tile"><div class="stat-tile-k">${esc(t(lang, "metrics.thoughtCh"))}</div><div class="stat-tile-v">${esc(fmtChars(p.thoughtChars))}</div></div>
+      <div class="stat-tile"><div class="stat-tile-k">${esc(t(lang, "metrics.responseCh"))}</div><div class="stat-tile-v">${esc(fmtChars(p.responseChars))}</div></div>
     </div>
   `;
 }
 
-function renderInspScope(job) {
+function renderInspScope(job, lang = "en") {
   const sa = job.scopeAudit;
   const violations = arr(sa?.violations);
   const diff = sa?.diffStat;
@@ -756,13 +773,13 @@ function renderInspScope(job) {
     diffHtml = `
       <div class="sub-card">
         <div class="sub-card-title">
-          <span>Scope Audit</span>
-          <span class="badge ${sa.enforced ? "badge-info" : ""}">${sa.enforced ? "Enforced" : "Advisory"}</span>
+          <span>${esc(t(lang, "scope.audit"))}</span>
+          <span class="badge ${sa.enforced ? "badge-info" : ""}">${esc(t(lang, sa.enforced ? "scope.enforced" : "scope.advisory"))}</span>
         </div>
         ${
           diff
             ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:11.5px">
-                <span>${diffFiles.length || changed.length} files modified</span>
+                <span>${esc(t(lang, "scope.filesModified", { n: diffFiles.length || changed.length }))}</span>
                 <span><span class="diff-add">+${fmtInt(added)}</span> <span class="diff-del">-${fmtInt(deleted)}</span></span>
               </div>
               ${
@@ -773,7 +790,7 @@ function renderInspScope(job) {
                     </div>`
                   : ""
               }`
-            : `<div style="font-size:11.5px;color:var(--tx-3)">${changed.length} changed files recorded</div>`
+            : `<div style="font-size:11.5px;color:var(--tx-3)">${esc(t(lang, "scope.changedRecorded", { n: changed.length }))}</div>`
         }
         ${fileRows ? `<div class="file-list">${fileRows}</div>` : ""}
       </div>
@@ -781,8 +798,8 @@ function renderInspScope(job) {
   } else {
     diffHtml = `
       <div class="sub-card">
-        <div class="sub-card-title"><span>Scope Audit</span></div>
-        <div style="font-size:11.5px;color:var(--tx-3)">No scope audit data for this job.</div>
+        <div class="sub-card-title"><span>${esc(t(lang, "scope.audit"))}</span></div>
+        <div style="font-size:11.5px;color:var(--tx-3)">${esc(t(lang, "scope.noAudit"))}</div>
       </div>
     `;
   }
@@ -792,7 +809,7 @@ function renderInspScope(job) {
       ? `
         <div class="sub-card is-err">
           <div class="sub-card-title" style="color:var(--err-tx)">
-            <span>Scope Violations (${violations.length})</span>
+            <span>${esc(t(lang, "scope.violations", { n: violations.length }))}</span>
             ${icon("alert", "ic-sm")}
           </div>
           ${violations
@@ -800,7 +817,11 @@ function renderInspScope(job) {
               (v) => `
               <div style="padding:5px 7px;border-radius:4px;background:var(--bg-1);border:1px solid var(--err-bd);font-size:11px">
                 <div class="mono" style="font-weight:600;color:var(--err-tx)">${esc(v.path)}</div>
-                <div style="color:var(--tx-2);margin-top:2px">${esc(v.reason)}${v.matchedRule ? ` · rule <span class="mono">${esc(v.matchedRule)}</span>` : ""}</div>
+                <div style="color:var(--tx-2);margin-top:2px">${esc(v.reason)}${
+                  v.matchedRule
+                    ? ` · ${esc(t(lang, "scope.ruleLabel"))} <span class="mono">${esc(v.matchedRule)}</span>`
+                    : ""
+                }</div>
               </div>
             `,
             )
@@ -812,15 +833,15 @@ function renderInspScope(job) {
   const hookHtml = `
     <div class="sub-card${hooks.length > 0 ? " is-warn" : ""}">
       <div class="sub-card-title">
-        <span>PreToolUse Guard Blocks (${hooks.length})</span>
+        <span>${esc(t(lang, "scope.guardBlocks", { n: hooks.length }))}</span>
         ${icon("shield", "ic-sm")}
       </div>
       ${
         hooks.length === 0
-          ? `<div style="font-size:11.5px;color:var(--tx-3)">No blocked tool calls.</div>`
+          ? `<div style="font-size:11.5px;color:var(--tx-3)">${esc(t(lang, "scope.noBlocks"))}</div>`
           : `<div class="tbl-wrap" style="background:var(--bg-1);border-radius:4px;border:1px solid var(--bd-2)">
               <table class="tbl">
-                <thead><tr><th>Time</th><th>Tool</th><th>Paths / Reason</th></tr></thead>
+                <thead><tr><th>${esc(t(lang, "scope.time"))}</th><th>${esc(t(lang, "scope.tool"))}</th><th>${esc(t(lang, "scope.pathsReason"))}</th></tr></thead>
                 <tbody>
                   ${hooks
                     .map(
@@ -846,7 +867,7 @@ function renderInspScope(job) {
   return `${violHtml}${diffHtml}${hookHtml}`;
 }
 
-function renderInspOutput(job) {
+function renderInspOutput(job, lang = "en") {
   const parts = [];
 
   if (job.error || job.errorInfo) {
@@ -854,12 +875,12 @@ function renderInspOutput(job) {
     parts.push(`
       <div class="sub-card is-err">
         <div class="sub-card-title" style="color:var(--err-tx)">
-          <span>Error${ei.errorKind ? ` · ${esc(ei.errorKind)}` : ""}</span>
-          ${isNum(ei.cap) ? `<span class="badge badge-err">cap ${ei.cap}</span>` : ""}
+          <span>${esc(ei.errorKind ? t(lang, "output.errorKind", { kind: ei.errorKind }) : t(lang, "output.error"))}</span>
+          ${isNum(ei.cap) ? `<span class="badge badge-err">${esc(t(lang, "output.cap", { cap: ei.cap }))}</span>` : ""}
         </div>
         ${ei.reason ? `<div style="font-size:11.5px;font-weight:600;color:var(--tx-1)">${esc(ei.reason)}</div>` : ""}
         ${job.error ? `<pre class="code-pre" style="border-color:var(--err-bd)">${esc(job.error)}</pre>` : ""}
-        ${ei.hint ? `<div style="font-size:11px;color:var(--tx-2)">Hint: ${esc(ei.hint)}</div>` : ""}
+        ${ei.hint ? `<div style="font-size:11px;color:var(--tx-2)">${esc(t(lang, "output.hint", { hint: ei.hint }))}</div>` : ""}
       </div>
     `);
   }
@@ -875,9 +896,9 @@ function renderInspOutput(job) {
           </div>
         </div>
         <div style="display:flex;align-items:center;gap:4px;flex-shrink:0">
-          <button class="btn btn-sm btn-icon" data-act="copy" data-copy="${esc(job.outputFile)}" title="Copy output path">${icon("copy", "ic-sm")}</button>
-          <button class="btn btn-sm btn-primary" data-act="open-file" data-path="${esc(job.outputFile)}" title="Open output file in Antigravity side pane">
-            ${icon("external", "ic-sm")} Open File
+          <button class="btn btn-sm btn-icon" data-act="copy" data-copy="${esc(job.outputFile)}" title="${esc(t(lang, "output.copyOutputPath"))}">${icon("copy", "ic-sm")}</button>
+          <button class="btn btn-sm btn-primary" data-act="open-file" data-path="${esc(job.outputFile)}" title="${esc(t(lang, "output.openFileTitle"))}">
+            ${icon("external", "ic-sm")} ${esc(t(lang, "output.openFile"))}
           </button>
         </div>
       </div>
@@ -888,8 +909,8 @@ function renderInspOutput(job) {
     parts.push(`
       <div class="sub-card">
         <div class="sub-card-title">
-          <span>Response Preview</span>
-          <button class="btn btn-sm" data-act="copy" data-copy="${esc(job.responsePreview)}">${icon("copy", "ic-sm")} Copy</button>
+          <span>${esc(t(lang, "output.responsePreview"))}</span>
+          <button class="btn btn-sm" data-act="copy" data-copy="${esc(job.responsePreview)}">${icon("copy", "ic-sm")} ${esc(t(lang, "output.copy"))}</button>
         </div>
         <pre class="code-pre">${esc(job.responsePreview)}</pre>
       </div>
@@ -900,8 +921,8 @@ function renderInspOutput(job) {
     return `
       <div class="empty">
         ${icon("file", "ic-lg")}
-        <div class="empty-title">No output yet</div>
-        <div class="empty-sub">${isRunningStatus(job.status) ? "Waiting for response output from running worker." : "No response preview or output file captured."}</div>
+        <div class="empty-title">${esc(t(lang, "output.emptyTitle"))}</div>
+        <div class="empty-sub">${esc(t(lang, isRunningStatus(job.status) ? "output.emptyRunning" : "output.emptyNone"))}</div>
       </div>
     `;
   }
@@ -909,16 +930,16 @@ function renderInspOutput(job) {
 }
 
 /* ==================== MODEL TELEMETRY TABLE ==================== */
-export function renderModelTelemetry(snap) {
+export function renderModelTelemetry(snap, lang = "en") {
   const rows = arr(snap?.todayByModel);
   if (rows.length === 0) {
     return `
       <div class="panel-hd">
-        <div class="panel-title">${icon("gauge", "ic-sm")} Model Telemetry <span class="panel-sub">Today</span></div>
+        <div class="panel-title">${icon("gauge", "ic-sm")} ${esc(t(lang, "telemetry.title"))} <span class="panel-sub">${esc(t(lang, "telemetry.today"))}</span></div>
       </div>
       <div class="empty">
-        <div class="empty-title">No model calls recorded today</div>
-        <div class="empty-sub">Per-model latency, cache hit rate, and cost metrics will appear here.</div>
+        <div class="empty-title">${esc(t(lang, "telemetry.emptyTitle"))}</div>
+        <div class="empty-sub">${esc(t(lang, "telemetry.emptySub"))}</div>
       </div>
     `;
   }
@@ -978,19 +999,19 @@ export function renderModelTelemetry(snap) {
 
   return `
     <div class="panel-hd">
-      <div class="panel-title">${icon("gauge", "ic-sm")} Model Telemetry <span class="panel-sub">${sorted.length} active today</span></div>
+      <div class="panel-title">${icon("gauge", "ic-sm")} ${esc(t(lang, "telemetry.title"))} <span class="panel-sub">${esc(t(lang, "telemetry.activeToday", { n: sorted.length }))}</span></div>
     </div>
     <div class="tbl-wrap">
       <table class="tbl">
         <thead>
           <tr>
-            <th>Model</th>
-            <th class="r">Calls<span class="hide-sm"> (Ok/Err)</span></th>
-            <th>Success</th>
-            <th>Cache<span class="hide-sm"> Hit</span></th>
-            <th class="r hide-sm">In / Out</th>
-            <th class="r hide-sm">Avg Lat</th>
-            <th class="r">Cost</th>
+            <th>${esc(t(lang, "telemetry.model"))}</th>
+            <th class="r">${esc(t(lang, "telemetry.calls"))}<span class="hide-sm">${esc(t(lang, "telemetry.okErrSuffix"))}</span></th>
+            <th>${esc(t(lang, "telemetry.success"))}</th>
+            <th>${esc(t(lang, "telemetry.cache"))}<span class="hide-sm">${esc(t(lang, "telemetry.hitSuffix"))}</span></th>
+            <th class="r hide-sm">${esc(t(lang, "telemetry.inOut"))}</th>
+            <th class="r hide-sm">${esc(t(lang, "telemetry.avgLat"))}</th>
+            <th class="r">${esc(t(lang, "telemetry.cost"))}</th>
           </tr>
         </thead>
         <tbody>${body}</tbody>
@@ -1000,16 +1021,16 @@ export function renderModelTelemetry(snap) {
 }
 
 /* ==================== ADAPTIVE ROUTING MATRIX ==================== */
-export function renderRoutingMatrix(snap) {
+export function renderRoutingMatrix(snap, lang = "en") {
   const stats = arr(snap?.routingStats);
   if (stats.length === 0) {
     return `
       <div class="panel-hd">
-        <div class="panel-title">${icon("grid", "ic-sm")} Adaptive Routing Matrix</div>
+        <div class="panel-title">${icon("grid", "ic-sm")} ${esc(t(lang, "routing.title"))}</div>
       </div>
       <div class="empty">
-        <div class="empty-title">No routing samples yet</div>
-        <div class="empty-sub">Clean run rates and latency per taskType × pool accumulate as jobs finish.</div>
+        <div class="empty-title">${esc(t(lang, "routing.emptyTitle"))}</div>
+        <div class="empty-sub">${esc(t(lang, "routing.emptySub"))}</div>
       </div>
     `;
   }
@@ -1070,11 +1091,11 @@ export function renderRoutingMatrix(snap) {
 
   return `
     <div class="panel-hd">
-      <div class="panel-title">${icon("grid", "ic-sm")} Adaptive Routing Matrix <span class="panel-sub">taskType × pool clean-rate & latency</span></div>
+      <div class="panel-title">${icon("grid", "ic-sm")} ${esc(t(lang, "routing.title"))} <span class="panel-sub">${esc(t(lang, "routing.subtitle"))}</span></div>
     </div>
     <div class="tbl-wrap">
       <table class="tbl">
-        <thead><tr><th>Task Type</th>${headerCells}</tr></thead>
+        <thead><tr><th>${esc(t(lang, "routing.taskType"))}</th>${headerCells}</tr></thead>
         <tbody>${bodyRows}</tbody>
       </table>
     </div>
@@ -1082,16 +1103,16 @@ export function renderRoutingMatrix(snap) {
 }
 
 /* ==================== WORKTREES & PROFILE ==================== */
-export function renderWorktrees(snap) {
+export function renderWorktrees(snap, lang = "en") {
   const wts = arr(snap?.worktrees);
   if (wts.length === 0) {
     return `
       <div class="panel-hd">
-        <div class="panel-title">${icon("branch", "ic-sm")} Worktrees & Checkpoints</div>
+        <div class="panel-title">${icon("branch", "ic-sm")} ${esc(t(lang, "worktrees.title"))}</div>
       </div>
       <div class="empty">
-        <div class="empty-title">No isolated worktrees</div>
-        <div class="empty-sub">Active Git worktrees and rollback checkpoints appear here.</div>
+        <div class="empty-title">${esc(t(lang, "worktrees.emptyTitle"))}</div>
+        <div class="empty-sub">${esc(t(lang, "worktrees.emptySub"))}</div>
       </div>
     `;
   }
@@ -1112,14 +1133,14 @@ export function renderWorktrees(snap) {
               conflict
                 ? `<span class="badge badge-err">${esc(w.conflictStatus)}</span>`
                 : dirty > 0
-                  ? `<span class="badge badge-warn">${dirty} dirty</span>`
-                  : `<span class="badge badge-ok">clean</span>`
+                  ? `<span class="badge badge-warn">${esc(t(lang, "worktrees.dirty", { n: dirty }))}</span>`
+                  : `<span class="badge badge-ok">${esc(t(lang, "worktrees.clean"))}</span>`
             }
           </div>
           <div class="wt-meta">
             <span class="mono trunc" style="max-width:210px" title="${esc(w.path)}">${esc(prettyPath(w.path))}</span>
             <span>·</span>
-            <span class="mono">${ckpts} ckpt${ckpts === 1 ? "" : "s"}</span>
+            <span class="mono">${esc(t(lang, ckpts === 1 ? "worktrees.ckpt" : "worktrees.ckpts", { n: ckpts }))}</span>
             ${w.latestCheckpointId ? `<span class="mono" style="color:var(--tx-2)">#${esc(shortId(w.latestCheckpointId, 8))}</span>` : ""}
           </div>
         </div>
@@ -1129,21 +1150,21 @@ export function renderWorktrees(snap) {
 
   return `
     <div class="panel-hd">
-      <div class="panel-title">${icon("branch", "ic-sm")} Worktrees & Checkpoints <span class="panel-sub">${wts.length}</span></div>
+      <div class="panel-title">${icon("branch", "ic-sm")} ${esc(t(lang, "worktrees.title"))} <span class="panel-sub">${wts.length}</span></div>
     </div>
     <div class="wt-list">${rows}</div>
   `;
 }
 
-export function renderProfile(snap) {
+export function renderProfile(snap, lang = "en") {
   const p = snap?.profile;
   if (!p) {
     return `
       <div class="panel-hd">
-        <div class="panel-title">${icon("sparkle", "ic-sm")} Active Profile</div>
+        <div class="panel-title">${icon("sparkle", "ic-sm")} ${esc(t(lang, "profile.title"))}</div>
       </div>
       <div class="empty">
-        <div class="empty-title">No profile loaded</div>
+        <div class="empty-title">${esc(t(lang, "profile.empty"))}</div>
       </div>
     `;
   }
@@ -1153,43 +1174,43 @@ export function renderProfile(snap) {
 
   return `
     <div class="panel-hd">
-      <div class="panel-title">${icon("sparkle", "ic-sm")} Active Profile</div>
-      ${p.primaryCodingPool ? `<span class="badge ${poolBadgeClass(p.primaryCodingPool)}">Primary: ${esc(p.primaryCodingPool)}</span>` : ""}
+      <div class="panel-title">${icon("sparkle", "ic-sm")} ${esc(t(lang, "profile.title"))}</div>
+      ${p.primaryCodingPool ? `<span class="badge ${poolBadgeClass(p.primaryCodingPool)}">${esc(t(lang, "profile.primary", { pool: p.primaryCodingPool }))}</span>` : ""}
     </div>
     <div class="profile-body">
       <div class="kv-grid">
         <div class="kv">
-          <span class="kv-k">Active Coding Pools</span>
+          <span class="kv-k">${esc(t(lang, "profile.activePools"))}</span>
           <div class="pill-list">
             ${activePools.length ? activePools.map((x) => `<span class="badge ${poolBadgeClass(x)}">${esc(x)}</span>`).join("") : `<span style="color:var(--tx-3)">—</span>`}
           </div>
         </div>
         <div class="kv">
-          <span class="kv-k">Available Backends</span>
+          <span class="kv-k">${esc(t(lang, "profile.availableBackends"))}</span>
           <div class="pill-list">
             ${availBackends.length ? availBackends.map((x) => `<span class="badge">${esc(x)}</span>`).join("") : `<span style="color:var(--tx-3)">—</span>`}
           </div>
         </div>
         <div class="kv">
-          <span class="kv-k">Codex Daily</span>
+          <span class="kv-k">${esc(t(lang, "profile.codexDaily"))}</span>
           <span class="kv-v mono">${esc(p.codexDailyModel || "—")}${p.codexDailyEffort ? ` <span class="badge">${esc(p.codexDailyEffort)}</span>` : ""}</span>
         </div>
         <div class="kv">
-          <span class="kv-k">Codex Heavy</span>
+          <span class="kv-k">${esc(t(lang, "profile.codexHeavy"))}</span>
           <span class="kv-v mono">${esc(p.codexHeavyModel || "—")}${p.codexHeavyEffort ? ` <span class="badge">${esc(p.codexHeavyEffort)}</span>` : ""}</span>
         </div>
         <div class="kv">
-          <span class="kv-k">Image Model</span>
+          <span class="kv-k">${esc(t(lang, "profile.imageModel"))}</span>
           <span class="kv-v mono">${esc(p.codexImageModel || "—")}</span>
         </div>
         <div class="kv">
-          <span class="kv-k">UI Model</span>
+          <span class="kv-k">${esc(t(lang, "profile.uiModel"))}</span>
           <span class="kv-v mono">${esc(p.uiModel || "—")}</span>
         </div>
         ${
           p.profilePath
             ? `<div class="kv span-2">
-                <span class="kv-k">Profile Path</span>
+                <span class="kv-k">${esc(t(lang, "profile.profilePath"))}</span>
                 <span class="kv-v mono trunc" title="${esc(p.profilePath)}">${esc(prettyPath(p.profilePath))}</span>
               </div>`
             : ""
@@ -1200,36 +1221,65 @@ export function renderProfile(snap) {
 }
 
 /* ==================== MARKDOWN SNAPSHOT FOR CHAT ==================== */
-export function buildMarkdownSummary(snap, now = Date.now(), receivedAt = now) {
-  if (!snap) return "Trihelm Live Monitor: no snapshot loaded yet.";
+export function buildMarkdownSummary(snap, now = Date.now(), receivedAt = now, lang = "en") {
+  if (!snap) return t(lang, "summary.noSnapshot");
   const s = snap.summary || {};
   const lines = [
-    `### Trihelm Monitor Snapshot (\`v${snap.version || "1.11.0"}\`)`,
-    `- **Jobs**: ${num(s.runningJobs, 0)} running · ${num(s.completedJobs, 0)} completed · ${num(s.failedJobs, 0)} failed · ${num(s.cancelledJobs, 0)} cancelled`,
-    `- **Today**: ${fmtInt(num(s.totalCallsToday, 0))} calls · ${fmtUsd(s.totalCostUsdToday)} · ${fmtTokens(s.totalInputTokensToday)} in / ${fmtTokens(s.totalOutputTokensToday)} out · Cache Hit ${fmtPct(s.cacheHitRatePct, 0)}`,
+    t(lang, "summary.title", { ver: snap.version || "1.11.0" }),
+    t(lang, "summary.jobs", {
+      running: num(s.runningJobs, 0),
+      completed: num(s.completedJobs, 0),
+      failed: num(s.failedJobs, 0),
+      cancelled: num(s.cancelledJobs, 0),
+    }),
+    t(lang, "summary.today", {
+      calls: fmtInt(num(s.totalCallsToday, 0)),
+      cost: fmtUsd(s.totalCostUsdToday),
+      inTok: fmtTokens(s.totalInputTokensToday),
+      outTok: fmtTokens(s.totalOutputTokensToday),
+      pct: fmtPct(s.cacheHitRatePct, 0),
+    }),
   ];
 
   const pools = arr(snap.pools)
     .filter((p) => p.enabled)
     .map((p) => `${p.id} ${num(p.busyWorkers, 0)}/${num(p.maxConcurrency, 0)}${p.queuedWaiters ? ` (+${p.queuedWaiters}q)` : ""}`);
-  if (pools.length) lines.push(`- **Pools**: ${pools.join(" | ")}`);
+  if (pools.length) lines.push(t(lang, "summary.pools", { list: pools.join(" | ") }));
 
   const cds = arr(snap.cooldowns).filter((c) => liveCooldownMs(c, now, receivedAt) > 0);
   if (cds.length) {
     lines.push(
-      `- **Active Cooldowns (${cds.length})**: ${cds
-        .map((c) => `\`${c.key}\` (${c.errorKind}, ${fmtDuration(liveCooldownMs(c, now, receivedAt))} left)`)
-        .join(", ")}`,
+      t(lang, "summary.cooldowns", {
+        n: cds.length,
+        list: cds
+          .map((c) =>
+            t(lang, "summary.cooldownItem", {
+              key: c.key,
+              kind: c.errorKind,
+              dur: fmtDuration(liveCooldownMs(c, now, receivedAt)),
+            }),
+          )
+          .join(lang === "zh" ? "，" : ", "),
+      }),
     );
   }
 
   const running = arr(snap.jobs).filter((j) => isRunningStatus(j.status));
   if (running.length) {
-    lines.push("", "**Running Jobs:**");
+    lines.push("", t(lang, "summary.running"));
     for (const j of running.slice(0, 8)) {
       const el = fmtDuration(liveElapsed(j, now, receivedAt));
       const stage = j.progress?.stage ? ` · ${j.progress.stage}` : "";
-      lines.push(`- \`${shortId(j.jobId, 10)}\` **${j.tool}**${j.taskId ? ` (${j.taskId})` : ""} — \`${j.model || "default"}\` · ${el}${stage}`);
+      lines.push(
+        t(lang, "summary.runningJob", {
+          id: shortId(j.jobId, 10),
+          tool: j.tool,
+          task: j.taskId ? ` (${j.taskId})` : "",
+          model: j.model || t(lang, "common.default"),
+          el,
+          stage,
+        }),
+      );
     }
   }
   return lines.join("\n");
