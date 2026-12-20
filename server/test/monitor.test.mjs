@@ -130,15 +130,18 @@ test("MCP Apps: resources capability, monitor HTML fallback/override, tool metad
     assert.equal(typeof resource.description, "string");
     assert.equal(resource._meta?.ui?.prefersBorder, false);
 
-    // With no bundled UI and no override, resources/read serves the fallback HTML.
-    const readFallback = await call("resources/read", { uri: MONITOR_URI });
-    assert.equal(readFallback.error, undefined);
-    const fallbackContent = readFallback.result.contents[0];
-    assert.equal(fallbackContent.uri, MONITOR_URI);
-    assert.equal(fallbackContent.mimeType, MONITOR_MIME);
-    assert.match(fallbackContent.text, /<!doctype html>/i);
-    assert.match(fallbackContent.text, /Trihelm Monitor UI bundle not found/);
-    assert.equal(fallbackContent._meta?.ui?.prefersBorder, false);
+    // Default resources/read serves the shipped self-contained MCP App HTML bundle.
+    const readBundled = await call("resources/read", { uri: MONITOR_URI });
+    assert.equal(readBundled.error, undefined);
+    const bundledContent = readBundled.result.contents[0];
+    assert.equal(bundledContent.uri, MONITOR_URI);
+    assert.equal(bundledContent.mimeType, MONITOR_MIME);
+    assert.match(bundledContent.text, /<!doctype html>/i);
+    assert.match(bundledContent.text, /Trihelm Live Monitor/);
+    assert.doesNotMatch(bundledContent.text, /Trihelm Monitor UI bundle not found/);
+    assert.doesNotMatch(bundledContent.text, /<(?:script|link)\b[^>]+(?:src|href)=["']https?:\/\//i);
+    assert.ok(bundledContent.text.length > 10_000, "shipped monitor bundle must be non-trivial");
+    assert.equal(bundledContent._meta?.ui?.prefersBorder, false);
 
     // Unknown resources are rejected with JSON-RPC -32602.
     const badResource = await call("resources/read", { uri: "ui://trihelm/unknown.html" });
@@ -565,6 +568,23 @@ test("MCP Apps: monitor snapshot byte-budget fallback compacts oversized active 
       assert.ok(job.taskId === null || job.taskId.length <= 64);
       assert.ok(job.model === null || job.model.length <= 64);
     }
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP Apps: missing TRIHELM_MONITOR_HTML file path falls back gracefully", async () => {
+  const tmpDir = makeTempDir("trihelm-monitor-fallback-");
+  const server = startMcpServer({
+    ...monitorEnv(tmpDir),
+    TRIHELM_MONITOR_HTML: path.join(tmpDir, "missing-monitor.html"),
+  });
+  try {
+    await server.call("initialize", { protocolVersion: "2025-03-26" });
+    const res = await server.call("resources/read", { uri: MONITOR_URI });
+    assert.equal(res.error, undefined);
+    assert.match(res.result.contents[0].text, /Trihelm Monitor UI bundle not found/);
   } finally {
     await server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
