@@ -138,6 +138,40 @@ function summarizeJob(data) {
   return summary;
 }
 
+function safeNonNeg(value, fallback = 0) {
+  if (typeof value !== "number" && typeof value !== "string") return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+/**
+ * Live summary for a still-running sibling job in `--any` mode, exposing the
+ * persisted progress fields so the caller can decide whether to keep waiting.
+ */
+function summarizeRunningJob(data, now = Date.now()) {
+  const p = data?.progress && typeof data.progress === "object" ? data.progress : {};
+  const elapsedMs = data?.startedAt ? Math.max(0, now - data.startedAt) : null;
+  const progress = {
+    stage: typeof p.stage === "string" && p.stage ? p.stage : data?.status || "running",
+    workerId: p.workerId ?? null,
+    toolCallCount: safeNonNeg(p.toolCallCount, 0),
+    thoughtChars: safeNonNeg(p.thoughtChars, 0),
+    latestTool: p.latestTool ?? null,
+    lastActivity: p.lastActivity ?? null,
+    elapsedMs,
+  };
+  return {
+    jobId: data.jobId,
+    tool: data.tool || null,
+    status: data.status,
+    elapsedMs,
+    taskId: data.meta?.taskId || undefined,
+    model: data.meta?.model || null,
+    progress,
+    ...progress,
+  };
+}
+
 const { mode, timeoutMs, jobsDir, jobIds } = parseCliArgs(process.argv.slice(2));
 
 if (jobIds.length === 0) {
@@ -200,17 +234,35 @@ function evaluate() {
 
   const ready = mode === "any" ? terminalCount >= 1 : terminalCount === jobIds.length;
   if (ready) {
+    const now = Date.now();
+    const pendingJobIds = [];
     const jobs = jobIds.map((id) => {
       const rec = records.get(id);
-      return rec ? summarizeJob(rec) : { jobId: id, status: "running" };
+      if (!rec) {
+        if (mode === "any") pendingJobIds.push(id);
+        return { jobId: id, status: "running" };
+      }
+      if (mode === "any" && !TERMINAL_STATES.has(rec.status)) {
+        pendingJobIds.push(id);
+        return summarizeRunningJob(rec, now);
+      }
+      return summarizeJob(rec);
     });
-    done({
+    const payload = {
       event: "completed",
       mode,
-      waitedMs: Date.now() - startedAt,
+      waitedMs: now - startedAt,
       jobs,
       hint: "Fetch full output via job_status(jobId, waitSeconds: 0) or inspect outputFile via read_file.",
-    });
+    };
+    if (mode === "any" && pendingJobIds.length > 0) {
+      const scriptPath = process.argv[1] ? path.resolve(process.argv[1]) : "wait-job.mjs";
+      payload.pendingJobIds = pendingJobIds;
+      payload.nextWaitCommand = `node ${JSON.stringify(scriptPath)} --any ${pendingJobIds.join(" ")}`;
+      payload.hint =
+        "Handle finished job(s) now; resume watching the still-running tracks with nextWaitCommand (or poll each pendingJobId via job_status).";
+    }
+    done(payload);
   }
 }
 

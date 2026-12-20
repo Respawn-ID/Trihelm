@@ -9,14 +9,33 @@ const ENV_FILE_RE = /^\.env(\..+)?$/;
 const ENV_TEMPLATE_RE = /^\.env\.(example|sample|template|dist)$/i;
 
 let cachedMergeTreeSupport = null;
+const MAX_CHECKPOINTS_PER_WORKTREE = 20;
 
-function git(args, cwd) {
+function git(args, cwd, envExtra = null) {
   return execFileSync("git", args, {
     cwd,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 10 * 1024 * 1024,
+    ...(envExtra ? { env: { ...process.env, ...envExtra } } : {}),
   });
+}
+
+function tryGit(args, cwd, envExtra = null) {
+  const res = spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: 10 * 1024 * 1024,
+    ...(envExtra ? { env: { ...process.env, ...envExtra } } : {}),
+  });
+  return {
+    ok: !res.error && res.status === 0,
+    status: typeof res.status === "number" ? res.status : null,
+    stdout: res.stdout || "",
+    stderr: res.stderr || "",
+    error: res.error || null,
+  };
 }
 
 function makeWorktreeAbortError() {
@@ -746,7 +765,18 @@ export function worktreeCleanup(args) {
   }
 
   const manifest = readManifest(worktreesRoot);
-  if (manifest.entries[targetResolved]) {
+  const removedEntry = manifest.entries[targetResolved];
+  if (removedEntry && Array.isArray(removedEntry.checkpoints)) {
+    // Delete every checkpoint ref recorded for this worktree so no orphan
+    // refs/trihelm/checkpoints/... refs leak into the shared repository.
+    for (const cp of removedEntry.checkpoints) {
+      if (!cp?.ref) continue;
+      try {
+        git(["update-ref", "-d", cp.ref], repoRoot);
+      } catch {}
+    }
+  }
+  if (removedEntry) {
     delete manifest.entries[targetResolved];
     writeManifest(worktreesRoot, manifest);
   }
@@ -758,5 +788,582 @@ export function worktreeCleanup(args) {
     branchName,
     branchDeleted,
     branchWarning: branchWarning || undefined,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Non-polluting git checkpoints, atomic sequential merge, and rollback.
+// Checkpoints live under `refs/trihelm/checkpoints/<slug>/<checkpointId>`, so
+// they never touch the worktree's index, branch history, or `git stash list`.
+// ---------------------------------------------------------------------------
+
+function sanitizeRefSlug(raw, fallback = "worktree") {
+  const slug = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/\.{2,}/g, ".")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 48)
+    .replace(/\.lock$/, "");
+  return slug || fallback;
+}
+
+function resolveRepoRootForWorktree(repoCwd, wtReal) {
+  if (repoCwd) return resolveGitRepoRoot(repoCwd);
+  const parsed = parsePorcelainWorktrees(git(["worktree", "list", "--porcelain"], wtReal));
+  const main = parsed.find((wt) => !wt.bare && wt.path) || parsed.find((wt) => wt.path);
+  if (!main?.path) {
+    throw new Error(`Unable to resolve repository root from worktree: ${wtReal}`);
+  }
+  return fs.realpathSync(main.path);
+}
+
+function resolveWorktreeContext(args) {
+  if (!args?.worktreePath || typeof args.worktreePath !== "string") {
+    throw new Error("`worktreePath` (string) is required.");
+  }
+  if (!fs.existsSync(args.worktreePath)) {
+    throw new Error(`Worktree path does not exist: ${args.worktreePath}`);
+  }
+  const wtReal = fs.realpathSync(args.worktreePath);
+  if (!fs.statSync(wtReal).isDirectory()) {
+    throw new Error(`Worktree path is not a directory: ${wtReal}`);
+  }
+  const repoRoot = resolveRepoRootForWorktree(args.repoCwd, wtReal);
+  if (wtReal === repoRoot) {
+    throw new Error("Refusing to use the main repository worktree; provide a linked worktree path.");
+  }
+  const listed = parsePorcelainWorktrees(git(["worktree", "list", "--porcelain"], repoRoot));
+  const matched = listed.find((wt) => {
+    if (!wt.path) return false;
+    const p = fs.existsSync(wt.path) ? fs.realpathSync(wt.path) : path.resolve(wt.path);
+    return p === wtReal;
+  });
+  if (!matched) {
+    throw new Error(`Worktree is not registered in this repository: ${wtReal}`);
+  }
+  if (matched.bare) {
+    throw new Error(`Worktree is bare and cannot be used: ${wtReal}`);
+  }
+  return {
+    repoRoot,
+    worktreePath: wtReal,
+    matched,
+    worktreesRoot: getWorktreesRoot(repoRoot),
+  };
+}
+
+/**
+ * Captures the FULL working-tree state (HEAD + staged + unstaged + untracked
+ * non-ignored files) into a commit object reachable only from
+ * `refs/trihelm/checkpoints/...`. The worktree's real index, branch history,
+ * and `git stash list` are never mutated.
+ */
+export function worktreeCheckpoint(args) {
+  const { repoRoot, worktreePath, matched, worktreesRoot } = resolveWorktreeContext(args);
+  const label = args?.label === undefined || args?.label === null ? "" : String(args.label);
+  const headSha = git(["rev-parse", "HEAD"], worktreePath).trim();
+  const tmpIndex = path.join(
+    worktreesRoot,
+    `.checkpoint-index-${process.pid}-${crypto.randomBytes(4).toString("hex")}.tmp`
+  );
+  let treeSha;
+  let commitSha;
+  try {
+    let liveIndexPath = null;
+    try {
+      const rawIndexPath = git(["rev-parse", "--git-path", "index"], worktreePath).trim();
+      liveIndexPath = path.isAbsolute(rawIndexPath)
+        ? rawIndexPath
+        : path.resolve(worktreePath, rawIndexPath);
+    } catch {}
+    if (liveIndexPath && fs.existsSync(liveIndexPath)) {
+      fs.copyFileSync(liveIndexPath, tmpIndex);
+    } else {
+      git(["read-tree", "HEAD"], worktreePath, { GIT_INDEX_FILE: tmpIndex });
+    }
+    git(["add", "-A"], worktreePath, { GIT_INDEX_FILE: tmpIndex });
+    treeSha = git(["write-tree"], worktreePath, { GIT_INDEX_FILE: tmpIndex }).trim();
+    commitSha = git(
+      ["commit-tree", treeSha, "-p", headSha, "-m", `trihelm checkpoint: ${label}`],
+      worktreePath
+    ).trim();
+  } finally {
+    try {
+      fs.rmSync(tmpIndex, { force: true });
+    } catch {}
+    try {
+      fs.rmSync(`${tmpIndex}.lock`, { force: true });
+    } catch {}
+  }
+
+  const createdAt = new Date().toISOString();
+  const checkpointId = `cp-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+  const manifest = readManifest(worktreesRoot);
+  let entry = manifest.entries[worktreePath];
+  if (!entry) {
+    entry = {
+      repoRoot,
+      name: sanitizeRefSlug(path.basename(worktreePath)),
+      branch: matched.branch || null,
+      baseRef: "HEAD",
+      createdAt,
+      copiedEnvFiles: [],
+      symlinkedDirs: [],
+    };
+    manifest.entries[worktreePath] = entry;
+  }
+  const slug = sanitizeRefSlug(entry.name || path.basename(worktreePath));
+  const ref = `refs/trihelm/checkpoints/${slug}/${checkpointId}`;
+  git(["update-ref", ref, commitSha], repoRoot);
+
+  const record = { checkpointId, ref, commitSha, headSha, treeSha, label, createdAt };
+  const checkpoints = Array.isArray(entry.checkpoints) ? entry.checkpoints.slice() : [];
+  checkpoints.push(record);
+  const overflow = checkpoints.length - MAX_CHECKPOINTS_PER_WORKTREE;
+  if (overflow > 0) {
+    const pruned = checkpoints.splice(0, overflow);
+    for (const old of pruned) {
+      if (!old?.ref) continue;
+      try {
+        git(["update-ref", "-d", old.ref], repoRoot);
+      } catch {}
+    }
+  }
+  entry.checkpoints = checkpoints;
+  writeManifest(worktreesRoot, manifest);
+
+  return { checkpointId, ref, commitSha, headSha, worktreePath, label, createdAt };
+}
+
+export function worktreeListCheckpoints(args) {
+  const { repoRoot, worktreePath, worktreesRoot } = resolveWorktreeContext(args);
+  const manifest = readManifest(worktreesRoot);
+  const stored = manifest.entries[worktreePath]?.checkpoints;
+  const checkpoints = (Array.isArray(stored) ? stored : [])
+    .slice()
+    .reverse()
+    .map((cp) => ({
+      checkpointId: cp.checkpointId,
+      ref: cp.ref,
+      commitSha: cp.commitSha,
+      headSha: cp.headSha,
+      treeSha: cp.treeSha,
+      label: cp.label ?? "",
+      createdAt: cp.createdAt,
+    }));
+  // Expose the metadata as non-enumerable aliases on the array so callers can
+  // use either `list.length` or `list.checkpoints` interchangeably.
+  Object.defineProperties(checkpoints, {
+    checkpoints: { value: checkpoints, enumerable: false },
+    worktreePath: { value: worktreePath, enumerable: false },
+    repoRoot: { value: repoRoot, enumerable: false },
+  });
+  return checkpoints;
+}
+
+export function worktreeRollback(args) {
+  const { repoRoot, worktreePath, worktreesRoot } = resolveWorktreeContext(args);
+  const manifest = readManifest(worktreesRoot);
+  const stored = manifest.entries[worktreePath]?.checkpoints;
+  const all = (Array.isArray(stored) ? stored : []).slice().reverse();
+  const requestedId =
+    typeof args?.checkpointId === "string" && args.checkpointId.trim()
+      ? args.checkpointId.trim()
+      : null;
+  const cp = requestedId ? all.find((c) => c.checkpointId === requestedId) : all[0];
+  if (!cp) {
+    throw new Error(
+      requestedId
+        ? `Checkpoint not found for worktree: ${requestedId}`
+        : `No checkpoints recorded for worktree: ${worktreePath}`
+    );
+  }
+  try {
+    git(["rev-parse", "--verify", `${cp.ref}^{commit}`], repoRoot);
+  } catch (err) {
+    throw new Error(
+      `Checkpoint ref is missing or invalid (${cp.ref}): ${
+        err?.stderr?.toString()?.trim() || err.message
+      }`
+    );
+  }
+  try {
+    git(["rev-parse", "--verify", `${cp.treeSha}^{tree}`], repoRoot);
+  } catch (err) {
+    throw new Error(
+      `Checkpoint tree object is missing (${cp.treeSha}): ${
+        err?.stderr?.toString()?.trim() || err.message
+      }`
+    );
+  }
+
+  // 1) Restore HEAD commit, 2) remove files created after the checkpoint,
+  // 3) restore the exact recorded snapshot into the working tree while
+  //    keeping HEAD at the checkpoint's original commit (no new commit).
+  git(["reset", "--hard", cp.headSha], worktreePath);
+  git(["clean", "-fd"], worktreePath);
+  git(["read-tree", "--reset", "-u", cp.treeSha], worktreePath);
+  git(["reset", "--mixed", cp.headSha], worktreePath);
+
+  return {
+    rolledBack: true,
+    worktreePath,
+    checkpointId: cp.checkpointId,
+    headSha: cp.headSha,
+    restoredTreeSha: cp.treeSha,
+  };
+}
+
+function runVerifyCommand(command, cwd, timeoutMs) {
+  const timeout =
+    Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+      ? Math.floor(Number(timeoutMs))
+      : 300_000;
+  const res = spawnSync(command, {
+    cwd,
+    shell: true,
+    encoding: "utf8",
+    timeout,
+    maxBuffer: 10 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const combined = `${res.stdout || ""}${res.stderr || ""}`.trim();
+  const outputTail = combined.length > 4000 ? combined.slice(-4000) : combined;
+  const timedOut = Boolean(
+    res.error && (res.error.code === "ETIMEDOUT" || (res.signal && res.status === null))
+  );
+  return {
+    ok: !res.error && res.status === 0,
+    exitCode: typeof res.status === "number" ? res.status : null,
+    timedOut,
+    outputTail,
+  };
+}
+
+/**
+ * Atomically merges registered worktrees into the target branch in sequence.
+ * Clean branches (verified via git merge-tree against baseHead) are merged
+ * first; conflicting branches are attempted last. Conflict/verify failures
+ * return a structured `{ ok: false, ... }` outcome instead of throwing.
+ */
+export function worktreeMerge(args) {
+  const worktreePaths = args?.worktreePaths;
+  const strategy =
+    args?.strategy === undefined || args?.strategy === null ? "merge" : String(args.strategy);
+  const verifyMode =
+    args?.verifyMode === undefined || args?.verifyMode === null
+      ? "each"
+      : String(args.verifyMode);
+  const verifyCommand =
+    typeof args?.verifyCommand === "string" && args.verifyCommand.trim()
+      ? args.verifyCommand
+      : null;
+  const autoRollbackOnFailure = args?.autoRollbackOnFailure !== false;
+  const cleanupAfterMerge = args?.cleanupAfterMerge === true;
+  const verifyTimeoutMs = args?.verifyTimeoutMs ?? 300_000;
+  const targetBranchArg =
+    typeof args?.targetBranch === "string" && args.targetBranch.trim()
+      ? args.targetBranch.trim()
+      : null;
+
+  if (!Array.isArray(worktreePaths) || worktreePaths.length === 0) {
+    throw new Error("`worktreePaths` must be a non-empty array of registered worktree paths.");
+  }
+  if (strategy !== "merge" && strategy !== "squash") {
+    throw new Error(`Invalid merge strategy: ${strategy} (expected "merge" or "squash").`);
+  }
+  if (verifyMode !== "each" && verifyMode !== "final") {
+    throw new Error(`Invalid verifyMode: ${verifyMode} (expected "each" or "final").`);
+  }
+
+  const repoRoot = resolveGitRepoRoot(args?.repoCwd);
+  const dirtyTarget = countDirtyFiles(repoRoot);
+  if (dirtyTarget > 0) {
+    throw new Error(
+      `Refusing to merge into a dirty working tree: main repository has ${dirtyTarget} uncommitted/untracked file(s): ${repoRoot}. Commit or stash them first.`
+    );
+  }
+
+  if (targetBranchArg) {
+    let currentBranch = null;
+    try {
+      currentBranch = git(["rev-parse", "--abbrev-ref", "HEAD"], repoRoot).trim();
+    } catch {}
+    if (currentBranch !== targetBranchArg) {
+      git(["checkout", targetBranchArg], repoRoot);
+      const dirtyAfterCheckout = countDirtyFiles(repoRoot);
+      if (dirtyAfterCheckout > 0) {
+        throw new Error(
+          `Refusing to merge into a dirty working tree after checkout: ${dirtyAfterCheckout} uncommitted/untracked file(s): ${repoRoot}`
+        );
+      }
+    }
+  }
+
+  let resolvedTargetBranch = targetBranchArg;
+  if (!resolvedTargetBranch) {
+    try {
+      const cur = git(["rev-parse", "--abbrev-ref", "HEAD"], repoRoot).trim();
+      if (cur && cur !== "HEAD") resolvedTargetBranch = cur;
+    } catch {}
+  }
+  const baseHead = git(["rev-parse", "HEAD"], repoRoot).trim();
+  const listed = parsePorcelainWorktrees(git(["worktree", "list", "--porcelain"], repoRoot));
+
+  const worktrees = [];
+  for (const rawPath of worktreePaths) {
+    if (!rawPath || typeof rawPath !== "string") {
+      throw new Error("Each entry in `worktreePaths` must be a non-empty string.");
+    }
+    if (!fs.existsSync(rawPath)) {
+      throw new Error(`Worktree path does not exist: ${rawPath}`);
+    }
+    const wtReal = fs.realpathSync(rawPath);
+    if (wtReal === repoRoot) {
+      throw new Error(`Refusing to merge the main repository worktree: ${wtReal}`);
+    }
+    const matched = listed.find((wt) => {
+      if (!wt.path) return false;
+      const p = fs.existsSync(wt.path) ? fs.realpathSync(wt.path) : path.resolve(wt.path);
+      return p === wtReal;
+    });
+    if (!matched || matched.bare) {
+      throw new Error(`Worktree is not a registered linked worktree of this repository: ${wtReal}`);
+    }
+    if (!matched.branch || matched.detached) {
+      throw new Error(`Worktree has no checked-out branch (detached HEAD): ${wtReal}`);
+    }
+    const dirtyFiles = countDirtyFiles(wtReal);
+    if (dirtyFiles > 0) {
+      throw new Error(
+        `Worktree has ${dirtyFiles} uncommitted/untracked file(s) (${matched.branch}): ${wtReal}. Commit changes in the worktree first so uncommitted edits are not silently lost.`
+      );
+    }
+    worktrees.push({ worktreePath: wtReal, branch: matched.branch, head: matched.head });
+  }
+
+  // Order clean branches first, conflicting branches last, preserving caller
+  // order within each group.
+  const canMergeTree = supportsGitMergeTree(repoRoot);
+  const cleanGroup = [];
+  const conflictGroup = [];
+  for (const wt of worktrees) {
+    let conflicting = false;
+    if (canMergeTree) {
+      const ref = wt.head || `refs/heads/${wt.branch}`;
+      const res = runGitMergeTree(repoRoot, baseHead, ref);
+      if (res.ok && res.clean === false) conflicting = true;
+    }
+    (conflicting ? conflictGroup : cleanGroup).push(wt);
+  }
+  const ordered = [...cleanGroup, ...conflictGroup];
+
+  const merged = [];
+  const skipped = [];
+  const verifyRuns = [];
+  let finalVerifyResult = null;
+
+  const rollbackToBase = () => {
+    try {
+      git(["merge", "--abort"], repoRoot);
+    } catch {}
+    let rolledBack = true;
+    try {
+      git(["reset", "--hard", baseHead], repoRoot);
+    } catch {
+      rolledBack = false;
+    }
+    try {
+      git(["clean", "-fd"], repoRoot);
+    } catch {
+      rolledBack = false;
+    }
+    return rolledBack;
+  };
+
+  for (let i = 0; i < ordered.length; i += 1) {
+    const wt = ordered[i];
+    let aheadCount = null;
+    try {
+      aheadCount = Number(
+        git(["rev-list", "--count", `HEAD..refs/heads/${wt.branch}`], repoRoot).trim()
+      );
+      if (!Number.isFinite(aheadCount)) aheadCount = null;
+    } catch {}
+    if (aheadCount === 0) {
+      skipped.push({
+        worktreePath: wt.worktreePath,
+        branch: wt.branch,
+        status: "skipped_no_commits",
+      });
+      continue;
+    }
+
+    let mergeErrorMessage = null;
+    if (strategy === "merge") {
+      try {
+        git(["merge", "--no-ff", "--no-edit", wt.branch], repoRoot);
+      } catch (err) {
+        mergeErrorMessage = err?.stderr?.toString()?.trim() || err.message;
+      }
+    } else {
+      try {
+        git(["merge", "--squash", wt.branch], repoRoot);
+        git(["commit", "-m", `Merge ${wt.branch} (squash)`], repoRoot);
+      } catch (err) {
+        mergeErrorMessage = err?.stderr?.toString()?.trim() || err.message;
+      }
+    }
+
+    const remaining = ordered.slice(i + 1).map((w) => ({
+      worktreePath: w.worktreePath,
+      branch: w.branch,
+    }));
+
+    if (mergeErrorMessage !== null) {
+      let conflictFiles = [];
+      try {
+        conflictFiles = git(["diff", "--name-only", "--diff-filter=U"], repoRoot)
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean);
+      } catch {}
+      try {
+        git(["merge", "--abort"], repoRoot);
+      } catch {}
+      const rolledBack = autoRollbackOnFailure ? rollbackToBase() : false;
+      return {
+        ok: false,
+        failedAt: wt.worktreePath,
+        failedBranch: wt.branch,
+        reason: "merge_conflict",
+        conflictFiles,
+        error: mergeErrorMessage.slice(0, 2000),
+        rolledBack,
+        baseHead,
+        merged,
+        skipped,
+        remaining,
+        verifyResult: null,
+      };
+    }
+
+    const commitSha = git(["rev-parse", "HEAD"], repoRoot).trim();
+    merged.push({
+      worktreePath: wt.worktreePath,
+      branch: wt.branch,
+      status: "merged",
+      strategy,
+      commitSha,
+    });
+
+    if (verifyCommand && verifyMode === "each") {
+      const v = runVerifyCommand(verifyCommand, repoRoot, verifyTimeoutMs);
+      verifyRuns.push({
+        worktreePath: wt.worktreePath,
+        branch: wt.branch,
+        ok: v.ok,
+        exitCode: v.exitCode,
+        timedOut: v.timedOut,
+        outputTail: v.outputTail,
+      });
+      if (!v.ok) {
+        const rolledBack = autoRollbackOnFailure ? rollbackToBase() : false;
+        return {
+          ok: false,
+          failedAt: wt.worktreePath,
+          failedBranch: wt.branch,
+          reason: "verify_failed",
+          verifyExitCode: v.exitCode,
+          verifyTimedOut: v.timedOut,
+          verifyOutputTail: v.outputTail,
+          rolledBack,
+          baseHead,
+          merged,
+          skipped,
+          remaining,
+          verifyResult: {
+            mode: "each",
+            ok: false,
+            runs: verifyRuns.map((r) => ({ ...r })),
+          },
+        };
+      }
+    }
+  }
+
+  if (verifyCommand && verifyMode === "final" && merged.length > 0) {
+    const v = runVerifyCommand(verifyCommand, repoRoot, verifyTimeoutMs);
+    finalVerifyResult = {
+      mode: "final",
+      ok: v.ok,
+      exitCode: v.exitCode,
+      timedOut: v.timedOut,
+      outputTail: v.outputTail,
+    };
+    if (!v.ok) {
+      const rolledBack = autoRollbackOnFailure ? rollbackToBase() : false;
+      return {
+        ok: false,
+        failedAt: null,
+        reason: "verify_failed",
+        verifyExitCode: v.exitCode,
+        verifyTimedOut: v.timedOut,
+        verifyOutputTail: v.outputTail,
+        rolledBack,
+        baseHead,
+        merged,
+        skipped,
+        remaining: [],
+        verifyResult: finalVerifyResult,
+      };
+    }
+  }
+
+  const cleanedUp = [];
+  if (cleanupAfterMerge) {
+    for (const entry of merged) {
+      cleanedUp.push(
+        worktreeCleanup({
+          repoCwd: repoRoot,
+          worktreePath: entry.worktreePath,
+          deleteBranch: true,
+        })
+      );
+    }
+  }
+
+  const finalHead = git(["rev-parse", "HEAD"], repoRoot).trim();
+  let verifyResult = null;
+  if (verifyCommand) {
+    if (verifyMode === "each") {
+      verifyResult = { mode: "each", ok: true, runs: verifyRuns.map((r) => ({ ...r })) };
+    } else if (finalVerifyResult) {
+      verifyResult = finalVerifyResult;
+    } else {
+      verifyResult = {
+        mode: "final",
+        ok: true,
+        skipped: true,
+        exitCode: null,
+        timedOut: false,
+        outputTail: "",
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    repoRoot,
+    targetBranch: resolvedTargetBranch,
+    baseHead,
+    finalHead,
+    strategy,
+    merged,
+    skipped,
+    cleanedUp,
+    verifyResult,
   };
 }

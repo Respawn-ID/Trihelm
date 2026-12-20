@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -6,6 +7,39 @@ const MAX_TASKS_RETAINED = 100;
 const MAX_LOOPS_RETAINED = 100;
 const TASK_TTL_MS = 24 * 60 * 60 * 1000;
 const LOOP_TTL_MS = 2 * 60 * 60 * 1000;
+const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
+const DEFAULT_STALE_LOCK_MS = 15_000;
+
+/**
+ * Synchronous bounded wait that works across all Node >= 18 platforms without
+ * busy-spinning the CPU. Falls back to a wall-clock loop when Atomics.wait is
+ * unavailable (for example in some worker environments).
+ */
+function sleepSyncMs(ms) {
+  const delayMs = Math.floor(Number(ms));
+  if (!Number.isFinite(delayMs) || delayMs <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+  } catch {
+    const end = Date.now() + delayMs;
+    while (Date.now() < end) {}
+  }
+}
+
+/**
+ * A lock owner is only provably dead when `process.kill(pid, 0)` reports
+ * `ESRCH`. `EPERM` means the process exists (owned by another user), and any
+ * missing/invalid pid is never treated as proof of death.
+ */
+function isProcessProvablyDead(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return err?.code === "ESRCH";
+  }
+}
 
 export const ROUTING_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 export const ROUTING_EMA_ALPHA = 0.3;
@@ -651,6 +685,155 @@ export class TelemetryStore {
     this.routingEmaAlpha = Number.isFinite(Number(options?.routingEmaAlpha))
       ? Number(options.routingEmaAlpha)
       : ROUTING_EMA_ALPHA;
+    const lockTimeoutMs = Number(options?.lockTimeoutMs);
+    this.lockTimeoutMs =
+      Number.isFinite(lockTimeoutMs) && lockTimeoutMs > 0
+        ? lockTimeoutMs
+        : DEFAULT_LOCK_TIMEOUT_MS;
+    const staleLockMs = Number(options?.staleLockMs);
+    this.staleLockMs =
+      Number.isFinite(staleLockMs) && staleLockMs > 0 ? staleLockMs : DEFAULT_STALE_LOCK_MS;
+    this.lockStats = { acquired: 0, staleRemoved: 0, timedOut: 0, errors: 0 };
+  }
+
+  getLockStats() {
+    return { ...this.lockStats };
+  }
+
+  /**
+   * Cross-process mutex for `metrics.json` read-modify-write cycles. Uses an
+   * exclusive-create lock file (`<metricsPath>.lock`) containing
+   * `{ pid, acquiredAt, token }`, reclaims stale locks (expired timestamp or
+   * provably dead owner PID), and fails safe (returns null, proceeds unlocked)
+   * after `lockTimeoutMs` rather than crashing the server.
+   */
+  acquireStateLock() {
+    if (!this.metricsPath) return null;
+    const lockPath = `${this.metricsPath}.lock`;
+    try {
+      fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+    } catch {
+      this.lockStats.errors += 1;
+      return null;
+    }
+    const token = `${process.pid}-${Date.now().toString(36)}-${crypto
+      .randomBytes(6)
+      .toString("hex")}`;
+    const startedAt = Date.now();
+    let backoffMs = 5;
+    while (true) {
+      let fd = null;
+      try {
+        fd = fs.openSync(lockPath, "wx", 0o600);
+        try {
+          fs.writeSync(
+            fd,
+            JSON.stringify({ pid: process.pid, acquiredAt: Date.now(), token })
+          );
+        } finally {
+          try {
+            fs.closeSync(fd);
+          } catch {}
+          fd = null;
+        }
+        this.lockStats.acquired += 1;
+        return { lockPath, token };
+      } catch (err) {
+        if (fd !== null) {
+          try {
+            fs.closeSync(fd);
+          } catch {}
+        }
+        if (err?.code !== "EEXIST") {
+          this.lockStats.errors += 1;
+          return null;
+        }
+      }
+      const staleResult = this.tryRemoveStaleLock(lockPath);
+      if (staleResult === "removed") {
+        this.lockStats.staleRemoved += 1;
+        continue;
+      }
+      if (staleResult === "gone") continue;
+      const elapsed = Date.now() - startedAt;
+      if (elapsed >= this.lockTimeoutMs) {
+        this.lockStats.timedOut += 1;
+        return null;
+      }
+      sleepSyncMs(Math.min(backoffMs, this.lockTimeoutMs - elapsed));
+      backoffMs = Math.min(backoffMs * 2, 100);
+    }
+  }
+
+  tryRemoveStaleLock(lockPath) {
+    let raw;
+    try {
+      raw = fs.readFileSync(lockPath, "utf8");
+    } catch (err) {
+      return err?.code === "ENOENT" ? "gone" : "active";
+    }
+    const now = Date.now();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {}
+    let stale = false;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const acquiredAt = safeNonNegNumber(parsed.acquiredAt, 0);
+      if (acquiredAt > 0 && now - acquiredAt > this.staleLockMs) {
+        stale = true;
+      } else if (isProcessProvablyDead(parsed.pid)) {
+        stale = true;
+      } else if (acquiredAt <= 0) {
+        // Malformed payload without a timestamp: fall back to file age.
+        try {
+          const st = fs.statSync(lockPath);
+          if (now - st.mtimeMs > this.staleLockMs) stale = true;
+        } catch (err) {
+          if (err?.code === "ENOENT") return "gone";
+        }
+      }
+    } else {
+      try {
+        const st = fs.statSync(lockPath);
+        if (now - st.mtimeMs > this.staleLockMs) stale = true;
+      } catch (err) {
+        if (err?.code === "ENOENT") return "gone";
+      }
+    }
+    if (!stale) return "active";
+    try {
+      // Re-read right before unlinking so a freshly acquired replacement lock
+      // is never deleted if another process rotated it in the meantime.
+      if (fs.readFileSync(lockPath, "utf8") !== raw) return "active";
+      fs.unlinkSync(lockPath);
+      return "removed";
+    } catch (err) {
+      return err?.code === "ENOENT" ? "gone" : "active";
+    }
+  }
+
+  releaseStateLock(lock) {
+    if (!lock) return;
+    try {
+      const raw = fs.readFileSync(lock.lockPath, "utf8");
+      let parsed = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch {}
+      if (parsed?.token === lock.token) {
+        fs.unlinkSync(lock.lockPath);
+      }
+    } catch {}
+  }
+
+  withStateLock(fn) {
+    const lock = this.acquireStateLock();
+    try {
+      return fn();
+    } finally {
+      this.releaseStateLock(lock);
+    }
   }
 
   readState() {
@@ -702,9 +885,18 @@ export class TelemetryStore {
     if (!this.metricsPath) return;
     try {
       fs.mkdirSync(path.dirname(this.metricsPath), { recursive: true });
-      const tmp = `${this.metricsPath}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
-      fs.renameSync(tmp, this.metricsPath);
+      const tmp = `${this.metricsPath}.${process.pid}.${crypto
+        .randomBytes(5)
+        .toString("hex")}.tmp`;
+      try {
+        fs.writeFileSync(tmp, JSON.stringify(state, null, 2), "utf8");
+        fs.renameSync(tmp, this.metricsPath);
+      } catch (err) {
+        try {
+          fs.unlinkSync(tmp);
+        } catch {}
+        throw err;
+      }
     } catch {}
   }
 
@@ -767,7 +959,11 @@ export class TelemetryStore {
     };
   }
 
-  recordCall({
+  recordCall(callArgs) {
+    return this.withStateLock(() => this.recordCallLocked(callArgs));
+  }
+
+  recordCallLocked({
     tool,
     args = {},
     ok = true,

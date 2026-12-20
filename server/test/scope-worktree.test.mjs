@@ -23,10 +23,14 @@ import {
 } from "../lib/scope.mjs";
 import {
   supportsGitMergeTree,
+  worktreeCheckpoint,
   worktreeCleanup,
   worktreeCreate,
   worktreeCreateAsync,
   worktreeList,
+  worktreeListCheckpoints,
+  worktreeMerge,
+  worktreeRollback,
 } from "../lib/worktree.mjs";
 
 import {
@@ -695,5 +699,481 @@ test("scope.mjs resolves dangling symlinks and flags outside-workspace escapes",
     assert.equal(result.reason, "outside_workspace");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// v1.11.0 — Non-polluting git checkpoints, rollback, and atomic sequential
+// worktree merges.
+// ---------------------------------------------------------------------------
+
+function runGit(repoDir, args) {
+  return execFileSync("git", args, { cwd: repoDir, encoding: "utf8" });
+}
+
+function makeVerifyCommand(code) {
+  return `${JSON.stringify(process.execPath)} -e ${JSON.stringify(code)}`;
+}
+
+test("worktreeCheckpoint captures full working-tree state non-pollutively; rollback restores exact snapshot", () => {
+  const { root, repoDir } = makeApiRepo();
+  try {
+    const wt = worktreeCreate({ repoCwd: repoDir, name: "cp-track" });
+    const wtPath = wt.worktreePath;
+    const headBefore = runGit(wtPath, ["rev-parse", "HEAD"]).trim();
+
+    // Dirty state: modified tracked file, deleted tracked file, another modified
+    // tracked file, and a new untracked non-ignored file.
+    fs.writeFileSync(path.join(wtPath, "src/api/orders.js"), "export const v = 2;\n", "utf8");
+    fs.rmSync(path.join(wtPath, "README.md"));
+    fs.writeFileSync(path.join(wtPath, "lib/billing/pay.js"), "export const p = 9;\n", "utf8");
+    fs.writeFileSync(path.join(wtPath, "src/api/new.js"), "export const n = 1;\n", "utf8");
+
+    const statusBefore = runGit(wtPath, ["status", "--porcelain=v1", "-uall"]);
+    const cachedBefore = runGit(wtPath, ["diff", "--cached", "--name-only"]);
+    const stashBefore = runGit(wtPath, ["stash", "list"]);
+
+    // repoCwd intentionally omitted: resolves the main repo root from the worktree.
+    const cp = worktreeCheckpoint({ worktreePath: wtPath, label: "snapshot-1" });
+    assert.match(cp.checkpointId, /^cp-/);
+    assert.match(cp.ref, /^refs\/trihelm\/checkpoints\/cp-track\/cp-/);
+    assert.match(cp.commitSha, /^[0-9a-f]{40}$/);
+    assert.equal(cp.headSha, headBefore);
+    assert.equal(cp.worktreePath, wtPath);
+    assert.equal(cp.label, "snapshot-1");
+    assert.ok(cp.createdAt);
+
+    // The worktree itself must be completely untouched: no index mutation,
+    // no branch history change, no stash entry, same dirty status.
+    assert.equal(runGit(wtPath, ["rev-parse", "HEAD"]).trim(), headBefore);
+    assert.equal(runGit(wtPath, ["status", "--porcelain=v1", "-uall"]), statusBefore);
+    assert.equal(runGit(wtPath, ["diff", "--cached", "--name-only"]), cachedBefore);
+    assert.equal(runGit(wtPath, ["stash", "list"]), stashBefore);
+
+    // Snapshot commit contains every working-tree file including untracked ones.
+    assert.equal(runGit(repoDir, ["rev-parse", "--verify", cp.ref]).trim(), cp.commitSha);
+    assert.equal(
+      runGit(repoDir, ["show", `${cp.commitSha}:src/api/new.js`]).trim(),
+      "export const n = 1;"
+    );
+    assert.equal(
+      runGit(repoDir, ["show", `${cp.commitSha}:src/api/orders.js`]).trim(),
+      "export const v = 2;"
+    );
+    assert.equal(
+      runGit(repoDir, ["show", `${cp.commitSha}:lib/billing/pay.js`]).trim(),
+      "export const p = 9;"
+    );
+
+    const listed = worktreeListCheckpoints({ repoCwd: repoDir, worktreePath: wtPath });
+    const expectedTreeSha = runGit(repoDir, ["rev-parse", `${cp.commitSha}^{tree}`]).trim();
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].checkpointId, cp.checkpointId);
+    assert.equal(listed[0].treeSha, expectedTreeSha);
+    assert.equal(listed[0].ref, cp.ref);
+
+    // Post-checkpoint changes: commit new work and leave an extra untracked file.
+    fs.writeFileSync(path.join(wtPath, "src/api/orders.js"), "export const v = 99;\n", "utf8");
+    fs.writeFileSync(path.join(wtPath, "src/api/post.js"), "export const post = true;\n", "utf8");
+    runGit(wtPath, ["add", "-A"]);
+    runGit(wtPath, ["commit", "-q", "-m", "post checkpoint commit"]);
+    assert.notEqual(runGit(wtPath, ["rev-parse", "HEAD"]).trim(), headBefore);
+    fs.writeFileSync(path.join(wtPath, "extra.txt"), "later\n", "utf8");
+
+    const rolled = worktreeRollback({
+      repoCwd: repoDir,
+      worktreePath: wtPath,
+      checkpointId: cp.checkpointId,
+    });
+    assert.deepEqual(rolled, {
+      rolledBack: true,
+      worktreePath: wtPath,
+      checkpointId: cp.checkpointId,
+      headSha: cp.headSha,
+      restoredTreeSha: expectedTreeSha,
+    });
+
+    // HEAD moved back to the checkpoint's original commit (no new commit created).
+    assert.equal(runGit(wtPath, ["rev-parse", "HEAD"]).trim(), headBefore);
+    assert.equal(fs.readFileSync(path.join(wtPath, "src/api/orders.js"), "utf8"), "export const v = 2;\n");
+    assert.equal(fs.existsSync(path.join(wtPath, "README.md")), false);
+    assert.equal(fs.readFileSync(path.join(wtPath, "lib/billing/pay.js"), "utf8"), "export const p = 9;\n");
+    assert.equal(fs.readFileSync(path.join(wtPath, "src/api/new.js"), "utf8"), "export const n = 1;\n");
+    assert.equal(fs.existsSync(path.join(wtPath, "src/api/post.js")), false);
+    assert.equal(fs.existsSync(path.join(wtPath, "extra.txt")), false);
+    assert.equal(runGit(wtPath, ["stash", "list"]), stashBefore);
+
+    // Restored snapshot appears as uncommitted working-tree state against HEAD.
+    const statusAfter = runGit(wtPath, ["status", "--porcelain=v1", "-uall"]);
+    assert.match(statusAfter, /\?\? src\/api\/new\.js/);
+    assert.match(statusAfter, / D README\.md/);
+    assert.match(statusAfter, / M lib\/billing\/pay\.js/);
+    assert.match(statusAfter, / M src\/api\/orders\.js/);
+
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wtPath, deleteBranch: true, force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worktreeCheckpoint keeps newest 20, rolls back to latest by default, and cleanup removes refs", () => {
+  const { root, repoDir } = makeApiRepo();
+  try {
+    const wt = worktreeCreate({ repoCwd: repoDir, name: "cp-prune" });
+    const wtPath = wt.worktreePath;
+    for (let i = 0; i < 21; i += 1) {
+      fs.writeFileSync(
+        path.join(wtPath, "src/api/orders.js"),
+        `export const v = ${i + 2};\n`,
+        "utf8"
+      );
+      worktreeCheckpoint({ repoCwd: repoDir, worktreePath: wtPath, label: `cp-${i}` });
+    }
+
+    const listed = worktreeListCheckpoints({ repoCwd: repoDir, worktreePath: wtPath });
+    assert.equal(listed.length, 20);
+    assert.equal(listed[0].label, "cp-20", "newest checkpoint must be listed first");
+    assert.equal(listed[19].label, "cp-1", "oldest checkpoint beyond the cap must be pruned");
+    const refs = runGit(repoDir, [
+      "for-each-ref",
+      "--format=%(refname)",
+      "refs/trihelm/checkpoints",
+    ])
+      .trim()
+      .split("\n")
+      .filter(Boolean);
+    assert.equal(refs.length, 20, "pruned checkpoints must also remove their refs");
+
+    fs.writeFileSync(path.join(wtPath, "src/api/orders.js"), "export const v = 999;\n", "utf8");
+    const rolled = worktreeRollback({ repoCwd: repoDir, worktreePath: wtPath });
+    assert.equal(rolled.checkpointId, listed[0].checkpointId);
+    assert.equal(
+      fs.readFileSync(path.join(wtPath, "src/api/orders.js"), "utf8"),
+      "export const v = 22;\n"
+    );
+
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wtPath, deleteBranch: true, force: true });
+    const refsAfter = runGit(repoDir, [
+      "for-each-ref",
+      "--format=%(refname)",
+      "refs/trihelm/checkpoints",
+    ]).trim();
+    assert.equal(refsAfter, "", "worktreeCleanup must delete recorded checkpoint refs");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worktreeMerge sequentially merges clean worktrees, skips no-commit branches, and cleans up", () => {
+  const { root, repoDir } = makeSharedRepo();
+  try {
+    const wt1 = worktreeCreate({ repoCwd: repoDir, name: "merge-a" });
+    const wt2 = worktreeCreate({ repoCwd: repoDir, name: "merge-b" });
+    const wt3 = worktreeCreate({ repoCwd: repoDir, name: "merge-empty" });
+
+    fs.writeFileSync(path.join(wt1.worktreePath, "src/a.js"), "export const a = 10;\n", "utf8");
+    runGit(wt1.worktreePath, ["add", "-A"]);
+    runGit(wt1.worktreePath, ["commit", "-q", "-m", "edit a"]);
+
+    fs.writeFileSync(path.join(wt2.worktreePath, "src/b.js"), "export const b = 20;\n", "utf8");
+    runGit(wt2.worktreePath, ["add", "-A"]);
+    runGit(wt2.worktreePath, ["commit", "-q", "-m", "edit b"]);
+
+    const res = worktreeMerge({
+      repoCwd: repoDir,
+      worktreePaths: [wt3.worktreePath, wt2.worktreePath, wt1.worktreePath],
+      cleanupAfterMerge: true,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.strategy, "merge");
+    assert.equal(res.repoRoot, fs.realpathSync(repoDir));
+    assert.match(res.baseHead, /^[0-9a-f]{40}$/);
+    assert.match(res.finalHead, /^[0-9a-f]{40}$/);
+    assert.notEqual(res.finalHead, res.baseHead);
+    assert.equal(res.finalHead, runGit(repoDir, ["rev-parse", "HEAD"]).trim());
+    assert.deepEqual(
+      res.merged.map((m) => m.worktreePath),
+      [wt2.worktreePath, wt1.worktreePath],
+      "clean branches merge in caller order"
+    );
+    assert.ok(res.merged.every((m) => m.status === "merged" && m.strategy === "merge"));
+    assert.equal(res.skipped.length, 1);
+    assert.equal(res.skipped[0].worktreePath, wt3.worktreePath);
+    assert.equal(res.skipped[0].status, "skipped_no_commits");
+    assert.equal(res.cleanedUp.length, 2);
+    assert.ok(res.cleanedUp.every((c) => c.removed === true && c.branchDeleted === true));
+    assert.equal(fs.existsSync(wt1.worktreePath), false);
+    assert.equal(fs.existsSync(wt2.worktreePath), false);
+    assert.equal(fs.existsSync(wt3.worktreePath), true);
+    assert.equal(fs.readFileSync(path.join(repoDir, "src/a.js"), "utf8"), "export const a = 10;\n");
+    assert.equal(fs.readFileSync(path.join(repoDir, "src/b.js"), "utf8"), "export const b = 20;\n");
+
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wt3.worktreePath, deleteBranch: true, force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worktreeMerge supports squash strategy and explicit targetBranch checkout", () => {
+  const { root, repoDir } = makeTempGitRepo({
+    prefix: "trihelm-worktree-squash-",
+    files: { "src/x.js": "export const x = 1;\n" },
+  });
+  try {
+    runGit(repoDir, ["branch", "release"]);
+    const wt = worktreeCreate({ repoCwd: repoDir, name: "squash-track" });
+    fs.writeFileSync(path.join(wt.worktreePath, "src/x.js"), "export const x = 42;\n", "utf8");
+    runGit(wt.worktreePath, ["add", "-A"]);
+    runGit(wt.worktreePath, ["commit", "-q", "-m", "edit x"]);
+
+    const res = worktreeMerge({
+      repoCwd: repoDir,
+      worktreePaths: [wt.worktreePath],
+      targetBranch: "release",
+      strategy: "squash",
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.strategy, "squash");
+    assert.equal(res.targetBranch, "release");
+    assert.equal(runGit(repoDir, ["rev-parse", "--abbrev-ref", "HEAD"]).trim(), "release");
+    assert.equal(fs.readFileSync(path.join(repoDir, "src/x.js"), "utf8"), "export const x = 42;\n");
+    assert.equal(
+      runGit(repoDir, ["rev-list", "--count", `${res.baseHead}..${res.finalHead}`]).trim(),
+      "1",
+      "squash strategy must create exactly one commit across the merged worktree"
+    );
+    assert.equal(res.merged.length, 1);
+    assert.equal(res.merged[0].strategy, "squash");
+
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wt.worktreePath, deleteBranch: true, force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worktreeMerge verifyCommand: passes for each/final modes and rolls back to baseHead on failure", () => {
+  const { root, repoDir } = makeSharedRepo();
+  try {
+    const passing = makeVerifyCommand("process.exit(0)");
+    const failing = makeVerifyCommand("console.error('VERIFY_FAIL_MARKER'); process.exit(3)");
+
+    // 1) verifyMode: each passing
+    const wtEach1 = worktreeCreate({ repoCwd: repoDir, name: "verify-each-1" });
+    const wtEach2 = worktreeCreate({ repoCwd: repoDir, name: "verify-each-2" });
+    fs.writeFileSync(path.join(wtEach1.worktreePath, "src/a.js"), "export const a = 2;\n", "utf8");
+    runGit(wtEach1.worktreePath, ["add", "-A"]);
+    runGit(wtEach1.worktreePath, ["commit", "-q", "-m", "a"]);
+    fs.writeFileSync(path.join(wtEach2.worktreePath, "src/b.js"), "export const b = 2;\n", "utf8");
+    runGit(wtEach2.worktreePath, ["add", "-A"]);
+    runGit(wtEach2.worktreePath, ["commit", "-q", "-m", "b"]);
+    const eachRes = worktreeMerge({
+      repoCwd: repoDir,
+      worktreePaths: [wtEach1.worktreePath, wtEach2.worktreePath],
+      verifyCommand: passing,
+      verifyMode: "each",
+    });
+    assert.equal(eachRes.ok, true);
+    assert.equal(eachRes.verifyResult.mode, "each");
+    assert.equal(eachRes.verifyResult.ok, true);
+    assert.equal(eachRes.verifyResult.runs.length, 2);
+    assert.ok(eachRes.verifyResult.runs.every((r) => r.ok === true && r.exitCode === 0));
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wtEach1.worktreePath, deleteBranch: true, force: true });
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wtEach2.worktreePath, deleteBranch: true, force: true });
+
+    // 2) verifyMode: each failing -> auto rollback to baseHead
+    const wtFailEach = worktreeCreate({ repoCwd: repoDir, name: "verify-fail-each" });
+    fs.writeFileSync(path.join(wtFailEach.worktreePath, "src/a.js"), "export const a = 77;\n", "utf8");
+    runGit(wtFailEach.worktreePath, ["add", "-A"]);
+    runGit(wtFailEach.worktreePath, ["commit", "-q", "-m", "a fail"]);
+    const beforeFailEach = runGit(repoDir, ["rev-parse", "HEAD"]).trim();
+    const contentBeforeFailEach = fs.readFileSync(path.join(repoDir, "src/a.js"), "utf8");
+    const failEach = worktreeMerge({
+      repoCwd: repoDir,
+      worktreePaths: [wtFailEach.worktreePath],
+      verifyCommand: failing,
+      verifyMode: "each",
+    });
+    assert.equal(failEach.ok, false);
+    assert.equal(failEach.reason, "verify_failed");
+    assert.equal(failEach.failedAt, wtFailEach.worktreePath);
+    assert.equal(failEach.verifyExitCode, 3);
+    assert.match(failEach.verifyOutputTail, /VERIFY_FAIL_MARKER/);
+    assert.equal(failEach.rolledBack, true);
+    assert.equal(failEach.baseHead, beforeFailEach);
+    assert.equal(runGit(repoDir, ["rev-parse", "HEAD"]).trim(), beforeFailEach);
+    assert.equal(fs.readFileSync(path.join(repoDir, "src/a.js"), "utf8"), contentBeforeFailEach);
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wtFailEach.worktreePath, deleteBranch: true, force: true });
+
+    // 3) verifyMode: final passing (single combined verification)
+    const wtFinal1 = worktreeCreate({ repoCwd: repoDir, name: "verify-final-1" });
+    const wtFinal2 = worktreeCreate({ repoCwd: repoDir, name: "verify-final-2" });
+    fs.writeFileSync(path.join(wtFinal1.worktreePath, "src/a.js"), "export const a = 5;\n", "utf8");
+    runGit(wtFinal1.worktreePath, ["add", "-A"]);
+    runGit(wtFinal1.worktreePath, ["commit", "-q", "-m", "final a"]);
+    fs.writeFileSync(path.join(wtFinal2.worktreePath, "src/b.js"), "export const b = 5;\n", "utf8");
+    runGit(wtFinal2.worktreePath, ["add", "-A"]);
+    runGit(wtFinal2.worktreePath, ["commit", "-q", "-m", "final b"]);
+    const finalRes = worktreeMerge({
+      repoCwd: repoDir,
+      worktreePaths: [wtFinal1.worktreePath, wtFinal2.worktreePath],
+      verifyCommand: passing,
+      verifyMode: "final",
+    });
+    assert.equal(finalRes.ok, true);
+    assert.equal(finalRes.verifyResult.mode, "final");
+    assert.equal(finalRes.verifyResult.ok, true);
+    assert.equal(finalRes.verifyResult.exitCode, 0);
+    assert.equal(finalRes.verifyResult.runs, undefined);
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wtFinal1.worktreePath, deleteBranch: true, force: true });
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wtFinal2.worktreePath, deleteBranch: true, force: true });
+
+    // 4) verifyMode: final failing -> rolls back ALL merged worktrees to baseHead
+    const wtFinalFail = worktreeCreate({ repoCwd: repoDir, name: "verify-final-fail" });
+    fs.writeFileSync(path.join(wtFinalFail.worktreePath, "src/a.js"), "export const a = 88;\n", "utf8");
+    runGit(wtFinalFail.worktreePath, ["add", "-A"]);
+    runGit(wtFinalFail.worktreePath, ["commit", "-q", "-m", "final fail"]);
+    const beforeFinalFail = runGit(repoDir, ["rev-parse", "HEAD"]).trim();
+    const contentBeforeFinalFail = fs.readFileSync(path.join(repoDir, "src/a.js"), "utf8");
+    const finalFail = worktreeMerge({
+      repoCwd: repoDir,
+      worktreePaths: [wtFinalFail.worktreePath],
+      verifyCommand: failing,
+      verifyMode: "final",
+    });
+    assert.equal(finalFail.ok, false);
+    assert.equal(finalFail.reason, "verify_failed");
+    assert.equal(finalFail.rolledBack, true);
+    assert.equal(runGit(repoDir, ["rev-parse", "HEAD"]).trim(), beforeFinalFail);
+    assert.equal(fs.readFileSync(path.join(repoDir, "src/a.js"), "utf8"), contentBeforeFinalFail);
+    assert.equal(finalFail.verifyResult.mode, "final");
+    assert.equal(finalFail.verifyResult.ok, false);
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wtFinalFail.worktreePath, deleteBranch: true, force: true });
+
+    // 5) autoRollbackOnFailure: false leaves verified state in place
+    const wtNoRollback = worktreeCreate({ repoCwd: repoDir, name: "verify-no-rollback" });
+    fs.writeFileSync(path.join(wtNoRollback.worktreePath, "src/b.js"), "export const b = 66;\n", "utf8");
+    runGit(wtNoRollback.worktreePath, ["add", "-A"]);
+    runGit(wtNoRollback.worktreePath, ["commit", "-q", "-m", "no rollback"]);
+    const beforeNoRb = runGit(repoDir, ["rev-parse", "HEAD"]).trim();
+    const noRb = worktreeMerge({
+      repoCwd: repoDir,
+      worktreePaths: [wtNoRollback.worktreePath],
+      verifyCommand: failing,
+      verifyMode: "each",
+      autoRollbackOnFailure: false,
+    });
+    assert.equal(noRb.ok, false);
+    assert.equal(noRb.reason, "verify_failed");
+    assert.equal(noRb.rolledBack, false);
+    assert.notEqual(runGit(repoDir, ["rev-parse", "HEAD"]).trim(), beforeNoRb);
+    assert.equal(fs.readFileSync(path.join(repoDir, "src/b.js"), "utf8"), "export const b = 66;\n");
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wtNoRollback.worktreePath, deleteBranch: true, force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worktreeMerge orders conflicting branches last, detects true conflicts, aborts, and rolls back atomically", () => {
+  const { root, repoDir } = makeApiRepo();
+  try {
+    const wtConflict = worktreeCreate({ repoCwd: repoDir, name: "conflict-track" });
+    const wtClean = worktreeCreate({ repoCwd: repoDir, name: "clean-track" });
+
+    // Advance main first so wtConflict's branch genuinely conflicts with baseHead.
+    fs.writeFileSync(path.join(repoDir, "src/api/orders.js"), "export const v = 2;\n", "utf8");
+    runGit(repoDir, ["add", "-A"]);
+    runGit(repoDir, ["commit", "-q", "-m", "main advances orders"]);
+
+    fs.writeFileSync(path.join(wtConflict.worktreePath, "src/api/orders.js"), "export const v = 3;\n", "utf8");
+    runGit(wtConflict.worktreePath, ["add", "-A"]);
+    runGit(wtConflict.worktreePath, ["commit", "-q", "-m", "wt conflict orders"]);
+
+    fs.writeFileSync(path.join(wtClean.worktreePath, "lib/billing/pay.js"), "export const p = 5;\n", "utf8");
+    runGit(wtClean.worktreePath, ["add", "-A"]);
+    runGit(wtClean.worktreePath, ["commit", "-q", "-m", "wt clean pay"]);
+
+    // Caller passes the conflicting branch FIRST; merge-tree pre-check must
+    // reorder the clean branch ahead of it.
+    const res = worktreeMerge({
+      repoCwd: repoDir,
+      worktreePaths: [wtConflict.worktreePath, wtClean.worktreePath],
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "merge_conflict");
+    assert.equal(res.failedAt, wtConflict.worktreePath);
+    assert.ok(res.conflictFiles.includes("src/api/orders.js"));
+    assert.equal(res.rolledBack, true);
+    assert.equal(res.baseHead, runGit(repoDir, ["rev-parse", "HEAD"]).trim());
+    assert.equal(
+      res.merged.length,
+      1,
+      "the clean branch must have been merged before the conflicting one was attempted"
+    );
+    assert.equal(res.merged[0].worktreePath, wtClean.worktreePath);
+    assert.deepEqual(res.remaining, []);
+    assert.equal(runGit(repoDir, ["rev-parse", "HEAD"]).trim(), res.baseHead);
+    assert.equal(fs.readFileSync(path.join(repoDir, "src/api/orders.js"), "utf8"), "export const v = 2;\n");
+    assert.equal(fs.readFileSync(path.join(repoDir, "lib/billing/pay.js"), "utf8"), "export const p = 1;\n");
+
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wtConflict.worktreePath, deleteBranch: true, force: true });
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wtClean.worktreePath, deleteBranch: true, force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worktreeMerge rejects dirty target repo, dirty worktrees, and invalid arguments", () => {
+  const { root, repoDir } = makeApiRepo();
+  try {
+    const wt = worktreeCreate({ repoCwd: repoDir, name: "guard-track" });
+    fs.writeFileSync(path.join(wt.worktreePath, "src/api/orders.js"), "export const v = 2;\n", "utf8");
+
+    // Dirty worktree must be rejected before anything is merged.
+    assert.throws(
+      () => worktreeMerge({ repoCwd: repoDir, worktreePaths: [wt.worktreePath] }),
+      /Commit changes in the worktree first/
+    );
+
+    // Commit in worktree; now dirty the main repo target -> rejected.
+    runGit(wt.worktreePath, ["add", "-A"]);
+    runGit(wt.worktreePath, ["commit", "-q", "-m", "edit"]);
+    fs.writeFileSync(path.join(repoDir, "README.md"), "# dirty main\n", "utf8");
+    assert.throws(
+      () => worktreeMerge({ repoCwd: repoDir, worktreePaths: [wt.worktreePath] }),
+      /Refusing to merge into a dirty working tree/
+    );
+    // Restore main repo cleanliness for validation checks.
+    runGit(repoDir, ["checkout", "--", "README.md"]);
+
+    assert.throws(
+      () => worktreeMerge({ repoCwd: repoDir, worktreePaths: [] }),
+      /non-empty array/
+    );
+    assert.throws(
+      () =>
+        worktreeMerge({
+          repoCwd: repoDir,
+          worktreePaths: [wt.worktreePath],
+          strategy: "rebase",
+        }),
+      /Invalid merge strategy/
+    );
+    assert.throws(
+      () =>
+        worktreeMerge({
+          repoCwd: repoDir,
+          worktreePaths: [wt.worktreePath],
+          verifyMode: "sometimes",
+        }),
+      /Invalid verifyMode/
+    );
+    assert.throws(
+      () => worktreeMerge({ repoCwd: repoDir, worktreePaths: [repoDir] }),
+      /Refusing to merge the main repository worktree/
+    );
+
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wt.worktreePath, deleteBranch: true, force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
