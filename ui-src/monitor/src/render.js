@@ -754,7 +754,14 @@ function renderInspMetrics(job, lang = "en") {
     }
 
     <div class="stat-tiles">
-      <div class="stat-tile"><div class="stat-tile-k">${esc(t(lang, "metrics.cost"))}</div><div class="stat-tile-v">${esc(fmtUsd(u.costUsd))}</div></div>
+      ${(() => {
+        const src = costSourceMeta(u.costSource, u.pricingMatch, lang);
+        return `<div class="stat-tile"${src ? ` title="${esc(src.tip)}"` : ""}>
+          <div class="stat-tile-k">${esc(t(lang, "metrics.cost"))}</div>
+          <div class="stat-tile-v">${esc(fmtUsd(u.costUsd))}</div>
+          ${src ? `<div class="stat-tile-sub cost-src cost-src-${src.kind}" title="${esc(src.tip)}">${esc(src.label)}</div>` : ""}
+        </div>`;
+      })()}
       <div class="stat-tile"><div class="stat-tile-k">${esc(t(lang, "metrics.inputTok"))}</div><div class="stat-tile-v">${esc(fmtTokens(u.inputTokens))}</div></div>
       <div class="stat-tile"><div class="stat-tile-k">${esc(t(lang, "metrics.outputTok"))}</div><div class="stat-tile-v">${esc(fmtTokens(u.outputTokens))}</div></div>
       <div class="stat-tile"><div class="stat-tile-k">${esc(t(lang, "metrics.turns"))}</div><div class="stat-tile-v">${isNum(p.assistantTurns) ? fmtInt(p.assistantTurns) : "—"}</div></div>
@@ -960,12 +967,39 @@ function renderInspOutput(job, lang = "en") {
 }
 
 /* ==================== MODEL TELEMETRY TABLE ==================== */
-export function renderModelTelemetry(snap, lang = "en") {
+function costSourceMeta(source, match, lang) {
+  const raw = typeof source === "string" ? source.trim().toLowerCase() : "";
+  if (!raw) return null;
+  let kind = "modelsdev";
+  let key = "pricing.srcModelsDev";
+  if (raw === "cli") {
+    kind = "cli";
+    key = "pricing.srcCli";
+  } else if (raw !== "models.dev") {
+    kind = "custom";
+    key = "pricing.srcCustom";
+  }
+  const label = t(lang, key);
+  const matched = typeof match === "string" && match.trim() ? match.trim() : "";
+  const tip = matched
+    ? t(lang, "pricing.costTip", { src: label, match: matched })
+    : t(lang, "pricing.costTipSimple", { src: label });
+  return { kind, label, tip };
+}
+
+export function renderModelTelemetry(snap, lang = "en", state = null) {
   const rows = arr(snap?.todayByModel);
+  const syncing = Boolean(state?.syncingPricing || snap?.pricing?.syncing);
+  const syncDisabled = syncing || (state ? !state.canCallTools : false);
+  const syncBtn = `<button class="btn btn-sm btn-sync-pricing" data-act="sync-pricing" title="${esc(t(lang, "pricing.syncTitle"))}" ${syncDisabled ? "disabled" : ""}>
+      ${icon("refresh", syncing ? "ic-sm spin" : "ic-sm")}
+      <span>${esc(t(lang, syncing ? "pricing.syncing" : "pricing.sync"))}</span>
+    </button>`;
   if (rows.length === 0) {
     return `
       <div class="panel-hd">
         <div class="panel-title">${icon("gauge", "ic-sm")} ${esc(t(lang, "telemetry.title"))} <span class="panel-sub">${esc(t(lang, "telemetry.today"))}</span></div>
+        ${syncBtn}
       </div>
       <div class="empty">
         <div class="empty-title">${esc(t(lang, "telemetry.emptyTitle"))}</div>
@@ -981,6 +1015,7 @@ export function renderModelTelemetry(snap, lang = "en") {
       const sr = clamp(num(m.successRatePct, 0), 0, 100);
       const srBar = sr >= 90 ? "bar-ok" : sr >= 70 ? "bar-warn" : "bar-err";
       const ch = isNum(m.cacheHitRatePct) ? clamp(m.cacheHitRatePct, 0, 100) : null;
+      const src = costSourceMeta(m.costSource, m.pricingMatch, lang);
 
       const flags = [];
       if (num(m.reworkCalls, 0) > 0) flags.push(`<span class="badge badge-warn">rw:${m.reworkCalls}</span>`);
@@ -1021,7 +1056,12 @@ export function renderModelTelemetry(snap, lang = "en") {
             ${esc(fmtTokens(m.inputTokens))} / ${esc(fmtTokens(m.outputTokens))}
           </td>
           <td class="mono r hide-sm" style="white-space:nowrap">${esc(fmtDuration(m.avgDurationMs))}</td>
-          <td class="mono r" style="white-space:nowrap;font-weight:600">${esc(fmtUsd(m.costUsd))}</td>
+          <td class="mono r cost-cell" style="white-space:nowrap;font-weight:600"${
+            src ? ` title="${esc(src.tip)}"` : ""
+          }>
+            <span>${esc(fmtUsd(m.costUsd))}</span>
+            ${src ? `<span class="cost-src cost-src-${src.kind}" title="${esc(src.tip)}">${esc(src.label)}</span>` : ""}
+          </td>
         </tr>
       `;
     })
@@ -1030,6 +1070,7 @@ export function renderModelTelemetry(snap, lang = "en") {
   return `
     <div class="panel-hd">
       <div class="panel-title">${icon("gauge", "ic-sm")} ${esc(t(lang, "telemetry.title"))} <span class="panel-sub">${esc(t(lang, "telemetry.activeToday", { n: sorted.length }))}</span></div>
+      ${syncBtn}
     </div>
     <div class="tbl-wrap">
       <table class="tbl">
@@ -1186,7 +1227,7 @@ export function renderWorktrees(snap, lang = "en") {
   `;
 }
 
-export function renderProfile(snap, lang = "en") {
+export function renderProfile(snap, lang = "en", state = null) {
   const p = snap?.profile;
   if (!p) {
     return `
@@ -1201,6 +1242,13 @@ export function renderProfile(snap, lang = "en") {
 
   const activePools = arr(p.activeCodingPools);
   const availBackends = arr(p.availableBackends);
+  const pr = snap?.pricing || {};
+  const syncing = Boolean(state?.syncingPricing || pr.syncing);
+  const syncDisabled = syncing || (state ? !state.canCallTools : false);
+  const modelCount = num(pr.modelCount, 0);
+  const customCount = num(pr.customOverrideCount, 0);
+  const syncedMs = toMs(pr.fetchedAt);
+  const syncedLabel = syncedMs !== null ? fmtAgo(syncedMs, Date.now(), lang) : t(lang, "pricing.notSynced");
 
   return `
     <div class="panel-hd">
@@ -1209,6 +1257,21 @@ export function renderProfile(snap, lang = "en") {
     </div>
     <div class="profile-body">
       <div class="kv-grid">
+        <div class="kv span-2">
+          <span class="kv-k">${esc(t(lang, "pricing.catalog"))}</span>
+          <div class="pricing-row">
+            <span class="badge">${esc(t(lang, "pricing.srcModelsDev"))}</span>
+            <span class="mono pricing-meta">${esc(t(lang, "pricing.modelsCount", { n: modelCount }))}</span>
+            ${customCount > 0 ? `<span class="badge">${esc(t(lang, "pricing.customCount", { n: customCount }))}</span>` : ""}
+            <span class="pricing-meta">· ${esc(syncedLabel)}</span>
+            ${pr.stale ? `<span class="badge badge-warn">${esc(t(lang, "pricing.stale"))}</span>` : ""}
+            ${pr.lastError ? `<span class="badge badge-err trunc" title="${esc(pr.lastError)}">${esc(pr.lastError)}</span>` : ""}
+            <button class="btn btn-sm btn-sync-pricing" data-act="sync-pricing" title="${esc(t(lang, "pricing.syncTitle"))}" ${syncDisabled ? "disabled" : ""}>
+              ${icon("refresh", syncing ? "ic-sm spin" : "ic-sm")}
+              <span>${esc(t(lang, syncing ? "pricing.syncing" : "pricing.sync"))}</span>
+            </button>
+          </div>
+        </div>
         <div class="kv">
           <span class="kv-k">${esc(t(lang, "profile.activePools"))}</span>
           <div class="pill-list">

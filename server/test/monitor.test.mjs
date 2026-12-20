@@ -87,6 +87,27 @@ function assertSnapshotShape(snapshot) {
   assert.ok(Array.isArray(snapshot.routingStats));
   assert.ok(Array.isArray(snapshot.worktrees));
 
+  assert.ok(snapshot.pricing && typeof snapshot.pricing === "object");
+  assert.deepEqual(
+    Object.keys(snapshot.pricing).sort(),
+    [
+      "autoSync",
+      "customOverrideCount",
+      "fetchedAt",
+      "lastError",
+      "lastSyncOutcome",
+      "modelCount",
+      "source",
+      "stale",
+      "syncing",
+    ].sort()
+  );
+  assert.equal(snapshot.pricing.source, "models.dev");
+  for (const row of snapshot.todayByModel) {
+    assert.ok("costSource" in row, "todayByModel rows must expose costSource");
+    assert.ok("pricingMatch" in row, "todayByModel rows must expose pricingMatch");
+  }
+
   assert.deepEqual(
     Object.keys(snapshot.profile).sort(),
     [
@@ -251,6 +272,10 @@ test("MCP Apps: shipped monitor UI bundle ships bilingual switcher and no browse
   assert.ok(bundled.includes("copy-send-draft"), "bundle must include copy-send-draft action");
   assert.ok(bundled.includes("close-send-modal"), "bundle must include close-send-modal action");
   assert.ok(bundled.includes("send-draft-input"), "bundle must include editable send draft textarea");
+
+  // Pricing sync hook must exist in the shipped bundle.
+  assert.ok(bundled.includes("sync-pricing"), "bundle must include sync-pricing action");
+  assert.ok(bundled.includes("refreshPricing"), "bundle must forward refreshPricing to snapshot");
 
   // esbuild's default ASCII charset emits non-ASCII copy as \uXXXX escapes;
   // decode them so assertions match the runtime strings.

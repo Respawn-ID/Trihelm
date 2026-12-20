@@ -66,8 +66,8 @@ export async function createBridge(h) {
       return result;
     },
 
-    async snapshot() {
-      const result = await this.callTool("trihelm_monitor_snapshot", {});
+    async snapshot(args = {}) {
+      const result = await this.callTool("trihelm_monitor_snapshot", args || {});
       const snap = extractSnapshot(result);
       if (!snap) throw new Error("Snapshot payload missing");
       return snap;

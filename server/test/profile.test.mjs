@@ -172,6 +172,11 @@ test("loadTrihelmProfile returns defaults when no profile exists", () => {
     assert.equal(result.effective.pools.zcode.family, "glm");
     assert.equal(result.effective.controller.uiModel, null);
     assert.deepEqual(result.effective.controller.notes, []);
+    assert.equal(result.effective.pricing.sourceUrl, "https://models.dev/api.json");
+    assert.equal(result.effective.pricing.autoSync, true);
+    assert.equal(result.effective.pricing.ttlHours, 24);
+    assert.equal(result.effective.pricing.fallbackToCliCost, true);
+    assert.deepEqual(result.effective.pricing.models, {});
     assert.deepEqual(DEFAULT_PROFILE.controller.notes, []);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
@@ -592,6 +597,86 @@ test("loadTrihelmProfile accepts controller.notes as a single string or array", 
     fs.writeFileSync(profilePath, JSON.stringify({ controller: { notes: ["a", " b "] } }));
     const array = loadTrihelmProfile({ profilePath, env: {}, homeDir: home });
     assert.deepEqual(array.effective.controller.notes, ["a", "b"]);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("loadTrihelmProfile merges and sanitizes pricing config, aliases, and env overrides", () => {
+  const home = makeTempDir();
+  try {
+    const profilePath = path.join(home, "profile.json");
+    fs.writeFileSync(
+      profilePath,
+      JSON.stringify({
+        pricing: {
+          sourceUrl: "  https://pricing.example.test/api.json  ",
+          autoSync: false,
+          ttlHours: 9999,
+          fallbackToCliCost: false,
+          models: {
+            "  codex:gpt-6.3-astra  ": {
+              input: 1.5,
+              output: 6,
+              cacheRead: 0.15,
+              cacheWrite: 1.25,
+              reasoning: 7,
+            },
+            "deepseek-v4-1-flash": "  deepseek/deepseek-flash  ",
+            "free-model": { free: true },
+            "invalid-empty": {},
+            "negative-only": { input: -1, output: "nope" },
+            "": { input: 1, output: 1 },
+            "": "ignored",
+          },
+        },
+      })
+    );
+
+    const loaded = loadTrihelmProfile({ profilePath, env: {}, homeDir: home });
+    assert.equal(loaded.effective.pricing.sourceUrl, "https://pricing.example.test/api.json");
+    assert.equal(loaded.effective.pricing.autoSync, false);
+    assert.equal(loaded.effective.pricing.ttlHours, 720);
+    assert.equal(loaded.effective.pricing.fallbackToCliCost, false);
+    assert.deepEqual(loaded.effective.pricing.models, {
+      "codex:gpt-6.3-astra": {
+        input: 1.5,
+        output: 6,
+        cache_read: 0.15,
+        cache_write: 1.25,
+        reasoning: 7,
+      },
+      "deepseek-v4-1-flash": "deepseek/deepseek-flash",
+      "free-model": { free: true },
+    });
+
+    const overridden = loadTrihelmProfile({
+      profilePath,
+      env: {
+        TRIHELM_PRICING_URL: "http://127.0.0.1:9999/api.json",
+        TRIHELM_PRICING_AUTO_SYNC: "true",
+      },
+      homeDir: home,
+    });
+    assert.equal(overridden.effective.pricing.sourceUrl, "http://127.0.0.1:9999/api.json");
+    assert.equal(overridden.effective.pricing.autoSync, true);
+
+    const disabled = loadTrihelmProfile({
+      profilePath,
+      env: { TRIHELM_PRICING_AUTO_SYNC: "false", TRIHELM_PRICING_URL: "not-a-url" },
+      homeDir: home,
+    });
+    assert.equal(disabled.effective.pricing.sourceUrl, "https://pricing.example.test/api.json");
+    assert.equal(disabled.effective.pricing.autoSync, false);
+
+    // ttlHours clamps to the lower bound too; invalid URL keeps default.
+    fs.writeFileSync(
+      profilePath,
+      JSON.stringify({ pricing: { ttlHours: 0.1, sourceUrl: "javascript:alert(1)" } })
+    );
+    const clamped = loadTrihelmProfile({ profilePath, env: {}, homeDir: home });
+    assert.equal(clamped.effective.pricing.ttlHours, 1);
+    assert.equal(clamped.effective.pricing.sourceUrl, "https://models.dev/api.json");
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

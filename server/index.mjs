@@ -59,6 +59,12 @@ import {
   resolveCodexModelAlias,
 } from "./lib/profile.mjs";
 import {
+  calculateUsageCost,
+  createPricingManager,
+  normalizeTokenUsage,
+  resolveModelPricing,
+} from "./lib/pricing.mjs";
+import {
   worktreeCheckpoint,
   worktreeCleanup,
   worktreeCreate,
@@ -140,6 +146,14 @@ const PROFILE_FILE =
 function getRuntimeProfile() {
   return loadTrihelmProfile({ profilePath: PROFILE_FILE, env: process.env });
 }
+const DATA_DIR = path.dirname(JOBS_DIR);
+const PRICING_CACHE_FILE =
+  process.env.TRIHELM_PRICING_CACHE_FILE ||
+  path.join(DATA_DIR, "models-dev-pricing.json");
+const pricingManager = createPricingManager({
+  cacheFile: PRICING_CACHE_FILE,
+  env: process.env,
+});
 const telemetry = new TelemetryStore(METRICS_FILE);
 const workerProfiles = resolveWorkerProfiles(WORKER_PROFILES, process.env);
 // `resolveWorkerProfiles` embeds each pool's soft budget on its profile; expose
@@ -2852,6 +2866,12 @@ async function checkStatus(args = {}) {
     activeCodingPools,
   };
 
+  const profilePricing = runtimeProfile.effective?.pricing || {};
+  try {
+    await pricingManager.ensureFresh(profilePricing, { force: false, wait: false });
+  } catch {}
+  result.pricing = pricingManager.getStatus(profilePricing);
+
   return result;
 }
 
@@ -3850,6 +3870,10 @@ const TOOLS = [
       properties: {
         repoCwd: { type: "string", description: "Optional absolute path inside a git repository to scope worktree stats." },
         jobLimit: { type: "number", description: "Maximum recent jobs to include (1 to 60, default 40)." },
+        refreshPricing: {
+          type: "boolean",
+          description: "Force re-downloading the models.dev pricing JSON catalog before building the snapshot.",
+        },
       },
       additionalProperties: false,
     },
@@ -3872,6 +3896,10 @@ const TOOLS = [
       properties: {
         repoCwd: { type: "string", description: "Optional absolute path inside a git repository to scope worktree stats." },
         jobLimit: { type: "number", description: "Maximum recent jobs to include (1 to 60, default 40)." },
+        refreshPricing: {
+          type: "boolean",
+          description: "Force re-downloading the models.dev pricing JSON catalog before building the snapshot.",
+        },
       },
       additionalProperties: false,
     },
@@ -4029,7 +4057,8 @@ function collectMonitorRawJobs() {
 }
 
 function compactMonitorUsage(usage) {
-  if (!usage || typeof usage !== "object") return null;
+  const normalized = normalizeTokenUsage(usage);
+  if (!normalized) return null;
   const out = {};
   for (const key of [
     "inputTokens",
@@ -4038,12 +4067,68 @@ function compactMonitorUsage(usage) {
     "cacheCreationInputTokens",
     "outputTokens",
     "thinkingTokens",
-    "costUsd",
   ]) {
-    const value = Number(usage[key]);
+    const value = normalized[key];
     if (Number.isFinite(value)) out[key] = value;
   }
+  if (Number.isFinite(normalized.costUsd)) out.costUsd = normalized.costUsd;
+  if (usage && typeof usage === "object") {
+    if (typeof usage.costSource === "string" && usage.costSource) {
+      out.costSource = usage.costSource;
+    }
+    if (typeof usage.pricingMatch === "string" && usage.pricingMatch) {
+      out.pricingMatch = usage.pricingMatch;
+    }
+  }
   return Object.keys(out).length > 0 ? out : null;
+}
+
+function monitorBackendForTool(tool) {
+  if (typeof tool !== "string") return null;
+  if (tool === "cc" || tool.startsWith("cc_")) return "cc";
+  if (tool.startsWith("codex_")) return "codex";
+  if (tool.startsWith("dsh_")) return "dsh";
+  if (tool.startsWith("zcode_")) return "zcode";
+  return null;
+}
+
+function applyUsagePricing(usage, modelKey, backend, pricingContext) {
+  if (!usage || typeof usage !== "object") return usage;
+  const profilePricing = pricingContext?.profilePricing || null;
+  const cliCost = Number.isFinite(usage.costUsd) && usage.costUsd >= 0 ? usage.costUsd : null;
+  const hasTokens =
+    (Number(usage.inputTokens) || 0) +
+      (Number(usage.outputTokens) || 0) +
+      (Number(usage.uncachedInputTokens) || 0) +
+      (Number(usage.cachedInputTokens) || 0) +
+      (Number(usage.cacheCreationInputTokens) || 0) >
+    0;
+  const resolved = modelKey
+    ? resolveModelPricing(modelKey, {
+        catalog: pricingContext?.catalog || null,
+        profilePricing,
+        backend,
+      })
+    : null;
+  if (resolved && hasTokens) {
+    const cost = calculateUsageCost(usage, resolved.rate);
+    if (cost !== null) {
+      usage.costUsd = cost;
+      usage.costSource = resolved.source === "models.dev" ? "models.dev" : "custom";
+      usage.pricingMatch = resolved.matchedId || null;
+      return usage;
+    }
+  }
+  if (profilePricing?.fallbackToCliCost !== false && cliCost !== null) {
+    usage.costUsd = cliCost;
+    usage.costSource = "cli";
+    usage.pricingMatch = null;
+  } else {
+    usage.costUsd = null;
+    usage.costSource = null;
+    usage.pricingMatch = null;
+  }
+  return usage;
 }
 
 function compactMonitorScopeAudit(audit) {
@@ -4250,7 +4335,7 @@ function enforceMonitorSnapshotByteBudget(
   return snapshot;
 }
 
-function normalizeMonitorJob(raw, now = Date.now()) {
+function normalizeMonitorJob(raw, now = Date.now(), pricingContext = null) {
   const meta = raw.meta && typeof raw.meta === "object" ? raw.meta : {};
   const result = raw.result && typeof raw.result === "object" ? raw.result : null;
   const progress = raw.progress && typeof raw.progress === "object" ? raw.progress : null;
@@ -4287,6 +4372,16 @@ function normalizeMonitorJob(raw, now = Date.now()) {
       : [];
   const boundJobString = (value, max) =>
     typeof value === "string" ? truncateHard(value, max) : value ?? null;
+  const usage = compactMonitorUsage(result?.usage);
+  if (usage) {
+    const pricingModelKey = meta.model || result?.model || activeModel || null;
+    applyUsagePricing(
+      usage,
+      pricingModelKey,
+      monitorBackendForTool(raw.tool),
+      pricingContext || { catalog: null, profilePricing: null }
+    );
+  }
   return {
     jobId: raw.jobId || null,
     tool: raw.tool || null,
@@ -4306,7 +4401,7 @@ function normalizeMonitorJob(raw, now = Date.now()) {
     threadId: boundJobString(result?.threadId || progress?.threadId || null, 128),
     workerId: boundJobString(result?.workerId || progress?.workerId || null, 128),
     progress: compactMonitorProgress(progress),
-    usage: compactMonitorUsage(result?.usage),
+    usage,
     verdict: normalizeMonitorVerdict(result?.parsedVerdict ?? result?.verdict ?? null),
     scopeAudit: compactMonitorScopeAudit(raw.scopeAudit || result?.scopeAudit),
     hookBlocks: compactErrorHookBlocks(hookBlocks, 10),
@@ -4674,7 +4769,11 @@ async function getMonitorWorktrees(repoRoot) {
   }));
 }
 
-async function buildMonitorSnapshot({ repoCwd, jobLimit = MONITOR_DEFAULT_JOB_LIMIT } = {}) {
+async function buildMonitorSnapshot({
+  repoCwd,
+  jobLimit = MONITOR_DEFAULT_JOB_LIMIT,
+  refreshPricing = false,
+} = {}) {
   const now = Date.now();
   const numericLimit = Number(jobLimit);
   const limit = Math.min(
@@ -4688,6 +4787,30 @@ async function buildMonitorSnapshot({ repoCwd, jobLimit = MONITOR_DEFAULT_JOB_LI
   const telemetrySummary = telemetry.getSummary(now);
   const runtimeProfile = getRuntimeProfile();
   const effectiveProfile = runtimeProfile.effective;
+  const profilePricing = effectiveProfile?.pricing || {};
+  const refreshPricingRequested = refreshPricing === true;
+  try {
+    await pricingManager.ensureFresh(profilePricing, {
+      force: refreshPricingRequested,
+      wait: refreshPricingRequested,
+    });
+  } catch {}
+  const pricingContext = {
+    catalog: pricingManager.getCatalog() || null,
+    profilePricing,
+  };
+  const pricingStatus = pricingManager.getStatus(profilePricing);
+  const pricingSnapshot = {
+    source: "models.dev",
+    autoSync: pricingStatus.autoSync,
+    fetchedAt: pricingStatus.fetchedAt,
+    stale: pricingStatus.stale,
+    syncing: pricingStatus.syncing,
+    modelCount: pricingStatus.modelCount,
+    customOverrideCount: pricingStatus.customOverrideCount,
+    lastError: pricingStatus.lastError,
+    lastSyncOutcome: pricingStatus.lastSyncOutcome,
+  };
 
   const rawJobs = collectMonitorRawJobs();
   const sortedRawJobs = rawJobs.slice().sort((a, b) => {
@@ -4710,33 +4833,91 @@ async function buildMonitorSnapshot({ repoCwd, jobLimit = MONITOR_DEFAULT_JOB_LI
   }
 
   const todayKey = monitorLocalDateKey(now);
-  const costByModelKey = new Map();
-  let totalCostUsdToday = 0;
+  // Historical metrics.json buckets written before v1.11.0 stored daily token
+  // totals without cacheCreationInputTokens / cliCostUsd. Recover those two
+  // fields from today's completed jobs ONLY when the daily bucket has no
+  // recorded value for them.
+  const legacyCliCostByModelKey = new Map();
+  const legacyCacheCreationByModelKey = new Map();
   for (const job of rawJobs) {
-    const startedAtMs = parseMonitorTime(job?.startedAt);
-    if (startedAtMs === null || monitorLocalDateKey(startedAtMs) !== todayKey) continue;
-    const usage = job?.result?.usage;
-    const rawCost = Number(
-      usage?.costUsd ?? usage?.cost_usd ?? usage?.total_cost_usd ?? NaN
-    );
-    if (!Number.isFinite(rawCost) || rawCost < 0) continue;
+    const completedAtMs =
+      parseMonitorTime(job?.finishedAt) ??
+      parseMonitorTime(job?.updatedAt) ??
+      parseMonitorTime(job?.startedAt);
+    if (completedAtMs === null || monitorLocalDateKey(completedAtMs) !== todayKey) continue;
+    const normalizedUsage = normalizeTokenUsage(job?.result?.usage);
+    if (!normalizedUsage) continue;
     const key = resolveModelKey(job.tool, job.meta || {}, job.result || null);
-    costByModelKey.set(key, (costByModelKey.get(key) || 0) + rawCost);
-    totalCostUsdToday += rawCost;
+    if (normalizedUsage.costUsd !== null) {
+      const previous = legacyCliCostByModelKey.get(key);
+      legacyCliCostByModelKey.set(key, (previous || 0) + normalizedUsage.costUsd);
+    }
+    if (normalizedUsage.cacheCreationInputTokens > 0) {
+      legacyCacheCreationByModelKey.set(
+        key,
+        (legacyCacheCreationByModelKey.get(key) || 0) + normalizedUsage.cacheCreationInputTokens
+      );
+    }
   }
 
+  const fallbackToCliCost = profilePricing?.fallbackToCliCost !== false;
   const todayByModel = Object.entries(telemetrySummary.todayByModel || {}).map(
     ([key, bucket]) => {
       const calls = Number(bucket?.calls) || 0;
       const succeeded = Number(bucket?.succeeded) || 0;
       const inputTokens = Number(bucket?.inputTokens) || 0;
       const cachedInputTokens = Number(bucket?.cachedInputTokens) || 0;
+      const outputTokens = Number(bucket?.outputTokens) || 0;
+      const thinkingTokens = Number(bucket?.thinkingTokens) || 0;
       const avgDurationMs = Number.isFinite(bucket?.avgDurationMs)
         ? bucket.avgDurationMs
         : calls > 0
           ? Math.round((Number(bucket?.totalDurationMs) || 0) / calls)
           : 0;
-      const costValue = costByModelKey.get(key);
+      const bucketCacheCreation = Number(bucket?.cacheCreationInputTokens) || 0;
+      const cacheCreationInputTokens =
+        bucketCacheCreation > 0
+          ? bucketCacheCreation
+          : legacyCacheCreationByModelKey.get(key) || 0;
+      const bucketCliCost = Number(bucket?.cliCostUsd) || 0;
+      const resolved = resolveModelPricing(key, {
+        catalog: pricingContext.catalog,
+        profilePricing,
+      });
+      let costUsd = null;
+      let costSource = null;
+      let pricingMatch = null;
+      if (resolved) {
+        const computed = calculateUsageCost(
+          {
+            inputTokens,
+            cachedInputTokens,
+            cacheCreationInputTokens,
+            outputTokens,
+            thinkingTokens,
+          },
+          resolved.rate
+        );
+        if (computed !== null) {
+          costUsd = computed;
+          costSource = resolved.source === "models.dev" ? "models.dev" : "custom";
+          pricingMatch = resolved.matchedId || null;
+        }
+      }
+      if (costUsd === null && fallbackToCliCost) {
+        let cliCost = null;
+        if (bucketCliCost > 0) {
+          cliCost = bucketCliCost;
+        } else {
+          const legacyCliCost = legacyCliCostByModelKey.get(key);
+          if (Number.isFinite(legacyCliCost) && legacyCliCost >= 0) cliCost = legacyCliCost;
+        }
+        if (cliCost !== null) {
+          costUsd = cliCost;
+          costSource = "cli";
+          pricingMatch = null;
+        }
+      }
       return {
         key,
         calls,
@@ -4748,8 +4929,10 @@ async function buildMonitorSnapshot({ repoCwd, jobLimit = MONITOR_DEFAULT_JOB_LI
         cachedInputTokens,
         cacheHitRatePct:
           inputTokens > 0 ? monitorRound((cachedInputTokens / inputTokens) * 100, 1) : 0,
-        outputTokens: Number(bucket?.outputTokens) || 0,
-        costUsd: costValue !== undefined ? monitorRound(costValue, 6) : null,
+        outputTokens,
+        costUsd: costUsd !== null ? monitorRound(costUsd, 6) : null,
+        costSource,
+        pricingMatch,
         reworkCalls: Number(bucket?.reworkCalls) || 0,
         verdictRejections: Number(bucket?.verdictRejections) || 0,
         quotaErrors: Number(bucket?.quotaErrors) || 0,
@@ -4763,10 +4946,14 @@ async function buildMonitorSnapshot({ repoCwd, jobLimit = MONITOR_DEFAULT_JOB_LI
   let totalInputTokensToday = 0;
   let totalCachedTokensToday = 0;
   let totalOutputTokensToday = 0;
+  let totalCostUsdToday = 0;
   for (const bucket of todayByModel) {
     totalInputTokensToday += bucket.inputTokens;
     totalCachedTokensToday += bucket.cachedInputTokens;
     totalOutputTokensToday += bucket.outputTokens;
+    if (typeof bucket.costUsd === "number" && Number.isFinite(bucket.costUsd)) {
+      totalCostUsdToday += bucket.costUsd;
+    }
   }
 
   const cooldowns = [];
@@ -4898,7 +5085,9 @@ async function buildMonitorSnapshot({ repoCwd, jobLimit = MONITOR_DEFAULT_JOB_LI
   );
   const codexProfile = effectiveProfile.codex || {};
 
-  const jobs = sortedRawJobs.slice(0, limit).map((job) => normalizeMonitorJob(job, now));
+  const jobs = sortedRawJobs
+    .slice(0, limit)
+    .map((job) => normalizeMonitorJob(job, now, pricingContext));
 
   const snapshot = {
     generatedAt: new Date(now).toISOString(),
@@ -4929,6 +5118,7 @@ async function buildMonitorSnapshot({ repoCwd, jobLimit = MONITOR_DEFAULT_JOB_LI
     routingStats,
     worktrees,
     worktreesProbeStatus,
+    pricing: pricingSnapshot,
     profile: {
       primaryCodingPool: effectiveProfile.primaryCodingPool ?? null,
       availableBackends,

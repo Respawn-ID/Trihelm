@@ -52,6 +52,7 @@ const state = {
   sendDraft: "",
   sendDraftDirty: false,
   sendingChat: false,
+  syncingPricing: false,
 
   lang: detectInitialLang(null), // "zh" | "en"
   langManual: false,
@@ -62,6 +63,9 @@ let pollTimer = null;
 let tickTimer = null;
 let confirmTimer = null;
 let toastTimer = null;
+let snapshotSeq = 0;
+let appliedSnapshotSeq = 0;
+const activePolls = new Set();
 
 const hashes = new WeakMap();
 const dom = {};
@@ -303,10 +307,10 @@ function render() {
   dom.jobSearchClear.style.display = state.jobQuery ? "inline-flex" : "none";
 
   patch(dom.jobList, renderJobList(state, now), { preserveScroll: true });
-  patch(dom.models, renderModelTelemetry(state.snapshot, state.lang));
+  patch(dom.models, renderModelTelemetry(state.snapshot, state.lang, state));
   patch(dom.routing, renderRoutingMatrix(state.snapshot, state.lang));
   patch(dom.worktrees, renderWorktrees(state.snapshot, state.lang));
-  patch(dom.profile, renderProfile(state.snapshot, state.lang));
+  patch(dom.profile, renderProfile(state.snapshot, state.lang, state));
 
   // Preserve inspector body scroll across refreshes
   const inspBody = dom.inspector.querySelector(".insp-body");
@@ -356,8 +360,12 @@ function tickInPlace() {
   }
 }
 
-function receiveSnapshot(snap) {
-  if (!snap || typeof snap !== "object") return;
+function receiveSnapshot(snap, seq = snapshotSeq) {
+  if (!snap || typeof snap !== "object") return false;
+  // Ignore a snapshot from a request older than one already applied so a slow
+  // poll cannot overwrite a newer sync/manual refresh result.
+  if (seq < appliedSnapshotSeq) return false;
+  appliedSnapshotSeq = seq;
   state.snapshot = snap;
   state.receivedAt = Date.now();
   state.pollError = null;
@@ -369,21 +377,28 @@ function receiveSnapshot(snap) {
   }
   regenerateSendDraftIfClean();
   render();
+  return true;
 }
 
 async function pollSnapshot({ manual = false } = {}) {
   if (!bridge || !state.canCallTools) return;
-  if (state.polling) return;
+  if (state.syncingPricing) return;
+  if (state.polling && !manual) return;
+  const seq = ++snapshotSeq;
+  activePolls.add(seq);
   state.polling = true;
   if (manual) patch(dom.topbar, renderTopbar(state));
   try {
     const snap = await bridge.snapshot();
-    receiveSnapshot(snap);
+    receiveSnapshot(snap, seq);
   } catch (err) {
-    state.pollError = err?.message || String(err);
-    render();
+    if (seq >= appliedSnapshotSeq) {
+      state.pollError = err?.message || String(err);
+      render();
+    }
   } finally {
-    state.polling = false;
+    activePolls.delete(seq);
+    state.polling = activePolls.size > 0;
     patch(dom.topbar, renderTopbar(state));
   }
 }
@@ -430,6 +445,39 @@ async function handleCancelClick(jobId) {
     showToast(t(state.lang, "toast.cancelFailed", { msg: err?.message || err }));
     render();
   }
+}
+
+async function handleSyncPricing() {
+  if (!bridge || !state.canCallTools || state.syncingPricing) return;
+  state.syncingPricing = true;
+  render();
+  try {
+    const snap = await bridge.snapshot({ refreshPricing: true });
+    state.syncingPricing = false;
+    const seq = ++snapshotSeq;
+    const applied = receiveSnapshot(snap, seq);
+    if (!applied) render();
+    const outcome = snap?.pricing?.lastSyncOutcome;
+    if (outcome === "skipped_disabled") {
+      showToast(t(state.lang, "toast.pricingSyncDisabled"));
+    } else if (outcome === "failed" || snap?.pricing?.lastError) {
+      showToast(
+        t(state.lang, "toast.pricingSyncFailed", {
+          msg: snap?.pricing?.lastError || outcome || "unknown",
+        })
+      );
+    } else {
+      showToast(t(state.lang, "toast.pricingSynced", { n: numOrZero(snap?.pricing?.modelCount) }));
+    }
+  } catch (err) {
+    state.syncingPricing = false;
+    render();
+    showToast(t(state.lang, "toast.pricingSyncFailed", { msg: err?.message || err }));
+  }
+}
+
+function numOrZero(v) {
+  return typeof v === "number" && Number.isFinite(v) ? v : 0;
 }
 
 async function copyText(text) {
@@ -556,6 +604,9 @@ function bindEvents() {
         break;
       case "refresh":
         pollSnapshot({ manual: true });
+        break;
+      case "sync-pricing":
+        handleSyncPricing();
         break;
       case "dismiss-error":
         state.pollError = null;

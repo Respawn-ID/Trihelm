@@ -1448,6 +1448,52 @@ button:disabled {
   margin-top: 1px;
 }
 
+.stat-tile-sub {
+  margin-top: 2px;
+}
+
+/* Pricing source tags & catalog row */
+.cost-src {
+  display: inline-block;
+  font-family: var(--font, sans-serif);
+  font-size: 9.5px;
+  font-weight: 550;
+  letter-spacing: 0.01em;
+  color: var(--tx-3);
+  white-space: nowrap;
+}
+
+.cost-cell {
+  line-height: 1.25;
+}
+
+.cost-cell > span:first-child {
+  display: block;
+}
+
+.cost-cell .cost-src {
+  display: block;
+  font-weight: 450;
+}
+
+.pricing-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.pricing-meta {
+  font-size: 10.5px;
+  color: var(--tx-3);
+  white-space: nowrap;
+}
+
+.pricing-row .badge-err {
+  max-width: 100%;
+}
+
 /* Diffstat & file list */
 .diff-add { color: var(--ok-tx); font-family: var(--mono); font-weight: 600; }
 .diff-del { color: var(--err-tx); font-family: var(--mono); font-weight: 600; }

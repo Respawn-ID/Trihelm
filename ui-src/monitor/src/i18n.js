@@ -201,6 +201,21 @@ export const en = {
   "telemetry.avgLat": "Avg Lat",
   "telemetry.cost": "Cost",
 
+  /* Pricing */
+  "pricing.sync": "Sync Prices",
+  "pricing.syncing": "Syncing…",
+  "pricing.syncTitle": "Download latest pricing JSON from models.dev",
+  "pricing.catalog": "Pricing Catalog",
+  "pricing.modelsCount": "{n} models",
+  "pricing.customCount": "{n} custom",
+  "pricing.stale": "stale",
+  "pricing.notSynced": "not synced",
+  "pricing.srcModelsDev": "models.dev",
+  "pricing.srcCustom": "custom",
+  "pricing.srcCli": "CLI est.",
+  "pricing.costTip": "Source: {src} ({match})",
+  "pricing.costTipSimple": "Source: {src}",
+
   /* Adaptive routing matrix */
   "routing.title": "Adaptive Routing Matrix",
   "routing.subtitle": "taskType × pool clean-rate & latency",
@@ -252,6 +267,9 @@ export const en = {
   "toast.resumed": "Auto-refresh resumed",
   "toast.toolCancelled": "Tool cancelled: {reason}",
   "toast.langSwitched": "Switched to English",
+  "toast.pricingSynced": "Synced models.dev pricing ({n} models)",
+  "toast.pricingSyncFailed": "Pricing sync failed: {msg}",
+  "toast.pricingSyncDisabled": "Pricing auto-fetch is disabled by environment",
 
   /* Markdown chat summary */
   "summary.noSnapshot": "Trihelm Live Monitor: no snapshot loaded yet.",
@@ -465,6 +483,21 @@ export const zh = {
   "telemetry.avgLat": "平均延迟",
   "telemetry.cost": "花费",
 
+  /* Pricing */
+  "pricing.sync": "同步价格",
+  "pricing.syncing": "同步中…",
+  "pricing.syncTitle": "从 models.dev 拉取最新价格表",
+  "pricing.catalog": "计费价格表",
+  "pricing.modelsCount": "{n} 个模型",
+  "pricing.customCount": "{n} 项自定义",
+  "pricing.stale": "待更新",
+  "pricing.notSynced": "未同步",
+  "pricing.srcModelsDev": "models.dev",
+  "pricing.srcCustom": "自定义",
+  "pricing.srcCli": "CLI 估算",
+  "pricing.costTip": "计费来源：{src}（{match}）",
+  "pricing.costTipSimple": "计费来源：{src}",
+
   /* Adaptive routing matrix */
   "routing.title": "自适应路由矩阵",
   "routing.subtitle": "按任务类型 × 池统计顺利率与延迟",
@@ -516,6 +549,9 @@ export const zh = {
   "toast.resumed": "已恢复自动刷新",
   "toast.toolCancelled": "工具已取消：{reason}",
   "toast.langSwitched": "已切换为中文",
+  "toast.pricingSynced": "已同步 models.dev 价格表（{n} 个模型）",
+  "toast.pricingSyncFailed": "价格同步失败：{msg}",
+  "toast.pricingSyncDisabled": "已禁用在线拉取价格表（离线模式）",
 
   /* Markdown chat summary */
   "summary.noSnapshot": "Trihelm 实时监控：尚未加载快照。",

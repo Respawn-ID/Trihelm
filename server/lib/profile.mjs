@@ -10,6 +10,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { DEFAULT_MODELS_DEV_URL, DEFAULT_PRICING_TTL_HOURS } from "./pricing.mjs";
+
 export const PROFILE_SCHEMA_VERSION = 1;
 
 export const DEFAULT_PROFILE = {
@@ -31,6 +33,13 @@ export const DEFAULT_PROFILE = {
   controller: {
     uiModel: null,
     notes: [],
+  },
+  pricing: {
+    sourceUrl: DEFAULT_MODELS_DEV_URL,
+    autoSync: true,
+    ttlHours: DEFAULT_PRICING_TTL_HOURS,
+    fallbackToCliCost: true,
+    models: {},
   },
 };
 
@@ -56,6 +65,13 @@ function cloneDefaultProfile() {
     controller: {
       uiModel: DEFAULT_PROFILE.controller.uiModel,
       notes: [],
+    },
+    pricing: {
+      sourceUrl: DEFAULT_PROFILE.pricing.sourceUrl,
+      autoSync: DEFAULT_PROFILE.pricing.autoSync,
+      ttlHours: DEFAULT_PROFILE.pricing.ttlHours,
+      fallbackToCliCost: DEFAULT_PROFILE.pricing.fallbackToCliCost,
+      models: {},
     },
   };
 }
@@ -482,6 +498,38 @@ function sanitizeNonEmptyString(value, fallback) {
   return trimmed ? trimmed : fallback;
 }
 
+function sanitizePricingOverride(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  if (raw.free === true) out.free = true;
+  const pickNumber = (keys) => {
+    for (const key of keys) {
+      if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
+      const value = raw[key];
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+    }
+    return null;
+  };
+  const input = pickNumber(["input"]);
+  const output = pickNumber(["output"]);
+  const cacheRead = pickNumber(["cache_read", "cacheRead"]);
+  const cacheWrite = pickNumber(["cache_write", "cacheWrite"]);
+  const reasoning = pickNumber(["reasoning"]);
+  if (input !== null) out.input = input;
+  if (output !== null) out.output = output;
+  if (cacheRead !== null) out.cache_read = cacheRead;
+  if (cacheWrite !== null) out.cache_write = cacheWrite;
+  if (reasoning !== null) out.reasoning = reasoning;
+  const hasRate =
+    input !== null ||
+    output !== null ||
+    cacheRead !== null ||
+    cacheWrite !== null ||
+    reasoning !== null;
+  if (!out.free && !hasRate) return null;
+  return out;
+}
+
 function mergeProfileFromObject(base, raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return base;
   if (typeof raw.primaryCodingPool === "string") {
@@ -535,6 +583,42 @@ function mergeProfileFromObject(base, raw) {
       base.controller.notes = trimmed ? [trimmed] : [];
     }
   }
+  if (raw.pricing && typeof raw.pricing === "object" && !Array.isArray(raw.pricing)) {
+    const pricing = raw.pricing;
+    if (typeof pricing.sourceUrl === "string") {
+      const url = pricing.sourceUrl.trim();
+      if (/^https?:\/\/\S+$/i.test(url)) base.pricing.sourceUrl = url;
+    }
+    if (typeof pricing.autoSync === "boolean") base.pricing.autoSync = pricing.autoSync;
+    if (pricing.ttlHours !== undefined && pricing.ttlHours !== null) {
+      const numeric =
+        typeof pricing.ttlHours === "number"
+          ? pricing.ttlHours
+          : typeof pricing.ttlHours === "string" && pricing.ttlHours.trim() !== ""
+            ? Number(pricing.ttlHours)
+            : NaN;
+      if (Number.isFinite(numeric)) {
+        base.pricing.ttlHours = Math.min(720, Math.max(1, numeric));
+      }
+    }
+    if (typeof pricing.fallbackToCliCost === "boolean") {
+      base.pricing.fallbackToCliCost = pricing.fallbackToCliCost;
+    }
+    if (pricing.models && typeof pricing.models === "object" && !Array.isArray(pricing.models)) {
+      for (const [rawKey, rawValue] of Object.entries(pricing.models)) {
+        if (typeof rawKey !== "string") continue;
+        const key = rawKey.trim();
+        if (!key) continue;
+        if (typeof rawValue === "string") {
+          const alias = rawValue.trim();
+          if (alias) base.pricing.models[key] = alias;
+        } else if (rawValue && typeof rawValue === "object" && !Array.isArray(rawValue)) {
+          const sanitized = sanitizePricingOverride(rawValue);
+          if (sanitized) base.pricing.models[key] = sanitized;
+        }
+      }
+    }
+  }
   return base;
 }
 
@@ -578,6 +662,17 @@ function applyEnvOverrides(profile, env) {
   if (uiModel) {
     const lower = uiModel.toLowerCase();
     profile.controller.uiModel = lower === "none" || lower === "default" ? null : uiModel;
+  }
+
+  const pricingUrl = envValue(env, "TRIHELM_PRICING_URL");
+  if (pricingUrl && /^https?:\/\/\S+$/i.test(pricingUrl)) {
+    profile.pricing.sourceUrl = pricingUrl;
+  }
+  const pricingAutoSync = envValue(env, "TRIHELM_PRICING_AUTO_SYNC").toLowerCase();
+  if (pricingAutoSync === "1" || pricingAutoSync === "true") {
+    profile.pricing.autoSync = true;
+  } else if (pricingAutoSync === "0" || pricingAutoSync === "false") {
+    profile.pricing.autoSync = false;
   }
 
   return profile;
@@ -658,6 +753,10 @@ export function loadTrihelmProfile({
     controller: {
       uiModel: profile.controller.uiModel,
       notes: [...profile.controller.notes],
+    },
+    pricing: {
+      ...profile.pricing,
+      models: { ...profile.pricing.models },
     },
   };
 

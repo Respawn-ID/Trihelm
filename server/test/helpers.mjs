@@ -118,7 +118,21 @@ export function approx(actual, expected, tolerance = 1e-9, label = "value") {
  * collected in `notifications` so E2E tests can assert on them without
  * re-implementing the readline plumbing.
  */
-export function startMcpServer(env = {}, { timeoutMs = 20_000 } = {}) {
+let defaultPricingCacheSeq = 0;
+
+export function startMcpServer(envOverrides = {}, { timeoutMs = 20_000 } = {}) {
+  const env = {
+    TRIHELM_PRICING_DISABLE_FETCH: "1",
+    ...(envOverrides && Object.prototype.hasOwnProperty.call(envOverrides, "TRIHELM_PRICING_CACHE_FILE")
+      ? {}
+      : {
+          TRIHELM_PRICING_CACHE_FILE: path.join(
+            os.tmpdir(),
+            `trihelm-test-disabled-pricing-${process.pid}-${++defaultPricingCacheSeq}.json`
+          ),
+        }),
+    ...envOverrides,
+  };
   const child = spawn(process.execPath, [SERVER_ENTRY], {
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, ...env },
@@ -819,5 +833,7 @@ export function baseEnv(tmpDir, { dshBin, zcodeBin, codexBin } = {}) {
     ZCODE_DAILY_SOFT_CALLS: "",
     JOBS_DIR: path.join(tmpDir, "jobs"),
     METRICS_FILE: path.join(tmpDir, "metrics.json"),
+    TRIHELM_PRICING_CACHE_FILE: path.join(tmpDir, "models-dev-pricing.json"),
+    TRIHELM_PRICING_DISABLE_FETCH: "1",
   };
 }

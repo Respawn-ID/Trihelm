@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { normalizeTokenUsage } from "./pricing.mjs";
 
 const MAX_DAYS_RETAINED = 30;
 const MAX_TASKS_RETAINED = 100;
@@ -472,7 +473,10 @@ function emptyDailyBucket() {
     totalDurationMs: 0,
     inputTokens: 0,
     cachedInputTokens: 0,
+    cacheCreationInputTokens: 0,
     outputTokens: 0,
+    thinkingTokens: 0,
+    cliCostUsd: 0,
     lastUsedAt: null,
   };
 }
@@ -495,7 +499,10 @@ function sanitizeDailyBucket(raw) {
   bucket.totalDurationMs = safeNonNegNumber(raw.totalDurationMs);
   bucket.inputTokens = safeNonNegNumber(raw.inputTokens);
   bucket.cachedInputTokens = safeNonNegNumber(raw.cachedInputTokens);
+  bucket.cacheCreationInputTokens = safeNonNegNumber(raw.cacheCreationInputTokens);
   bucket.outputTokens = safeNonNegNumber(raw.outputTokens);
+  bucket.thinkingTokens = safeNonNegNumber(raw.thinkingTokens);
+  bucket.cliCostUsd = safeNonNegNumber(raw.cliCostUsd);
   bucket.lastUsedAt = typeof raw.lastUsedAt === "string" ? raw.lastUsedAt : null;
   return bucket;
 }
@@ -1176,14 +1183,21 @@ export class TelemetryStore {
         : result?.usage && typeof result.usage === "object"
           ? result.usage
           : null;
-    const inTok = Number(effectiveUsage?.input_tokens ?? effectiveUsage?.inputTokens ?? 0);
-    const cachedTok = Number(
-      effectiveUsage?.cached_input_tokens ?? effectiveUsage?.cachedInputTokens ?? 0
-    );
-    const outTok = Number(effectiveUsage?.output_tokens ?? effectiveUsage?.outputTokens ?? 0);
-    if (Number.isFinite(inTok) && inTok > 0) bucket.inputTokens += inTok;
-    if (Number.isFinite(cachedTok) && cachedTok > 0) bucket.cachedInputTokens += cachedTok;
-    if (Number.isFinite(outTok) && outTok > 0) bucket.outputTokens += outTok;
+    const normalizedUsage = effectiveUsage ? normalizeTokenUsage(effectiveUsage) : null;
+    const inTok = normalizedUsage ? normalizedUsage.inputTokens : 0;
+    const cachedTok = normalizedUsage ? normalizedUsage.cachedInputTokens : 0;
+    const cacheCreationTok = normalizedUsage ? normalizedUsage.cacheCreationInputTokens : 0;
+    const outTok = normalizedUsage ? normalizedUsage.outputTokens : 0;
+    const thinkingTok = normalizedUsage
+      ? Math.min(normalizedUsage.thinkingTokens, outTok)
+      : 0;
+    const cliCost = normalizedUsage && normalizedUsage.costUsd !== null ? normalizedUsage.costUsd : 0;
+    if (inTok > 0) bucket.inputTokens += inTok;
+    if (cachedTok > 0) bucket.cachedInputTokens += cachedTok;
+    if (cacheCreationTok > 0) bucket.cacheCreationInputTokens += cacheCreationTok;
+    if (outTok > 0) bucket.outputTokens += outTok;
+    if (thinkingTok > 0) bucket.thinkingTokens += thinkingTok;
+    if (cliCost > 0) bucket.cliCostUsd += cliCost;
     // Only genuinely reported positive tokens count. A missing `usage` object
     // (for example DSH ACP) leaves the routing token EMA untouched instead of
     // recording a bogus 0-token observation. Some backends only expose a
