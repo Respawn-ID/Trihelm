@@ -15,6 +15,11 @@ import {
   extractClaudeUsage,
   parseClaudeStreamLine,
 } from "../lib/cc-pool.mjs";
+import {
+  classifyBackendError,
+  formatMcpErrorText,
+  inferBackendFromTool,
+} from "../lib/errors.mjs";
 
 import { delay, makeTempDir } from "./helpers.mjs";
 
@@ -23,7 +28,9 @@ function writeFakeClaude(tmpDir, logFile, { name = "fake-claude.mjs" } = {}) {
   fs.writeFileSync(
     file,
     `#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 
 const LOG_FILE = ${JSON.stringify(logFile)};
 const args = process.argv.slice(2);
@@ -57,6 +64,17 @@ if (settingsPath) {
     settingsExisted = false;
   }
 }
+let policyContent = null;
+let policyExisted = false;
+const policyPath = settingsPath ? path.join(path.dirname(settingsPath), "policy.json") : null;
+if (policyPath) {
+  try {
+    policyExisted = fs.existsSync(policyPath);
+    policyContent = policyExisted ? fs.readFileSync(policyPath, "utf8") : null;
+  } catch {
+    policyExisted = false;
+  }
+}
 log({
   kind: "run",
   args,
@@ -64,9 +82,38 @@ log({
   settingsPath,
   settingsExisted,
   settingsContent,
+  policyPath,
+  policyExisted,
+  policyContent,
 });
 
 const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+if (prompt.includes("HOOK_DENY")) {
+  const settings = settingsContent ? JSON.parse(settingsContent) : {};
+  const command = settings?.hooks?.PreToolUse?.[0]?.hooks?.[0]?.command || null;
+  const hookResult = { command, status: null, stderr: "", stdout: "" };
+  if (command) {
+    try {
+      const payload = JSON.stringify({
+        tool_name: "Write",
+        tool_input: { file_path: "forbidden.js" },
+        cwd: process.cwd(),
+      });
+      hookResult.stdout = execFileSync("/bin/sh", ["-c", command], {
+        input: payload,
+        encoding: "utf8",
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      hookResult.status = 0;
+    } catch (err) {
+      hookResult.status = typeof err.status === "number" ? err.status : 1;
+      hookResult.stderr = String(err.stderr || "");
+      hookResult.stdout = String(err.stdout || "");
+    }
+  }
+  log({ kind: "hook-exec", ...hookResult });
+}
 
 if (prompt.includes("UTF8_SPLIT")) {
   const sessionId = "sess-utf8";
@@ -129,6 +176,132 @@ if (prompt.includes("UTF8_SPLIT")) {
 } else if (prompt.includes("HANG")) {
   log({ kind: "hang", prompt });
   setInterval(() => {}, 1000);
+} else if (prompt.includes("CLI_BUDGET_ERROR")) {
+  const sessionId = "sess-budget-cli";
+  emit({ type: "system", subtype: "init", session_id: sessionId, model: "claude-test-model" });
+  emit({
+    type: "result",
+    subtype: "error_max_budget_usd",
+    is_error: true,
+    session_id: sessionId,
+    result: "Reached maximum budget ($0.50)",
+  });
+  process.exit(0);
+} else if (prompt.includes("EXPENSIVE_RESULT")) {
+  const sessionId = "sess-expensive";
+  emit({ type: "system", subtype: "init", session_id: sessionId, model: "claude-test-model" });
+  emit({
+    type: "assistant",
+    session_id: sessionId,
+    message: {
+      model: "claude-test-model",
+      id: "msg-expensive-1",
+      content: [{ type: "tool_use", id: "tool-1", name: "Read", input: { file_path: "src/app.js" } }],
+    },
+  });
+  emit({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    session_id: sessionId,
+    result: "EXPENSIVE DONE",
+    usage: { input_tokens: 1, output_tokens: 1 },
+    total_cost_usd: 0.42,
+  });
+  process.exit(0);
+} else if (prompt.includes("MULTI_TURN")) {
+  const sessionId = "sess-multi";
+  emit({ type: "system", subtype: "init", session_id: sessionId, model: "claude-test-model" });
+  for (let n = 1; n <= 3; n += 1) {
+    emit({
+      type: "assistant",
+      session_id: sessionId,
+      message: {
+        model: "claude-test-model",
+        id: "msg-" + n,
+        content: [{ type: "tool_use", id: "tool-" + n, name: "Read", input: { file_path: "src/app.js" } }],
+      },
+    });
+    emit({
+      type: "user",
+      session_id: sessionId,
+      message: {
+        content: [{ type: "tool_result", tool_use_id: "tool-" + n, is_error: false, content: "ok" }],
+      },
+    });
+  }
+  emit({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    session_id: sessionId,
+    result: "MULTI DONE",
+  });
+  process.exit(0);
+} else if (prompt.includes("TOOL_ERRORS_RESET")) {
+  const sessionId = "sess-toolerr-reset";
+  emit({ type: "system", subtype: "init", session_id: sessionId, model: "claude-test-model" });
+  const results = [true, false, true];
+  for (let n = 0; n < results.length; n += 1) {
+    emit({
+      type: "assistant",
+      session_id: sessionId,
+      message: {
+        model: "claude-test-model",
+        content: [{ type: "tool_use", id: "tool-" + n, name: "Read", input: { file_path: "src/app.js" } }],
+      },
+    });
+    emit({
+      type: "user",
+      session_id: sessionId,
+      message: {
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: "tool-" + n,
+            is_error: results[n],
+            content: results[n] ? "failed" : "ok",
+          },
+        ],
+      },
+    });
+  }
+  emit({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    session_id: sessionId,
+    result: "RESET DONE",
+  });
+  process.exit(0);
+} else if (prompt.includes("TOOL_ERRORS")) {
+  const sessionId = "sess-toolerr";
+  emit({ type: "system", subtype: "init", session_id: sessionId, model: "claude-test-model" });
+  for (let n = 0; n < 3; n += 1) {
+    emit({
+      type: "assistant",
+      session_id: sessionId,
+      message: {
+        model: "claude-test-model",
+        content: [{ type: "tool_use", id: "tool-" + n, name: "Read", input: { file_path: "src/app.js" } }],
+      },
+    });
+    emit({
+      type: "user",
+      session_id: sessionId,
+      message: {
+        content: [{ type: "tool_result", tool_use_id: "tool-" + n, is_error: true, content: "failed" }],
+      },
+    });
+  }
+  emit({
+    type: "result",
+    subtype: "success",
+    is_error: false,
+    session_id: sessionId,
+    result: "TOOL ERRORS DONE",
+  });
+  process.exit(0);
 } else {
   const sleepMatch = /SLEEP:(\\d+)/.exec(prompt);
   const sleepMs = sleepMatch ? Number(sleepMatch[1]) : 0;
@@ -587,20 +760,19 @@ test("ClaudeCodePool write mode with forbiddenPaths writes a temporary deny sett
     assert.equal(entry.settingsExisted, true, "settings file exists during execution");
     assert.ok(entry.settingsPath);
     const settings = JSON.parse(entry.settingsContent);
-    assert.deepEqual(settings, {
-      permissions: {
-        deny: [
-          "Edit(tests/**)",
-          "Write(tests/**)",
-          "Edit(.env)",
-          "Write(.env)",
-          "Read(.env)",
-          "Read(.env.*)",
-          "Read(**/.env)",
-          "Read(**/.env.*)",
-        ],
-      },
+    assert.deepEqual(settings.permissions, {
+      deny: [
+        "Edit(tests/**)",
+        "Write(tests/**)",
+        "Edit(.env)",
+        "Write(.env)",
+        "Read(.env)",
+        "Read(.env.*)",
+        "Read(**/.env)",
+        "Read(**/.env.*)",
+      ],
     });
+    assert.equal(settings.hooks?.PreToolUse?.length, 1, "write mode injects the PreToolUse scope hook");
 
     // Temporary directory is deleted after completion.
     assert.equal(fs.existsSync(entry.settingsPath), false, "settings file removed");
@@ -618,11 +790,14 @@ test("ClaudeCodePool write mode with forbiddenPaths writes a temporary deny sett
     assert.equal(logs2.length, 2);
     const settingsIdx2 = logs2[1].args.indexOf("--settings");
     assert.ok(settingsIdx2 !== -1);
-    assert.deepEqual(JSON.parse(logs2[1].settingsContent), {
-      permissions: {
-        deny: ["Read(.env)", "Read(.env.*)", "Read(**/.env)", "Read(**/.env.*)"],
-      },
+    assert.deepEqual(JSON.parse(logs2[1].settingsContent).permissions, {
+      deny: ["Read(.env)", "Read(.env.*)", "Read(**/.env)", "Read(**/.env.*)"],
     });
+    assert.equal(
+      JSON.parse(logs2[1].settingsContent).hooks?.PreToolUse?.length,
+      1,
+      "sensitive-read deny rules still pair with the scope hook"
+    );
     assert.equal(fs.existsSync(logs2[1].settingsPath), false);
 
     // allowSensitiveFiles: true with no forbiddenPaths needs no settings file.
@@ -1078,4 +1253,403 @@ test("ClaudeCodePool preserves result.errors[] diagnostics on is_error results",
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+function parseQuotedShellArgs(command) {
+  const parts = [];
+  const re = /"((?:\\.|[^"])*)"/g;
+  let match;
+  while ((match = re.exec(command)) !== null) {
+    parts.push(match[1].replace(/\\(["\\$`])/g, "$1"));
+  }
+  return parts;
+}
+
+test("ClaudeCodePool maxBudgetUsd forwards CLI flag and maps budget cap stops with preserved sessionId", async () => {
+  const tmp = makeTempDir("trihelm-cc-budget-");
+  try {
+    const logFile = path.join(tmp, "budget.log");
+    const script = writeFakeClaude(tmp, logFile);
+    const pool = makePool(tmp, script);
+
+    // CLI-side error_max_budget_usd result maps to a resumable budget cap.
+    await assert.rejects(
+      () => pool.runTurn({ prompt: "TAG:CLI_BUDGET_ERROR", maxBudgetUsd: 0.5 }),
+      (err) => {
+        assert.equal(err.code, "CC_CAP_EXCEEDED");
+        assert.equal(err.sessionId, "sess-budget-cli");
+        assert.ok(err.workerId);
+        assert.equal(err.errorInfo.errorKind, "budget_exceeded");
+        assert.equal(err.errorInfo.reason, "max_budget_usd_exceeded");
+        assert.equal(err.errorInfo.backend, "cc");
+        assert.equal(err.errorInfo.retryable, false);
+        assert.equal(err.errorInfo.reportBeforeFallback, false);
+        assert.equal(err.errorInfo.sessionId, "sess-budget-cli");
+        assert.equal(err.errorInfo.workerId, err.workerId);
+        assert.equal(err.errorInfo.cap, 0.5);
+        assert.equal(err.errorInfo.costUsd, null);
+        assert.equal(typeof err.errorInfo.completedTurns, "number");
+        assert.equal(typeof err.errorInfo.toolCallCount, "number");
+        assert.match(err.errorInfo.hint, /resume/i);
+        assert.deepEqual(err.hookBlocks, []);
+        const info = classifyBackendError(err, "cc_run");
+        assert.equal(info.errorKind, "budget_exceeded");
+        assert.equal(info.reportBeforeFallback, false);
+        const text = formatMcpErrorText(info);
+        assert.match(text, /budget_exceeded/);
+        assert.match(text, /max_budget_usd_exceeded/);
+        assert.match(text, /sess-budget-cli/);
+        return true;
+      }
+    );
+
+    // CLI-side budget error maps even when no local cap was supplied.
+    await assert.rejects(
+      () => pool.runTurn({ prompt: "TAG:CLI_BUDGET_ERROR" }),
+      (err) => {
+        assert.equal(err.code, "CC_CAP_EXCEEDED");
+        assert.equal(err.errorInfo.errorKind, "budget_exceeded");
+        assert.equal(err.errorInfo.reason, "max_budget_usd_exceeded");
+        assert.equal(err.sessionId, "sess-budget-cli");
+        return true;
+      }
+    );
+
+    // In-stream enforcement when a successful result exceeds maxBudgetUsd.
+    await assert.rejects(
+      () => pool.runTurn({ prompt: "TAG:EXPENSIVE_RESULT", maxBudgetUsd: 0.01 }),
+      (err) => {
+        assert.equal(err.code, "CC_CAP_EXCEEDED");
+        assert.equal(err.sessionId, "sess-expensive");
+        assert.equal(err.errorInfo.errorKind, "budget_exceeded");
+        assert.equal(err.errorInfo.reason, "max_budget_usd_exceeded");
+        assert.equal(err.errorInfo.cap, 0.01);
+        assert.equal(err.errorInfo.costUsd, 0.42);
+        assert.equal(err.errorInfo.reportBeforeFallback, false);
+        return true;
+      }
+    );
+
+    const runs = readLog(logFile).filter((entry) => entry.kind === "run");
+    assert.equal(runs.length, 3);
+    const cappedIdx = runs[0].args.indexOf("--max-budget-usd");
+    assert.ok(cappedIdx !== -1, "--max-budget-usd forwarded when maxBudgetUsd is set");
+    assert.equal(runs[0].args[cappedIdx + 1], "0.5");
+    assert.ok(!runs[1].args.includes("--max-budget-usd"), "no flag when omitted");
+    const expensiveIdx = runs[2].args.indexOf("--max-budget-usd");
+    assert.equal(runs[2].args[expensiveIdx + 1], "0.01");
+    assert.equal(pool.getPoolStats().busyWorkers, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ClaudeCodePool maxTurns stops multi-turn runs with resumable CC_CAP_EXCEEDED error", async () => {
+  const tmp = makeTempDir("trihelm-cc-maxturns-");
+  try {
+    const logFile = path.join(tmp, "maxturns.log");
+    const script = writeFakeClaude(tmp, logFile);
+    const pool = makePool(tmp, script);
+
+    await assert.rejects(
+      () => pool.runTurn({ prompt: "TAG:MULTI_TURN", maxTurns: 2 }),
+      (err) => {
+        assert.equal(err.code, "CC_CAP_EXCEEDED");
+        assert.equal(err.sessionId, "sess-multi");
+        assert.equal(err.workerId, "cc-worker-1");
+        assert.equal(err.errorInfo.errorKind, "budget_exceeded");
+        assert.equal(err.errorInfo.reason, "max_turns_exceeded");
+        assert.equal(err.errorInfo.backend, "cc");
+        assert.equal(err.errorInfo.retryable, false);
+        assert.equal(err.errorInfo.reportBeforeFallback, false);
+        assert.equal(err.errorInfo.sessionId, "sess-multi");
+        assert.equal(err.errorInfo.workerId, "cc-worker-1");
+        assert.equal(err.errorInfo.cap, 2);
+        assert.equal(err.errorInfo.completedTurns, 3);
+        assert.equal(err.errorInfo.toolCallCount, 3);
+        assert.equal(err.errorInfo.costUsd, null);
+        assert.match(err.message, /max_turns_exceeded/);
+        assert.deepEqual(err.hookBlocks, []);
+        const info = classifyBackendError(err, "cc_run");
+        assert.equal(info.errorKind, "budget_exceeded");
+        assert.equal(info.reportBeforeFallback, false);
+        assert.equal(info.sessionId, "sess-multi");
+        assert.match(formatMcpErrorText(info), /max_turns_exceeded/);
+        return true;
+      }
+    );
+    assert.equal(pool.getPoolStats().busyWorkers, 0, "maxTurns cap releases the worker slot");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ClaudeCodePool maxConsecutiveToolErrors stops after N consecutive failures and resets on success", async () => {
+  const tmp = makeTempDir("trihelm-cc-toolerrors-");
+  try {
+    const logFile = path.join(tmp, "toolerrors.log");
+    const script = writeFakeClaude(tmp, logFile);
+    const pool = makePool(tmp, script);
+
+    await assert.rejects(
+      () => pool.runTurn({ prompt: "TAG:TOOL_ERRORS", maxConsecutiveToolErrors: 2 }),
+      (err) => {
+        assert.equal(err.code, "CC_CAP_EXCEEDED");
+        assert.equal(err.sessionId, "sess-toolerr");
+        assert.equal(err.errorInfo.errorKind, "budget_exceeded");
+        assert.equal(err.errorInfo.reason, "consecutive_tool_errors");
+        assert.equal(err.errorInfo.cap, 2);
+        assert.equal(err.errorInfo.reportBeforeFallback, false);
+        assert.equal(err.errorInfo.completedTurns, 2);
+        return true;
+      }
+    );
+    assert.equal(pool.getPoolStats().busyWorkers, 0);
+
+    // A successful tool_result resets the consecutive error counter.
+    const reset = await pool.runTurn({
+      prompt: "TAG:TOOL_ERRORS_RESET",
+      maxConsecutiveToolErrors: 2,
+    });
+    assert.equal(reset.response, "RESET DONE");
+    assert.equal(reset.sessionId, "sess-toolerr-reset");
+    assert.equal(reset.assistantTurns, 3);
+    assert.equal(reset.toolCalls.length, 3);
+    assert.equal(reset.toolCalls[0].status, "error");
+    assert.equal(reset.toolCalls[1].status, "completed");
+    assert.equal(reset.toolCalls[2].status, "error");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ClaudeCodePool cap parameters default to unlimited and do not add budget flags", async () => {
+  const tmp = makeTempDir("trihelm-cc-defaults-");
+  try {
+    const logFile = path.join(tmp, "defaults.log");
+    const script = writeFakeClaude(tmp, logFile);
+    const pool = makePool(tmp, script);
+
+    const result = await pool.runTurn({ prompt: "TAG:MULTI_TURN" });
+    assert.equal(result.response, "MULTI DONE");
+    assert.equal(result.assistantTurns, 3);
+    assert.equal(result.toolCalls.length, 3);
+    assert.deepEqual(result.hookBlocks, []);
+
+    const explicitNull = await pool.runTurn({
+      prompt: "TAG:MULTI_TURN",
+      maxTurns: null,
+      maxBudgetUsd: null,
+      maxConsecutiveToolErrors: null,
+    });
+    assert.equal(explicitNull.response, "MULTI DONE");
+
+    const errors = await pool.runTurn({ prompt: "TAG:TOOL_ERRORS" });
+    assert.equal(errors.response, "TOOL ERRORS DONE");
+
+    const runs = readLog(logFile).filter((entry) => entry.kind === "run");
+    assert.equal(runs.length, 3);
+    for (const run of runs) {
+      assert.ok(
+        !run.args.includes("--max-budget-usd"),
+        "default turns never add --max-budget-usd"
+      );
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ClaudeCodePool injects PreToolUse scope hook with policy file, quoting, and cleanup", async () => {
+  const tmp = makeTempDir("trihelm-cc-scopehook-");
+  try {
+    const logFile = path.join(tmp, "scopehook.log");
+    const script = writeFakeClaude(tmp, logFile);
+    const pool = makePool(tmp, script);
+
+    const result = await pool.runTurn({
+      prompt: "TAG:write-scope",
+      cwd: tmp,
+      permissionPolicy: "allow_all",
+      allowedPaths: ["src/"],
+      forbiddenPaths: ["tests/**"],
+    });
+    assert.equal(result.permissionPolicy, "allow_all");
+    assert.deepEqual(result.hookBlocks, []);
+
+    const run = readLog(logFile).find((entry) => entry.kind === "run");
+    const settings = JSON.parse(run.settingsContent);
+    assert.equal(settings.hooks.PreToolUse.length, 1);
+    const hookGroup = settings.hooks.PreToolUse[0];
+    assert.equal(hookGroup.matcher, "Edit|Write|MultiEdit|NotebookEdit|Bash|Read|Grep|Glob");
+    const hook = hookGroup.hooks[0];
+    assert.equal(hook.type, "command");
+    // Every path is individually double-quoted so spaces survive the shell.
+    const quotedParts = parseQuotedShellArgs(hook.command);
+    assert.equal(quotedParts.length, 3);
+    assert.equal(quotedParts[0], process.execPath);
+    assert.match(quotedParts[1], /cc-hook\.mjs$/);
+    assert.equal(quotedParts[2], path.join(path.dirname(run.settingsPath), "policy.json"));
+    assert.equal(run.policyExisted, true, "policy.json is written inside the per-turn temp dir");
+    assert.deepEqual(JSON.parse(run.policyContent), {
+      cwd: tmp,
+      allowedPaths: ["src/"],
+      forbiddenPaths: ["tests/**"],
+      allowSensitiveFiles: false,
+      auditLogPath: path.join(path.dirname(run.settingsPath), "hook-audit.ndjson"),
+    });
+    assert.equal(fs.existsSync(path.dirname(run.settingsPath)), false, "temp dir with policy removed");
+
+    // enableScopeHook: false keeps deny rules but omits hooks and policy file.
+    const disabled = await pool.runTurn({
+      prompt: "TAG:write-nohook",
+      cwd: tmp,
+      permissionPolicy: "allow_all",
+      forbiddenPaths: ["tests/**"],
+      enableScopeHook: false,
+    });
+    assert.equal(disabled.permissionPolicy, "allow_all");
+    const runs = readLog(logFile).filter((entry) => entry.kind === "run");
+    const disabledSettings = JSON.parse(runs[1].settingsContent);
+    assert.equal(disabledSettings.hooks, undefined, "enableScopeHook=false omits hooks");
+    assert.deepEqual(disabledSettings.permissions.deny.slice(0, 2), [
+      "Edit(tests/**)",
+      "Write(tests/**)",
+    ]);
+    assert.equal(runs[1].policyExisted, false);
+    assert.equal(fs.existsSync(path.dirname(runs[1].settingsPath)), false);
+
+    // read_only keeps disableAllHooks: true and never injects a scope hook.
+    const readOnly = await pool.runTurn({
+      prompt: "TAG:readonly-nohook",
+      cwd: tmp,
+      allowedPaths: ["src/"],
+      forbiddenPaths: ["tests/**"],
+    });
+    assert.equal(readOnly.permissionPolicy, "read_only");
+    const runs2 = readLog(logFile).filter((entry) => entry.kind === "run");
+    const roSettings = JSON.parse(runs2[2].settingsContent);
+    assert.equal(roSettings.disableAllHooks, true);
+    assert.equal(roSettings.hooks, undefined);
+    assert.equal(runs2[2].policyExisted, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test(
+  "ClaudeCodePool PreToolUse hook executes end-to-end with spaces in paths and reports hookBlocks",
+  { skip: process.platform === "win32" },
+  async () => {
+    const tmp = makeTempDir("trihelm-cc-hookexec-");
+    const spacedBase = makeTempDir("trihelm cc space ");
+    const spacedTmp = path.join(spacedBase, "tmp dir");
+    fs.mkdirSync(spacedTmp, { recursive: true });
+    const savedTmpdir = process.env.TMPDIR;
+    try {
+      const logFile = path.join(tmp, "hookexec.log");
+      const script = writeFakeClaude(tmp, logFile);
+      const pool = makePool(tmp, script);
+      process.env.TMPDIR = spacedTmp;
+
+      const result = await pool.runTurn({
+        prompt: "TAG:HOOK_DENY write",
+        cwd: tmp,
+        permissionPolicy: "allow_all",
+        allowedPaths: ["src/"],
+        forbiddenPaths: ["tests/**"],
+      });
+      assert.equal(result.response, "FINAL:TAG:HOOK_DENY write");
+      assert.equal(result.hookBlocks.length, 1);
+      const block = result.hookBlocks[0];
+      assert.equal(block.toolName, "Write");
+      assert.deepEqual(block.paths, ["forbidden.js"]);
+      assert.match(block.reason, /outside allowed paths/i);
+      assert.equal(block.matchedRule, "src/");
+      assert.equal(typeof block.ts, "string");
+
+      const entries = readLog(logFile);
+      const run = entries.find((entry) => entry.kind === "run");
+      assert.ok(run.settingsPath.includes("tmp dir"), "temp settings path contains spaces");
+      assert.equal(run.args[run.args.indexOf("--settings") + 1], run.settingsPath);
+      const hookExec = entries.find((entry) => entry.kind === "hook-exec");
+      assert.equal(hookExec.status, 2, "hook exits with Claude Code hard-block code 2");
+      assert.match(hookExec.stderr, /\[Trihelm Scope Guard\] Blocked Write:/);
+      assert.equal(fs.existsSync(path.dirname(run.settingsPath)), false, "temp dir cleaned after turn");
+
+      // A cap stop also attaches hookBlocks to the thrown error.
+      await assert.rejects(
+        () =>
+          pool.runTurn({
+            prompt: "TAG:MULTI_TURN HOOK_DENY",
+            cwd: tmp,
+            permissionPolicy: "allow_all",
+            allowedPaths: ["src/"],
+            maxTurns: 2,
+          }),
+        (err) => {
+          assert.equal(err.code, "CC_CAP_EXCEEDED");
+          assert.equal(err.errorInfo.reason, "max_turns_exceeded");
+          assert.equal(err.hookBlocks.length, 1);
+          assert.equal(err.hookBlocks[0].toolName, "Write");
+          return true;
+        }
+      );
+      assert.equal(pool.getPoolStats().busyWorkers, 0);
+    } finally {
+      if (savedTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = savedTmpdir;
+      fs.rmSync(tmp, { recursive: true, force: true });
+      fs.rmSync(spacedBase, { recursive: true, force: true });
+    }
+  }
+);
+
+test("errors.mjs infers cc backend and classifies opt-in budget caps without quota cooldown semantics", () => {
+  assert.equal(inferBackendFromTool("cc_run"), "cc");
+  assert.equal(inferBackendFromTool("cc_close"), "cc");
+  assert.equal(inferBackendFromTool("cc_other"), "cc");
+
+  for (const message of [
+    "error_max_budget_usd",
+    "Claude Code stopped: max_budget_usd_exceeded",
+    "max_turns_exceeded",
+    "consecutive_tool_errors",
+  ]) {
+    const info = classifyBackendError(message, "cc_run");
+    assert.equal(info.errorKind, "budget_exceeded", `expected budget_exceeded for: ${message}`);
+    assert.equal(info.backend, "cc");
+    assert.equal(info.retryable, false);
+    assert.equal(info.reportBeforeFallback, false);
+  }
+
+  const capError = Object.assign(new Error("max_turns_exceeded"), {
+    code: "CC_CAP_EXCEEDED",
+    sessionId: "sess-x",
+  });
+  const capInfo = classifyBackendError(capError, "cc_run");
+  assert.equal(capInfo.errorKind, "budget_exceeded");
+  assert.equal(capInfo.sessionId, "sess-x");
+  assert.equal(capInfo.reportBeforeFallback, false);
+
+  const text = formatMcpErrorText({
+    errorKind: "budget_exceeded",
+    backend: "cc",
+    retryable: false,
+    reportBeforeFallback: false,
+    reason: "max_budget_usd_exceeded",
+    cap: 0.5,
+    sessionId: "sess-budget",
+    message: "Claude Code stopped: max_budget_usd_exceeded",
+  });
+  assert.match(text, /"reason": "max_budget_usd_exceeded"/);
+  assert.match(text, /"cap": 0.5/);
+  assert.match(text, /"reportBeforeFallback": false/);
+  assert.match(text, /"sessionId": "sess-budget"/);
+
+  // Budget caps are never classified as account-wide quota exhaustion.
+  const quota = classifyBackendError("insufficient quota for this account", "cc_run");
+  assert.equal(quota.errorKind, "quota_exhausted");
+  assert.equal(quota.reportBeforeFallback, true);
+  assert.equal(quota.backend, "cc");
 });
