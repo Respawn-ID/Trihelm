@@ -4643,3 +4643,141 @@ test("MCP stdio E2E: cc_run cap validation, live scope guard, autoCheckpoint rol
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("MCP stdio E2E: rollbackOnScopeViolation fails fast when checkpoint creation fails in a Git repo; autoCheckpoint attaches checkpointError", async () => {
+  const { root, repoDir } = makeTempGitRepo({
+    prefix: "trihelm-v111-checkpoint-fail-",
+    files: {
+      "README.md": "# Checkpoint failure\n",
+      "src/a.js": "export const a = 1;\n",
+    },
+  });
+  const runtimeDir = path.join(root, "runtime");
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const absent = path.join(root, "absent-backend");
+  const logFile = path.join(root, "cc-cp-fail.log");
+  const mockClaude = writeGuardMockClaude(root, logFile, { name: "claude-cp-fail-mock.mjs" });
+  const server = startMcpServer(
+    baseEnv(runtimeDir, {
+      dshBin: absent,
+      zcodeBin: absent,
+      codexBin: absent,
+      claudeBin: mockClaude,
+    })
+  );
+  const call = server.call;
+
+  try {
+    await call("initialize", { protocolVersion: "2025-03-26" });
+
+    // The main repository is a Git repo where linked-worktree checkpointing
+    // cannot run; rollbackOnScopeViolation must fail before spawning claude.
+    const failFast = await call("tools/call", {
+      name: "cc_run",
+      arguments: {
+        prompt: "CC_CP_FAIL_FAST",
+        cwd: repoDir,
+        model: "claude-guard-mock",
+        rollbackOnScopeViolation: true,
+        timeoutMs: 20_000,
+      },
+    });
+    assert.equal(failFast.result.isError, true);
+    assert.match(failFast.result.content[0].text, /checkpoint/i);
+    assert.match(failFast.result.content[0].text, /rollbackOnScopeViolation/);
+    assert.equal(
+      readLog(logFile).length,
+      0,
+      "must not spawn claude when rollbackOnScopeViolation cannot create a checkpoint"
+    );
+
+    // autoCheckpoint alone stays best-effort and reports checkpointError.
+    const bestEffort = await call("tools/call", {
+      name: "cc_run",
+      arguments: {
+        prompt: "CC_CP_BEST_EFFORT",
+        cwd: repoDir,
+        model: "claude-guard-mock",
+        autoCheckpoint: true,
+        timeoutMs: 20_000,
+      },
+    });
+    assert.notEqual(bestEffort.result.isError, true, bestEffort.result.content?.[0]?.text);
+    const payload = readPayload(bestEffort);
+    assert.equal(payload.checkpointId, null);
+    assert.match(payload.checkpointError, /Refusing to use the main repository worktree/);
+    assert.match(payload.response, /CC_GUARD_OK:CC_CP_BEST_EFFORT/);
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio E2E: synchronous backend errors forward checkpointId, rolledBack, rollbackInfo, and hookBlocks", async () => {
+  const { root, repoDir } = makeTempGitRepo({
+    prefix: "trihelm-v111-sync-err-",
+    files: {
+      "README.md": "# Sync error forwarding\n",
+      "src/a.js": "export const a = 1;\n",
+    },
+  });
+  const runtimeDir = path.join(root, "runtime");
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const absent = path.join(root, "absent-backend");
+  const logFile = path.join(root, "cc-sync-err.log");
+  const mockClaude = writeGuardMockClaude(root, logFile, { name: "claude-sync-err-mock.mjs" });
+  const server = startMcpServer(
+    baseEnv(runtimeDir, {
+      dshBin: absent,
+      zcodeBin: absent,
+      codexBin: absent,
+      claudeBin: mockClaude,
+    })
+  );
+  const call = server.call;
+
+  try {
+    await call("initialize", { protocolVersion: "2025-03-26" });
+    const created = readPayload(
+      await call("tools/call", {
+        name: "worktree_create",
+        arguments: { repoCwd: repoDir, name: "sync-err" },
+      })
+    );
+    const worktreePath = fs.realpathSync(created.worktreePath);
+
+    // Budget cap (0.01 > 0.001) turns the write turn into a synchronous error
+    // after the scope violation was audited and rolled back.
+    const res = await call("tools/call", {
+      name: "cc_run",
+      arguments: {
+        prompt: "CC_GUARD_VIOLATION",
+        cwd: worktreePath,
+        permissionPolicy: "allow_all",
+        allowedPaths: ["src/"],
+        model: "claude-guard-mock",
+        maxBudgetUsd: 0.001,
+        enableScopeHook: true,
+        autoCheckpoint: true,
+        rollbackOnScopeViolation: true,
+        async: false,
+        timeoutMs: 20_000,
+      },
+    });
+    assert.equal(res.result.isError, true);
+    const text = res.result.content[0].text;
+    assert.match(text, /max_budget_usd_exceeded|maxBudgetUsd cap/);
+    assert.match(text, /checkpointId: cp-/);
+    assert.match(text, /rolledBack: true/);
+    assert.match(text, /rollbackInfo: \{.*"rolledBack":true/);
+    assert.match(text, /hookBlocks: \[.*"toolName":"Write"/);
+    assert.equal(
+      fs.existsSync(path.join(worktreePath, "unauthorized.txt")),
+      false,
+      "rollback must remove the violating file"
+    );
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

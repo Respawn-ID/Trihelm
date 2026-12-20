@@ -1,6 +1,7 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 const WORKTREES_DIR_NAME = ".codex-dsh-worktrees";
@@ -266,6 +267,120 @@ function getManifestPath(worktreesRoot) {
   return path.join(worktreesRoot, MANIFEST_FILE_NAME);
 }
 
+function sleepSync(ms) {
+  try {
+    const arr = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(arr, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {}
+  }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+/**
+ * Ownership-safe cross-process lockfile: created with O_EXCL ("wx"), records
+ * PID + unique token, never reclaims a lock whose PID is still alive, and
+ * verifies token + inode before unlinking on release.
+ */
+function acquireFileLock(lockPath, { timeoutMs = 5000, pollMs = 25 } = {}) {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const token = `${process.pid}-${crypto.randomUUID()}`;
+  const payload = JSON.stringify({
+    pid: process.pid,
+    token,
+    createdAt: new Date().toISOString(),
+  });
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let fd = null;
+    try {
+      fd = fs.openSync(lockPath, "wx", 0o600);
+      fs.writeFileSync(fd, payload, "utf8");
+      fs.closeSync(fd);
+      fd = null;
+      let ino = null;
+      try {
+        ino = fs.statSync(lockPath).ino;
+      } catch {}
+      return {
+        lockPath,
+        token,
+        ino,
+        release() {
+          try {
+            const st = fs.statSync(lockPath);
+            if (ino !== null && st.ino !== ino) return;
+            const raw = fs.readFileSync(lockPath, "utf8");
+            const parsed = JSON.parse(raw);
+            if (parsed?.token !== token) return;
+          } catch {
+            return;
+          }
+          try {
+            fs.unlinkSync(lockPath);
+          } catch {}
+        },
+      };
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
+      if (err?.code !== "EEXIST") throw err;
+      let reclaim = false;
+      try {
+        const raw = fs.readFileSync(lockPath, "utf8");
+        const holder = raw ? JSON.parse(raw) : null;
+        if (!holder || typeof holder !== "object") {
+          const st = fs.statSync(lockPath);
+          reclaim = Date.now() - st.mtimeMs > 5000;
+        } else if (!isPidAlive(Number(holder.pid))) {
+          reclaim = true;
+        }
+      } catch {
+        try {
+          const st = fs.statSync(lockPath);
+          reclaim = Date.now() - st.mtimeMs > 5000;
+        } catch {}
+      }
+      if (reclaim) {
+        try {
+          const tomb = `${lockPath}.stale-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+          fs.renameSync(lockPath, tomb);
+          try {
+            fs.rmSync(tomb, { force: true });
+          } catch {}
+          continue;
+        } catch {}
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for lock: ${lockPath}`);
+      }
+      sleepSync(pollMs);
+    }
+  }
+}
+
+function withFileLock(lockPath, fn, opts = {}) {
+  const lock = acquireFileLock(lockPath, opts);
+  try {
+    return fn(lock);
+  } finally {
+    lock.release();
+  }
+}
+
 function readManifest(worktreesRoot) {
   const p = getManifestPath(worktreesRoot);
   if (!fs.existsSync(p)) return { entries: {} };
@@ -280,9 +395,25 @@ function readManifest(worktreesRoot) {
 function writeManifest(worktreesRoot, manifest) {
   fs.mkdirSync(worktreesRoot, { recursive: true });
   const target = getManifestPath(worktreesRoot);
-  const tmp = `${target}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2), "utf8");
-  fs.renameSync(tmp, target);
+  const tmp = `${target}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(manifest, null, 2), "utf8");
+    fs.renameSync(tmp, target);
+  } finally {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {}
+  }
+}
+
+function updateManifest(worktreesRoot, mutator) {
+  const lockPath = `${getManifestPath(worktreesRoot)}.lock`;
+  return withFileLock(lockPath, () => {
+    const manifest = readManifest(worktreesRoot);
+    const result = mutator(manifest);
+    writeManifest(worktreesRoot, manifest);
+    return result;
+  });
 }
 
 function sanitizeSlug(name) {
@@ -307,6 +438,50 @@ function countDirtyFiles(wtPath) {
   } catch {
     return 0;
   }
+}
+
+/**
+ * Strict cleanliness check for destructive operations. Any git failure,
+ * buffer overflow, or inaccessible path throws instead of silently reporting
+ * a clean tree.
+ */
+function assertWorktreeCleanStrict(cwd, label) {
+  if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+    const err = new Error(`${label}: directory does not exist or is inaccessible: ${cwd}`);
+    err.strictCheckFailed = true;
+    throw err;
+  }
+  const res = tryGit(["status", "--porcelain=v1", "-z", "-uall"], cwd);
+  if (!res.ok) {
+    const detail = (
+      res.stderr ||
+      res.stdout ||
+      res.error?.message ||
+      `git exited with status ${res.status}`
+    ).trim();
+    const err = new Error(
+      `Failed to verify working tree cleanliness for ${label} (${cwd}): ${detail || "git status failed"}`
+    );
+    err.strictCheckFailed = true;
+    throw err;
+  }
+  const tokens = res.stdout.split("\0").filter((t) => t.length > 0);
+  let dirtyCount = 0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i];
+    if (entry.length < 4) continue;
+    dirtyCount += 1;
+    const status = entry.slice(0, 2);
+    if (status[0] === "R" || status[0] === "C" || status[1] === "R" || status[1] === "C") {
+      i += 1;
+    }
+  }
+  if (dirtyCount > 0) {
+    const err = new Error(`${label} has ${dirtyCount} uncommitted/untracked file(s): ${cwd}`);
+    err.dirtyCount = dirtyCount;
+    throw err;
+  }
+  return 0;
 }
 
 function parsePorcelainWorktrees(raw) {
@@ -401,17 +576,17 @@ export function worktreeCreate(args) {
     symlinkedDirs.push(cleanRel);
   }
 
-  const manifest = readManifest(worktreesRoot);
-  manifest.entries[realWorktreePath] = {
-    repoRoot,
-    name: slug,
-    branch,
-    baseRef,
-    createdAt: new Date().toISOString(),
-    copiedEnvFiles,
-    symlinkedDirs,
-  };
-  writeManifest(worktreesRoot, manifest);
+  updateManifest(worktreesRoot, (manifest) => {
+    manifest.entries[realWorktreePath] = {
+      repoRoot,
+      name: slug,
+      branch,
+      baseRef,
+      createdAt: new Date().toISOString(),
+      copiedEnvFiles,
+      symlinkedDirs,
+    };
+  });
 
   return {
     repoRoot,
@@ -521,17 +696,17 @@ export async function worktreeCreateAsync(args, { signal, timeoutMs } = {}) {
     symlinkedDirs.push(cleanRel);
   }
 
-  const manifest = readManifest(worktreesRoot);
-  manifest.entries[realWorktreePath] = {
-    repoRoot,
-    name: slug,
-    branch,
-    baseRef,
-    createdAt: new Date().toISOString(),
-    copiedEnvFiles,
-    symlinkedDirs,
-  };
-  writeManifest(worktreesRoot, manifest);
+  updateManifest(worktreesRoot, (manifest) => {
+    manifest.entries[realWorktreePath] = {
+      repoRoot,
+      name: slug,
+      branch,
+      baseRef,
+      createdAt: new Date().toISOString(),
+      copiedEnvFiles,
+      symlinkedDirs,
+    };
+  });
 
   return {
     repoRoot,
@@ -764,22 +939,39 @@ export function worktreeCleanup(args) {
     }
   }
 
-  const manifest = readManifest(worktreesRoot);
-  const removedEntry = manifest.entries[targetResolved];
-  if (removedEntry && Array.isArray(removedEntry.checkpoints)) {
-    // Delete every checkpoint ref recorded for this worktree so no orphan
-    // refs/trihelm/checkpoints/... refs leak into the shared repository.
-    for (const cp of removedEntry.checkpoints) {
-      if (!cp?.ref) continue;
-      try {
-        git(["update-ref", "-d", cp.ref], repoRoot);
-      } catch {}
+  updateManifest(worktreesRoot, (manifest) => {
+    const removedEntry = manifest.entries[targetResolved];
+    if (removedEntry && Array.isArray(removedEntry.checkpoints)) {
+      // Delete every checkpoint ref recorded for this worktree so no orphan
+      // refs/trihelm/checkpoints/... refs leak into the shared repository.
+      for (const cp of removedEntry.checkpoints) {
+        if (!cp?.ref) continue;
+        try {
+          git(["update-ref", "-d", cp.ref], repoRoot);
+        } catch {}
+      }
     }
-  }
-  if (removedEntry) {
-    delete manifest.entries[targetResolved];
-    writeManifest(worktreesRoot, manifest);
-  }
+    if (removedEntry) {
+      const slug = sanitizeRefSlug(
+        removedEntry.name || path.basename(targetResolved)
+      );
+      try {
+        const recoveryRefs = git(
+          ["for-each-ref", "--format=%(refname)", `refs/trihelm/recovery/${slug}`],
+          repoRoot
+        )
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean);
+        for (const ref of recoveryRefs) {
+          try {
+            git(["update-ref", "-d", ref], repoRoot);
+          } catch {}
+        }
+      } catch {}
+      delete manifest.entries[targetResolved];
+    }
+  });
 
   return {
     removed: true,
@@ -854,22 +1046,23 @@ function resolveWorktreeContext(args) {
   };
 }
 
+function resolveCurrentBranchState(worktreePath) {
+  try {
+    const branch = git(["symbolic-ref", "--short", "HEAD"], worktreePath).trim();
+    if (branch) return { branch, detached: false };
+  } catch {}
+  return { branch: null, detached: true };
+}
+
 /**
- * Captures the FULL working-tree state (HEAD + staged + unstaged + untracked
- * non-ignored files) into a commit object reachable only from
- * `refs/trihelm/checkpoints/...`. The worktree's real index, branch history,
- * and `git stash list` are never mutated.
+ * Captures two trees from a worktree without mutating its real index:
+ * - `stagedTreeSha`: the live staged index tree (what `git commit` would record)
+ * - `workTreeSha`: staged + unstaged + untracked non-ignored files (using a
+ *   private temporary index directory outside the worktree).
  */
-export function worktreeCheckpoint(args) {
-  const { repoRoot, worktreePath, matched, worktreesRoot } = resolveWorktreeContext(args);
-  const label = args?.label === undefined || args?.label === null ? "" : String(args.label);
-  const headSha = git(["rev-parse", "HEAD"], worktreePath).trim();
-  const tmpIndex = path.join(
-    worktreesRoot,
-    `.checkpoint-index-${process.pid}-${crypto.randomBytes(4).toString("hex")}.tmp`
-  );
-  let treeSha;
-  let commitSha;
+function captureCheckpointTrees(worktreePath, headSha) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "trihelm-cp-"));
+  const tmpIndex = path.join(tmpDir, "index");
   try {
     let liveIndexPath = null;
     try {
@@ -878,63 +1071,198 @@ export function worktreeCheckpoint(args) {
         ? rawIndexPath
         : path.resolve(worktreePath, rawIndexPath);
     } catch {}
-    if (liveIndexPath && fs.existsSync(liveIndexPath)) {
+    const hasLiveIndex = Boolean(liveIndexPath && fs.existsSync(liveIndexPath));
+    let stagedTreeSha;
+    if (hasLiveIndex) {
+      try {
+        stagedTreeSha = git(["write-tree"], worktreePath).trim();
+      } catch {
+        stagedTreeSha = git(["rev-parse", `${headSha}^{tree}`], worktreePath).trim();
+      }
       fs.copyFileSync(liveIndexPath, tmpIndex);
     } else {
+      stagedTreeSha = git(["rev-parse", `${headSha}^{tree}`], worktreePath).trim();
       git(["read-tree", "HEAD"], worktreePath, { GIT_INDEX_FILE: tmpIndex });
     }
     git(["add", "-A"], worktreePath, { GIT_INDEX_FILE: tmpIndex });
-    treeSha = git(["write-tree"], worktreePath, { GIT_INDEX_FILE: tmpIndex }).trim();
-    commitSha = git(
-      ["commit-tree", treeSha, "-p", headSha, "-m", `trihelm checkpoint: ${label}`],
-      worktreePath
-    ).trim();
+    const workTreeSha = git(["write-tree"], worktreePath, { GIT_INDEX_FILE: tmpIndex }).trim();
+    return { stagedTreeSha, workTreeSha };
   } finally {
     try {
-      fs.rmSync(tmpIndex, { force: true });
-    } catch {}
-    try {
-      fs.rmSync(`${tmpIndex}.lock`, { force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     } catch {}
   }
+}
+
+function createRecoverySnapshot({ repoRoot, worktreePath, slug, label }) {
+  let headSha = null;
+  try {
+    headSha = git(["rev-parse", "HEAD"], worktreePath).trim();
+  } catch {
+    return null;
+  }
+  let trees;
+  try {
+    trees = captureCheckpointTrees(worktreePath, headSha);
+  } catch {
+    return null;
+  }
+  const { branch, detached } = resolveCurrentBranchState(worktreePath);
+  const recoveryId = `rec-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+  const meta = {
+    recoveryId,
+    headSha,
+    stagedTreeSha: trees.stagedTreeSha,
+    workTreeSha: trees.workTreeSha,
+    branch,
+    detached,
+    label,
+  };
+  const stagedCommitSha = git(
+    [
+      "commit-tree",
+      trees.stagedTreeSha,
+      "-p",
+      headSha,
+      "-m",
+      `trihelm recovery staged: ${label}`,
+    ],
+    worktreePath
+  ).trim();
+  const commitSha = git(
+    [
+      "commit-tree",
+      trees.workTreeSha,
+      "-p",
+      headSha,
+      "-p",
+      stagedCommitSha,
+      "-m",
+      `trihelm recovery: ${label}\n\nTrihelm-Recovery: ${JSON.stringify(meta)}`,
+    ],
+    worktreePath
+  ).trim();
+  const ref = `refs/trihelm/recovery/${slug}/${recoveryId}`;
+  git(["update-ref", ref, commitSha], repoRoot);
+  return { ref, commitSha, headSha };
+}
+
+/**
+ * Captures the FULL working-tree state (HEAD + staged + unstaged + untracked
+ * non-ignored files) into a commit object reachable only from
+ * `refs/trihelm/checkpoints/...`. The worktree's real index, branch history,
+ * and `git stash list` are never mutated. The staged index tree is preserved
+ * separately (as the checkpoint commit's second parent) so rollback restores
+ * both the staged index and the working tree exactly.
+ */
+export function worktreeCheckpoint(args) {
+  const { repoRoot, worktreePath, matched, worktreesRoot } = resolveWorktreeContext(args);
+  const label = args?.label === undefined || args?.label === null ? "" : String(args.label);
+  const headSha = git(["rev-parse", "HEAD"], worktreePath).trim();
+  const branchState = resolveCurrentBranchState(worktreePath);
+  const branch = branchState.branch ?? (matched.branch || null);
+  const detached = branchState.detached;
+  const { stagedTreeSha, workTreeSha } = captureCheckpointTrees(worktreePath, headSha);
 
   const createdAt = new Date().toISOString();
   const checkpointId = `cp-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
-  const manifest = readManifest(worktreesRoot);
-  let entry = manifest.entries[worktreePath];
-  if (!entry) {
-    entry = {
-      repoRoot,
-      name: sanitizeRefSlug(path.basename(worktreePath)),
-      branch: matched.branch || null,
-      baseRef: "HEAD",
-      createdAt,
-      copiedEnvFiles: [],
-      symlinkedDirs: [],
-    };
-    manifest.entries[worktreePath] = entry;
-  }
-  const slug = sanitizeRefSlug(entry.name || path.basename(worktreePath));
-  const ref = `refs/trihelm/checkpoints/${slug}/${checkpointId}`;
-  git(["update-ref", ref, commitSha], repoRoot);
+  const meta = {
+    checkpointId,
+    headSha,
+    stagedTreeSha,
+    workTreeSha,
+    branch,
+    detached,
+    label,
+  };
+  // Pin the staged tree as a second parent commit so git GC never prunes it.
+  const stagedCommitSha = git(
+    [
+      "commit-tree",
+      stagedTreeSha,
+      "-p",
+      headSha,
+      "-m",
+      `trihelm checkpoint staged: ${label}`,
+    ],
+    worktreePath
+  ).trim();
+  const commitSha = git(
+    [
+      "commit-tree",
+      workTreeSha,
+      "-p",
+      headSha,
+      "-p",
+      stagedCommitSha,
+      "-m",
+      `trihelm checkpoint: ${label}\n\nTrihelm-Checkpoint: ${JSON.stringify(meta)}`,
+    ],
+    worktreePath
+  ).trim();
 
-  const record = { checkpointId, ref, commitSha, headSha, treeSha, label, createdAt };
-  const checkpoints = Array.isArray(entry.checkpoints) ? entry.checkpoints.slice() : [];
-  checkpoints.push(record);
-  const overflow = checkpoints.length - MAX_CHECKPOINTS_PER_WORKTREE;
-  if (overflow > 0) {
-    const pruned = checkpoints.splice(0, overflow);
-    for (const old of pruned) {
-      if (!old?.ref) continue;
-      try {
-        git(["update-ref", "-d", old.ref], repoRoot);
-      } catch {}
+  fs.mkdirSync(worktreesRoot, { recursive: true });
+  const stored = updateManifest(worktreesRoot, (manifest) => {
+    let entry = manifest.entries[worktreePath];
+    if (!entry) {
+      entry = {
+        repoRoot,
+        name: sanitizeRefSlug(path.basename(worktreePath)),
+        branch,
+        baseRef: "HEAD",
+        createdAt,
+        copiedEnvFiles: [],
+        symlinkedDirs: [],
+      };
+      manifest.entries[worktreePath] = entry;
     }
-  }
-  entry.checkpoints = checkpoints;
-  writeManifest(worktreesRoot, manifest);
+    const slug = sanitizeRefSlug(entry.name || path.basename(worktreePath));
+    const ref = `refs/trihelm/checkpoints/${slug}/${checkpointId}`;
+    git(["update-ref", ref, commitSha], repoRoot);
 
-  return { checkpointId, ref, commitSha, headSha, worktreePath, label, createdAt };
+    const record = {
+      checkpointId,
+      ref,
+      commitSha,
+      stagedCommitSha,
+      headSha,
+      treeSha: workTreeSha,
+      workTreeSha,
+      stagedTreeSha,
+      branch,
+      detached,
+      label,
+      createdAt,
+    };
+    const checkpoints = Array.isArray(entry.checkpoints) ? entry.checkpoints.slice() : [];
+    checkpoints.push(record);
+    const overflow = checkpoints.length - MAX_CHECKPOINTS_PER_WORKTREE;
+    if (overflow > 0) {
+      const pruned = checkpoints.splice(0, overflow);
+      for (const old of pruned) {
+        if (!old?.ref) continue;
+        try {
+          git(["update-ref", "-d", old.ref], repoRoot);
+        } catch {}
+      }
+    }
+    entry.checkpoints = checkpoints;
+    return { ref };
+  });
+
+  return {
+    checkpointId,
+    ref: stored.ref,
+    commitSha,
+    headSha,
+    treeSha: workTreeSha,
+    stagedTreeSha,
+    branch,
+    detached,
+    worktreePath,
+    label,
+    createdAt,
+  };
 }
 
 export function worktreeListCheckpoints(args) {
@@ -950,6 +1278,10 @@ export function worktreeListCheckpoints(args) {
       commitSha: cp.commitSha,
       headSha: cp.headSha,
       treeSha: cp.treeSha,
+      workTreeSha: cp.workTreeSha ?? cp.treeSha,
+      stagedTreeSha: cp.stagedTreeSha ?? null,
+      branch: cp.branch ?? null,
+      detached: cp.detached === true,
       label: cp.label ?? "",
       createdAt: cp.createdAt,
     }));
@@ -965,55 +1297,125 @@ export function worktreeListCheckpoints(args) {
 
 export function worktreeRollback(args) {
   const { repoRoot, worktreePath, worktreesRoot } = resolveWorktreeContext(args);
-  const manifest = readManifest(worktreesRoot);
-  const stored = manifest.entries[worktreePath]?.checkpoints;
-  const all = (Array.isArray(stored) ? stored : []).slice().reverse();
-  const requestedId =
-    typeof args?.checkpointId === "string" && args.checkpointId.trim()
-      ? args.checkpointId.trim()
-      : null;
-  const cp = requestedId ? all.find((c) => c.checkpointId === requestedId) : all[0];
-  if (!cp) {
-    throw new Error(
-      requestedId
-        ? `Checkpoint not found for worktree: ${requestedId}`
-        : `No checkpoints recorded for worktree: ${worktreePath}`
-    );
-  }
-  try {
-    git(["rev-parse", "--verify", `${cp.ref}^{commit}`], repoRoot);
-  } catch (err) {
-    throw new Error(
-      `Checkpoint ref is missing or invalid (${cp.ref}): ${
-        err?.stderr?.toString()?.trim() || err.message
-      }`
-    );
-  }
-  try {
-    git(["rev-parse", "--verify", `${cp.treeSha}^{tree}`], repoRoot);
-  } catch (err) {
-    throw new Error(
-      `Checkpoint tree object is missing (${cp.treeSha}): ${
-        err?.stderr?.toString()?.trim() || err.message
-      }`
-    );
-  }
+  const wtLockHash = crypto
+    .createHash("sha256")
+    .update(worktreePath)
+    .digest("hex")
+    .slice(0, 16);
+  const lockPath = path.join(worktreesRoot, `.wt-${wtLockHash}.lock`);
 
-  // 1) Restore HEAD commit, 2) remove files created after the checkpoint,
-  // 3) restore the exact recorded snapshot into the working tree while
-  //    keeping HEAD at the checkpoint's original commit (no new commit).
-  git(["reset", "--hard", cp.headSha], worktreePath);
-  git(["clean", "-fd"], worktreePath);
-  git(["read-tree", "--reset", "-u", cp.treeSha], worktreePath);
-  git(["reset", "--mixed", cp.headSha], worktreePath);
+  return withFileLock(lockPath, () => {
+    const manifest = readManifest(worktreesRoot);
+    const entry = manifest.entries[worktreePath];
+    const stored = entry?.checkpoints;
+    const all = (Array.isArray(stored) ? stored : []).slice().reverse();
+    const requestedId =
+      typeof args?.checkpointId === "string" && args.checkpointId.trim()
+        ? args.checkpointId.trim()
+        : null;
+    const cp = requestedId ? all.find((c) => c.checkpointId === requestedId) : all[0];
+    if (!cp) {
+      throw new Error(
+        requestedId
+          ? `Checkpoint not found for worktree: ${requestedId}`
+          : `No checkpoints recorded for worktree: ${worktreePath}`
+      );
+    }
 
-  return {
-    rolledBack: true,
-    worktreePath,
-    checkpointId: cp.checkpointId,
-    headSha: cp.headSha,
-    restoredTreeSha: cp.treeSha,
-  };
+    // Verify branch / detached identity BEFORE any destructive git operation.
+    if (cp.branch !== undefined || cp.detached !== undefined) {
+      const current = resolveCurrentBranchState(worktreePath);
+      const recordedDetached = cp.detached === true;
+      if (recordedDetached) {
+        if (!current.detached) {
+          throw new Error(
+            `Branch mismatch: checkpoint was created on detached HEAD but worktree is currently on '${current.branch}'`
+          );
+        }
+      } else if (cp.branch !== null && cp.branch !== undefined) {
+        if (current.detached) {
+          throw new Error(
+            `Branch mismatch: checkpoint was created on '${cp.branch}' but worktree is currently detached`
+          );
+        }
+        if (current.branch !== cp.branch) {
+          throw new Error(
+            `Branch mismatch: checkpoint was created on '${cp.branch}' but worktree is currently on '${current.branch}'`
+          );
+        }
+      }
+    }
+
+    try {
+      git(["rev-parse", "--verify", `${cp.ref}^{commit}`], repoRoot);
+    } catch (err) {
+      throw new Error(
+        `Checkpoint ref is missing or invalid (${cp.ref}): ${
+          err?.stderr?.toString()?.trim() || err.message
+        }`
+      );
+    }
+    const workTreeSha = cp.workTreeSha || cp.treeSha;
+    try {
+      git(["rev-parse", "--verify", `${workTreeSha}^{tree}`], repoRoot);
+    } catch (err) {
+      throw new Error(
+        `Checkpoint tree object is missing (${workTreeSha}): ${
+          err?.stderr?.toString()?.trim() || err.message
+        }`
+      );
+    }
+    let stagedTreeSha = cp.stagedTreeSha || null;
+    if (stagedTreeSha) {
+      try {
+        git(["rev-parse", "--verify", `${stagedTreeSha}^{tree}`], repoRoot);
+      } catch (err) {
+        throw new Error(
+          `Checkpoint staged tree object is missing (${stagedTreeSha}): ${
+            err?.stderr?.toString()?.trim() || err.message
+          }`
+        );
+      }
+    } else {
+      // Legacy checkpoints restored index to HEAD tree via `reset --mixed`.
+      try {
+        stagedTreeSha = git(["rev-parse", `${cp.headSha}^{tree}`], repoRoot).trim();
+      } catch {
+        stagedTreeSha = workTreeSha;
+      }
+    }
+
+    // Capture a recovery snapshot ref before destructive reset so nothing is
+    // ever irrecoverably destroyed.
+    let recovery = null;
+    try {
+      const slug = sanitizeRefSlug(entry?.name || path.basename(worktreePath));
+      recovery = createRecoverySnapshot({
+        repoRoot,
+        worktreePath,
+        slug,
+        label: `pre-rollback ${cp.checkpointId}`,
+      });
+    } catch {}
+
+    // 1) Restore HEAD commit, 2) remove files created after the checkpoint,
+    // 3) restore the exact recorded worktree snapshot (working tree + index),
+    // 4) restore the recorded staged index without touching the working tree.
+    git(["reset", "--hard", cp.headSha], worktreePath);
+    git(["clean", "-fd"], worktreePath);
+    git(["read-tree", "--reset", "-u", workTreeSha], worktreePath);
+    git(["read-tree", stagedTreeSha], worktreePath);
+
+    return {
+      rolledBack: true,
+      worktreePath,
+      checkpointId: cp.checkpointId,
+      headSha: cp.headSha,
+      restoredTreeSha: cp.treeSha,
+      stagedTreeSha,
+      ...(recovery ? { recoveryRef: recovery.ref } : {}),
+    };
+  });
 }
 
 function runVerifyCommand(command, cwd, timeoutMs) {
@@ -1042,6 +1444,54 @@ function runVerifyCommand(command, cwd, timeoutMs) {
   };
 }
 
+function removeGitPath(repoRoot, gitRelPath) {
+  try {
+    const raw = git(["rev-parse", "--git-path", gitRelPath], repoRoot).trim();
+    const abs = path.isAbsolute(raw) ? raw : path.resolve(repoRoot, raw);
+    if (fs.existsSync(abs)) fs.rmSync(abs, { force: true });
+  } catch {}
+}
+
+function validateTargetBranchArg(repoRoot, targetBranchArg) {
+  if (targetBranchArg === null) {
+    let current = null;
+    try {
+      current = git(["symbolic-ref", "--short", "HEAD"], repoRoot).trim();
+    } catch {}
+    if (!current) {
+      throw new Error(
+        "Refusing to merge: target repository is on a detached HEAD. Check out a branch or pass `targetBranch`."
+      );
+    }
+    return current;
+  }
+  const branch = targetBranchArg;
+  if (typeof branch !== "string" || !branch.trim()) {
+    throw new Error("Invalid `targetBranch`: expected a non-empty local branch name.");
+  }
+  if (branch.startsWith("-")) {
+    throw new Error(`Invalid targetBranch '${branch}': branch names must not start with '-'.`);
+  }
+  const fmt = tryGit(["check-ref-format", "--branch", branch], repoRoot);
+  if (!fmt.ok) {
+    throw new Error(
+      `Invalid targetBranch '${branch}': ${
+        (fmt.stderr || fmt.stdout || "not a valid branch name").trim()
+      }`
+    );
+  }
+  const exists = tryGit(
+    ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`],
+    repoRoot
+  );
+  if (!exists.ok) {
+    throw new Error(
+      `targetBranch '${branch}' does not exist as a local branch (tags, SHAs, and remote refs are rejected).`
+    );
+  }
+  return branch;
+}
+
 /**
  * Atomically merges registered worktrees into the target branch in sequence.
  * Clean branches (verified via git merge-tree against baseHead) are merged
@@ -1063,10 +1513,15 @@ export function worktreeMerge(args) {
   const autoRollbackOnFailure = args?.autoRollbackOnFailure !== false;
   const cleanupAfterMerge = args?.cleanupAfterMerge === true;
   const verifyTimeoutMs = args?.verifyTimeoutMs ?? 300_000;
-  const targetBranchArg =
-    typeof args?.targetBranch === "string" && args.targetBranch.trim()
-      ? args.targetBranch.trim()
-      : null;
+  const targetBranchSupplied =
+    args?.targetBranch !== undefined && args?.targetBranch !== null;
+  if (targetBranchSupplied && typeof args?.targetBranch !== "string") {
+    throw new Error("Invalid `targetBranch`: expected a non-empty local branch name.");
+  }
+  const targetBranchArg = targetBranchSupplied ? args.targetBranch.trim() : null;
+  if (targetBranchSupplied && !targetBranchArg) {
+    throw new Error("Invalid `targetBranch`: expected a non-empty local branch name.");
+  }
 
   if (!Array.isArray(worktreePaths) || worktreePaths.length === 0) {
     throw new Error("`worktreePaths` must be a non-empty array of registered worktree paths.");
@@ -1079,291 +1534,413 @@ export function worktreeMerge(args) {
   }
 
   const repoRoot = resolveGitRepoRoot(args?.repoCwd);
-  const dirtyTarget = countDirtyFiles(repoRoot);
-  if (dirtyTarget > 0) {
-    throw new Error(
-      `Refusing to merge into a dirty working tree: main repository has ${dirtyTarget} uncommitted/untracked file(s): ${repoRoot}. Commit or stash them first.`
-    );
-  }
+  const worktreesRoot = getWorktreesRoot(repoRoot);
+  fs.mkdirSync(worktreesRoot, { recursive: true });
+  const mergeLockPath = path.join(worktreesRoot, ".merge.lock");
 
-  if (targetBranchArg) {
-    let currentBranch = null;
+  return withFileLock(mergeLockPath, () => {
+    const resolvedTargetBranch = validateTargetBranchArg(repoRoot, targetBranchArg);
+
     try {
-      currentBranch = git(["rev-parse", "--abbrev-ref", "HEAD"], repoRoot).trim();
-    } catch {}
-    if (currentBranch !== targetBranchArg) {
-      git(["checkout", targetBranchArg], repoRoot);
-      const dirtyAfterCheckout = countDirtyFiles(repoRoot);
-      if (dirtyAfterCheckout > 0) {
+      assertWorktreeCleanStrict(repoRoot, "main repository");
+    } catch (err) {
+      if (err?.strictCheckFailed) {
+        throw new Error(`Refusing to merge: ${err.message}`);
+      }
+      throw new Error(
+        `Refusing to merge into a dirty working tree: main repository has ${err.dirtyCount} uncommitted/untracked file(s): ${repoRoot}. Commit or stash them first.`
+      );
+    }
+
+    if (targetBranchArg !== null) {
+      let currentBranch = null;
+      try {
+        currentBranch = git(["symbolic-ref", "--short", "HEAD"], repoRoot).trim();
+      } catch {}
+      if (currentBranch !== targetBranchArg) {
+        git(["checkout", targetBranchArg], repoRoot);
+        let after = null;
+        try {
+          after = git(["symbolic-ref", "--short", "HEAD"], repoRoot).trim();
+        } catch {}
+        if (after !== targetBranchArg) {
+          throw new Error(
+            `Failed to switch target repository to branch '${targetBranchArg}' (currently ${
+              after || "detached HEAD"
+            }).`
+          );
+        }
+        try {
+          assertWorktreeCleanStrict(repoRoot, "main repository");
+        } catch (err) {
+          if (err?.strictCheckFailed) {
+            throw new Error(`Refusing to merge: ${err.message}`);
+          }
+          throw new Error(
+            `Refusing to merge into a dirty working tree after checkout: ${err.dirtyCount} uncommitted/untracked file(s): ${repoRoot}`
+          );
+        }
+      }
+    }
+
+    const baseHead = git(["rev-parse", "HEAD"], repoRoot).trim();
+    const listed = parsePorcelainWorktrees(git(["worktree", "list", "--porcelain"], repoRoot));
+
+    const worktrees = [];
+    for (const rawPath of worktreePaths) {
+      if (!rawPath || typeof rawPath !== "string") {
+        throw new Error("Each entry in `worktreePaths` must be a non-empty string.");
+      }
+      if (!fs.existsSync(rawPath)) {
+        throw new Error(`Worktree path does not exist: ${rawPath}`);
+      }
+      const wtReal = fs.realpathSync(rawPath);
+      if (wtReal === repoRoot) {
+        throw new Error(`Refusing to merge the main repository worktree: ${wtReal}`);
+      }
+      const matched = listed.find((wt) => {
+        if (!wt.path) return false;
+        const p = fs.existsSync(wt.path) ? fs.realpathSync(wt.path) : path.resolve(wt.path);
+        return p === wtReal;
+      });
+      if (!matched || matched.bare) {
+        throw new Error(`Worktree is not a registered linked worktree of this repository: ${wtReal}`);
+      }
+      if (!matched.branch || matched.detached) {
+        throw new Error(`Worktree has no checked-out branch (detached HEAD): ${wtReal}`);
+      }
+      try {
+        assertWorktreeCleanStrict(wtReal, `worktree (${matched.branch})`);
+      } catch (err) {
+        if (err?.strictCheckFailed) {
+          throw new Error(`Refusing to merge: ${err.message}`);
+        }
         throw new Error(
-          `Refusing to merge into a dirty working tree after checkout: ${dirtyAfterCheckout} uncommitted/untracked file(s): ${repoRoot}`
+          `Worktree has ${err.dirtyCount} uncommitted/untracked file(s) (${matched.branch}): ${wtReal}. Commit changes in the worktree first so uncommitted edits are not silently lost.`
         );
       }
-    }
-  }
-
-  let resolvedTargetBranch = targetBranchArg;
-  if (!resolvedTargetBranch) {
-    try {
-      const cur = git(["rev-parse", "--abbrev-ref", "HEAD"], repoRoot).trim();
-      if (cur && cur !== "HEAD") resolvedTargetBranch = cur;
-    } catch {}
-  }
-  const baseHead = git(["rev-parse", "HEAD"], repoRoot).trim();
-  const listed = parsePorcelainWorktrees(git(["worktree", "list", "--porcelain"], repoRoot));
-
-  const worktrees = [];
-  for (const rawPath of worktreePaths) {
-    if (!rawPath || typeof rawPath !== "string") {
-      throw new Error("Each entry in `worktreePaths` must be a non-empty string.");
-    }
-    if (!fs.existsSync(rawPath)) {
-      throw new Error(`Worktree path does not exist: ${rawPath}`);
-    }
-    const wtReal = fs.realpathSync(rawPath);
-    if (wtReal === repoRoot) {
-      throw new Error(`Refusing to merge the main repository worktree: ${wtReal}`);
-    }
-    const matched = listed.find((wt) => {
-      if (!wt.path) return false;
-      const p = fs.existsSync(wt.path) ? fs.realpathSync(wt.path) : path.resolve(wt.path);
-      return p === wtReal;
-    });
-    if (!matched || matched.bare) {
-      throw new Error(`Worktree is not a registered linked worktree of this repository: ${wtReal}`);
-    }
-    if (!matched.branch || matched.detached) {
-      throw new Error(`Worktree has no checked-out branch (detached HEAD): ${wtReal}`);
-    }
-    const dirtyFiles = countDirtyFiles(wtReal);
-    if (dirtyFiles > 0) {
-      throw new Error(
-        `Worktree has ${dirtyFiles} uncommitted/untracked file(s) (${matched.branch}): ${wtReal}. Commit changes in the worktree first so uncommitted edits are not silently lost.`
-      );
-    }
-    worktrees.push({ worktreePath: wtReal, branch: matched.branch, head: matched.head });
-  }
-
-  // Order clean branches first, conflicting branches last, preserving caller
-  // order within each group.
-  const canMergeTree = supportsGitMergeTree(repoRoot);
-  const cleanGroup = [];
-  const conflictGroup = [];
-  for (const wt of worktrees) {
-    let conflicting = false;
-    if (canMergeTree) {
-      const ref = wt.head || `refs/heads/${wt.branch}`;
-      const res = runGitMergeTree(repoRoot, baseHead, ref);
-      if (res.ok && res.clean === false) conflicting = true;
-    }
-    (conflicting ? conflictGroup : cleanGroup).push(wt);
-  }
-  const ordered = [...cleanGroup, ...conflictGroup];
-
-  const merged = [];
-  const skipped = [];
-  const verifyRuns = [];
-  let finalVerifyResult = null;
-
-  const rollbackToBase = () => {
-    try {
-      git(["merge", "--abort"], repoRoot);
-    } catch {}
-    let rolledBack = true;
-    try {
-      git(["reset", "--hard", baseHead], repoRoot);
-    } catch {
-      rolledBack = false;
-    }
-    try {
-      git(["clean", "-fd"], repoRoot);
-    } catch {
-      rolledBack = false;
-    }
-    return rolledBack;
-  };
-
-  for (let i = 0; i < ordered.length; i += 1) {
-    const wt = ordered[i];
-    let aheadCount = null;
-    try {
-      aheadCount = Number(
-        git(["rev-list", "--count", `HEAD..refs/heads/${wt.branch}`], repoRoot).trim()
-      );
-      if (!Number.isFinite(aheadCount)) aheadCount = null;
-    } catch {}
-    if (aheadCount === 0) {
-      skipped.push({
-        worktreePath: wt.worktreePath,
-        branch: wt.branch,
-        status: "skipped_no_commits",
-      });
-      continue;
+      worktrees.push({ worktreePath: wtReal, branch: matched.branch, head: matched.head });
     }
 
-    let mergeErrorMessage = null;
-    if (strategy === "merge") {
-      try {
-        git(["merge", "--no-ff", "--no-edit", wt.branch], repoRoot);
-      } catch (err) {
-        mergeErrorMessage = err?.stderr?.toString()?.trim() || err.message;
+    // Order clean branches first, conflicting branches last, preserving caller
+    // order within each group.
+    const canMergeTree = supportsGitMergeTree(repoRoot);
+    const cleanGroup = [];
+    const conflictGroup = [];
+    for (const wt of worktrees) {
+      let conflicting = false;
+      if (canMergeTree) {
+        const ref = wt.head || `refs/heads/${wt.branch}`;
+        const res = runGitMergeTree(repoRoot, baseHead, ref);
+        if (res.ok && res.clean === false) conflicting = true;
       }
-    } else {
-      try {
-        git(["merge", "--squash", wt.branch], repoRoot);
-        git(["commit", "-m", `Merge ${wt.branch} (squash)`], repoRoot);
-      } catch (err) {
-        mergeErrorMessage = err?.stderr?.toString()?.trim() || err.message;
-      }
+      (conflicting ? conflictGroup : cleanGroup).push(wt);
     }
+    const ordered = [...cleanGroup, ...conflictGroup];
 
-    const remaining = ordered.slice(i + 1).map((w) => ({
-      worktreePath: w.worktreePath,
-      branch: w.branch,
-    }));
+    const merged = [];
+    const skipped = [];
+    const verifyRuns = [];
+    let finalVerifyResult = null;
+    let expectedHead = baseHead;
 
-    if (mergeErrorMessage !== null) {
-      let conflictFiles = [];
+    const verifyExpectedState = (headToVerify) => {
+      let currentHead = null;
+      let currentBranch = null;
       try {
-        conflictFiles = git(["diff", "--name-only", "--diff-filter=U"], repoRoot)
-          .split("\n")
-          .map((line) => line.trim())
-          .filter(Boolean);
+        currentHead = git(["rev-parse", "HEAD"], repoRoot).trim();
       } catch {}
+      try {
+        currentBranch = git(["symbolic-ref", "--short", "HEAD"], repoRoot).trim();
+      } catch {}
+      if (currentBranch !== resolvedTargetBranch) {
+        return {
+          ok: false,
+          detail: `target branch changed from '${resolvedTargetBranch}' to '${
+            currentBranch || "detached HEAD"
+          }'`,
+        };
+      }
+      if (headToVerify && currentHead !== headToVerify) {
+        return {
+          ok: false,
+          detail: `HEAD changed from ${headToVerify} to ${currentHead}`,
+        };
+      }
+      return { ok: true, detail: null };
+    };
+
+    const rollbackToBase = (headToVerify) => {
+      const state = verifyExpectedState(headToVerify);
+      if (!state.ok) {
+        return {
+          rolledBack: false,
+          concurrentMutationDetected: true,
+          detail: state.detail,
+        };
+      }
       try {
         git(["merge", "--abort"], repoRoot);
       } catch {}
-      const rolledBack = autoRollbackOnFailure ? rollbackToBase() : false;
-      return {
-        ok: false,
-        failedAt: wt.worktreePath,
-        failedBranch: wt.branch,
-        reason: "merge_conflict",
-        conflictFiles,
-        error: mergeErrorMessage.slice(0, 2000),
-        rolledBack,
-        baseHead,
-        merged,
-        skipped,
-        remaining,
-        verifyResult: null,
-      };
-    }
+      let rolledBack = true;
+      try {
+        git(["reset", "--hard", baseHead], repoRoot);
+      } catch {
+        rolledBack = false;
+      }
+      try {
+        git(["clean", "-fd"], repoRoot);
+      } catch {
+        rolledBack = false;
+      }
+      removeGitPath(repoRoot, "SQUASH_MSG");
+      return { rolledBack, concurrentMutationDetected: false, detail: null };
+    };
 
-    const commitSha = git(["rev-parse", "HEAD"], repoRoot).trim();
-    merged.push({
-      worktreePath: wt.worktreePath,
-      branch: wt.branch,
-      status: "merged",
-      strategy,
-      commitSha,
-    });
-
-    if (verifyCommand && verifyMode === "each") {
-      const v = runVerifyCommand(verifyCommand, repoRoot, verifyTimeoutMs);
-      verifyRuns.push({
-        worktreePath: wt.worktreePath,
-        branch: wt.branch,
-        ok: v.ok,
-        exitCode: v.exitCode,
-        timedOut: v.timedOut,
-        outputTail: v.outputTail,
-      });
-      if (!v.ok) {
-        const rolledBack = autoRollbackOnFailure ? rollbackToBase() : false;
+    const restoreFailedSquashStep = (headToVerify) => {
+      const state = verifyExpectedState(headToVerify);
+      if (!state.ok) {
         return {
+          restored: false,
+          concurrentMutationDetected: true,
+          detail: state.detail,
+        };
+      }
+      try {
+        git(["reset", "--hard", headToVerify], repoRoot);
+      } catch {
+        return { restored: false, concurrentMutationDetected: false, detail: null };
+      }
+      removeGitPath(repoRoot, "SQUASH_MSG");
+      return { restored: true, concurrentMutationDetected: false, detail: null };
+    };
+
+    for (let i = 0; i < ordered.length; i += 1) {
+      const wt = ordered[i];
+      const preStepHead = expectedHead;
+      let aheadCount = null;
+      try {
+        aheadCount = Number(
+          git(["rev-list", "--count", `HEAD..refs/heads/${wt.branch}`], repoRoot).trim()
+        );
+        if (!Number.isFinite(aheadCount)) aheadCount = null;
+      } catch {}
+      if (aheadCount === 0) {
+        skipped.push({
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+          status: "skipped_no_commits",
+        });
+        continue;
+      }
+
+      let mergeErrorMessage = null;
+      if (strategy === "merge") {
+        try {
+          git(["merge", "--no-ff", "--no-edit", wt.branch], repoRoot);
+        } catch (err) {
+          mergeErrorMessage = err?.stderr?.toString()?.trim() || err.message;
+        }
+      } else {
+        try {
+          git(["merge", "--squash", wt.branch], repoRoot);
+          git(["commit", "-m", `Merge ${wt.branch} (squash)`], repoRoot);
+        } catch (err) {
+          mergeErrorMessage = err?.stderr?.toString()?.trim() || err.message;
+        }
+      }
+
+      const remaining = ordered.slice(i + 1).map((w) => ({
+        worktreePath: w.worktreePath,
+        branch: w.branch,
+      }));
+
+      if (mergeErrorMessage !== null) {
+        let conflictFiles = [];
+        try {
+          conflictFiles = git(["diff", "--name-only", "--diff-filter=U"], repoRoot)
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean);
+        } catch {}
+        let rollbackOutcome = {
+          rolledBack: false,
+          concurrentMutationDetected: false,
+          detail: null,
+        };
+        let squashStepRestored = null;
+        if (strategy === "merge") {
+          try {
+            git(["merge", "--abort"], repoRoot);
+          } catch {}
+          if (autoRollbackOnFailure) {
+            rollbackOutcome = rollbackToBase(preStepHead);
+          }
+        } else if (autoRollbackOnFailure) {
+          rollbackOutcome = rollbackToBase(preStepHead);
+        } else {
+          const restored = restoreFailedSquashStep(preStepHead);
+          squashStepRestored = restored.restored === true;
+          rollbackOutcome = {
+            rolledBack: false,
+            concurrentMutationDetected: restored.concurrentMutationDetected === true,
+            detail: restored.detail || null,
+          };
+        }
+        const result = {
           ok: false,
           failedAt: wt.worktreePath,
           failedBranch: wt.branch,
-          reason: "verify_failed",
-          verifyExitCode: v.exitCode,
-          verifyTimedOut: v.timedOut,
-          verifyOutputTail: v.outputTail,
-          rolledBack,
+          reason: "merge_conflict",
+          conflictFiles,
+          error: mergeErrorMessage.slice(0, 2000),
+          rolledBack: rollbackOutcome.rolledBack,
           baseHead,
           merged,
           skipped,
           remaining,
-          verifyResult: {
-            mode: "each",
+          verifyResult: null,
+        };
+        if (rollbackOutcome.concurrentMutationDetected) {
+          result.concurrentMutationDetected = true;
+          if (rollbackOutcome.detail) result.rollbackError = rollbackOutcome.detail;
+        }
+        if (squashStepRestored !== null) {
+          result.restoredFailedStep = squashStepRestored;
+        }
+        return result;
+      }
+
+      const commitSha = git(["rev-parse", "HEAD"], repoRoot).trim();
+      expectedHead = commitSha;
+      merged.push({
+        worktreePath: wt.worktreePath,
+        branch: wt.branch,
+        status: "merged",
+        strategy,
+        commitSha,
+      });
+
+      if (verifyCommand && verifyMode === "each") {
+        const v = runVerifyCommand(verifyCommand, repoRoot, verifyTimeoutMs);
+        verifyRuns.push({
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+          ok: v.ok,
+          exitCode: v.exitCode,
+          timedOut: v.timedOut,
+          outputTail: v.outputTail,
+        });
+        if (!v.ok) {
+          const rollbackOutcome = autoRollbackOnFailure
+            ? rollbackToBase(commitSha)
+            : { rolledBack: false, concurrentMutationDetected: false, detail: null };
+          const result = {
             ok: false,
-            runs: verifyRuns.map((r) => ({ ...r })),
-          },
+            failedAt: wt.worktreePath,
+            failedBranch: wt.branch,
+            reason: "verify_failed",
+            verifyExitCode: v.exitCode,
+            verifyTimedOut: v.timedOut,
+            verifyOutputTail: v.outputTail,
+            rolledBack: rollbackOutcome.rolledBack,
+            baseHead,
+            merged,
+            skipped,
+            remaining,
+            verifyResult: {
+              mode: "each",
+              ok: false,
+              runs: verifyRuns.map((r) => ({ ...r })),
+            },
+          };
+          if (rollbackOutcome.concurrentMutationDetected) {
+            result.concurrentMutationDetected = true;
+            if (rollbackOutcome.detail) result.rollbackError = rollbackOutcome.detail;
+          }
+          return result;
+        }
+      }
+    }
+
+    if (verifyCommand && verifyMode === "final" && merged.length > 0) {
+      const v = runVerifyCommand(verifyCommand, repoRoot, verifyTimeoutMs);
+      finalVerifyResult = {
+        mode: "final",
+        ok: v.ok,
+        exitCode: v.exitCode,
+        timedOut: v.timedOut,
+        outputTail: v.outputTail,
+      };
+      if (!v.ok) {
+        const rollbackOutcome = autoRollbackOnFailure
+          ? rollbackToBase(expectedHead)
+          : { rolledBack: false, concurrentMutationDetected: false, detail: null };
+        const result = {
+          ok: false,
+          failedAt: null,
+          reason: "verify_failed",
+          verifyExitCode: v.exitCode,
+          verifyTimedOut: v.timedOut,
+          verifyOutputTail: v.outputTail,
+          rolledBack: rollbackOutcome.rolledBack,
+          baseHead,
+          merged,
+          skipped,
+          remaining: [],
+          verifyResult: finalVerifyResult,
+        };
+        if (rollbackOutcome.concurrentMutationDetected) {
+          result.concurrentMutationDetected = true;
+          if (rollbackOutcome.detail) result.rollbackError = rollbackOutcome.detail;
+        }
+        return result;
+      }
+    }
+
+    const cleanedUp = [];
+    if (cleanupAfterMerge) {
+      for (const entry of merged) {
+        cleanedUp.push(
+          worktreeCleanup({
+            repoCwd: repoRoot,
+            worktreePath: entry.worktreePath,
+            deleteBranch: true,
+          })
+        );
+      }
+    }
+
+    const finalHead = git(["rev-parse", "HEAD"], repoRoot).trim();
+    let verifyResult = null;
+    if (verifyCommand) {
+      if (verifyMode === "each") {
+        verifyResult = { mode: "each", ok: true, runs: verifyRuns.map((r) => ({ ...r })) };
+      } else if (finalVerifyResult) {
+        verifyResult = finalVerifyResult;
+      } else {
+        verifyResult = {
+          mode: "final",
+          ok: true,
+          skipped: true,
+          exitCode: null,
+          timedOut: false,
+          outputTail: "",
         };
       }
     }
-  }
 
-  if (verifyCommand && verifyMode === "final" && merged.length > 0) {
-    const v = runVerifyCommand(verifyCommand, repoRoot, verifyTimeoutMs);
-    finalVerifyResult = {
-      mode: "final",
-      ok: v.ok,
-      exitCode: v.exitCode,
-      timedOut: v.timedOut,
-      outputTail: v.outputTail,
+    return {
+      ok: true,
+      repoRoot,
+      targetBranch: resolvedTargetBranch,
+      baseHead,
+      finalHead,
+      strategy,
+      merged,
+      skipped,
+      cleanedUp,
+      verifyResult,
     };
-    if (!v.ok) {
-      const rolledBack = autoRollbackOnFailure ? rollbackToBase() : false;
-      return {
-        ok: false,
-        failedAt: null,
-        reason: "verify_failed",
-        verifyExitCode: v.exitCode,
-        verifyTimedOut: v.timedOut,
-        verifyOutputTail: v.outputTail,
-        rolledBack,
-        baseHead,
-        merged,
-        skipped,
-        remaining: [],
-        verifyResult: finalVerifyResult,
-      };
-    }
-  }
-
-  const cleanedUp = [];
-  if (cleanupAfterMerge) {
-    for (const entry of merged) {
-      cleanedUp.push(
-        worktreeCleanup({
-          repoCwd: repoRoot,
-          worktreePath: entry.worktreePath,
-          deleteBranch: true,
-        })
-      );
-    }
-  }
-
-  const finalHead = git(["rev-parse", "HEAD"], repoRoot).trim();
-  let verifyResult = null;
-  if (verifyCommand) {
-    if (verifyMode === "each") {
-      verifyResult = { mode: "each", ok: true, runs: verifyRuns.map((r) => ({ ...r })) };
-    } else if (finalVerifyResult) {
-      verifyResult = finalVerifyResult;
-    } else {
-      verifyResult = {
-        mode: "final",
-        ok: true,
-        skipped: true,
-        exitCode: null,
-        timedOut: false,
-        outputTail: "",
-      };
-    }
-  }
-
-  return {
-    ok: true,
-    repoRoot,
-    targetBranch: resolvedTargetBranch,
-    baseHead,
-    finalHead,
-    strategy,
-    merged,
-    skipped,
-    cleanedUp,
-    verifyResult,
-  };
+  });
 }
