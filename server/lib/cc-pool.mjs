@@ -7,10 +7,72 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
+import { fileURLToPath } from "node:url";
+import { readHookBlocks } from "./cc-hook.mjs";
 import { normalizeConcurrency } from "./worker-pool.mjs";
 
 const toCount = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0; };
 const str = (v) => (typeof v === "string" ? v.trim() : "");
+const CC_HOOK_SCRIPT = fileURLToPath(new URL("./cc-hook.mjs", import.meta.url));
+const PRE_TOOL_USE_MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash|Read|Grep|Glob";
+const CLAUDE_BUDGET_MESSAGE_RE =
+  /error_max_budget_usd|max[_\s-]*budget[_\s-]*usd|(?:max(?:imum)?[_\s-]+)?budget[_\s-]*(?:limit[_\s-]*|cap[_\s-]*)?(?:exceeded|reached)|(?:exceeded|reached)[_\s-]+(?:the[_\s-]+)?(?:max(?:imum)?[_\s-]+)?(?:usd[_\s-]+)?budget/i;
+
+const normalizePathList = (value) => {
+  if (Array.isArray(value)) {
+    return value
+      .map((entry) => (typeof entry === "string" ? entry.trim() : ""))
+      .filter(Boolean);
+  }
+  return typeof value === "string" && value.trim() ? [value.trim()] : [];
+};
+const normalizePositiveNumber = (value) => {
+  if (value === null || value === undefined || value === "" || typeof value === "boolean") {
+    return null;
+  }
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
+};
+const normalizePositiveInteger = (value) => {
+  const n = normalizePositiveNumber(value);
+  return n === null ? null : Math.trunc(n);
+};
+const quoteShellArg = (value) => {
+  const text = String(value);
+  if (process.platform === "win32") return `"${text.replace(/"/g, '\\"')}"`;
+  return `"${text.replace(/(["\\$`])/g, "\\$1")}"`;
+};
+const collectResultDetail = (resultEvent, stderrText) => {
+  const parts = [];
+  const pushPart = (value) => {
+    const text = str(value);
+    if (text && !parts.includes(text)) parts.push(text);
+  };
+  if (Array.isArray(resultEvent?.errors)) {
+    for (const entry of resultEvent.errors) {
+      if (typeof entry === "string") pushPart(entry);
+    }
+  }
+  pushPart(resultEvent?.result);
+  pushPart(resultEvent?.error);
+  pushPart(resultEvent?.subtype);
+  pushPart(stderrText);
+  return parts.join(" | ");
+};
+const isClaudeBudgetResult = (resultEvent) => {
+  if (!resultEvent || typeof resultEvent !== "object") return false;
+  const subtype = str(resultEvent.subtype);
+  if (/error_max_budget_usd|max[_\s-]*budget[_\s-]*usd/i.test(subtype)) return true;
+  const isErrorResult = resultEvent.is_error === true || (Boolean(subtype) && subtype !== "success");
+  if (!isErrorResult) return false;
+  const pieces = [str(resultEvent.result), str(resultEvent.error)];
+  if (Array.isArray(resultEvent.errors)) {
+    for (const entry of resultEvent.errors) {
+      if (typeof entry === "string") pieces.push(entry);
+    }
+  }
+  return CLAUDE_BUDGET_MESSAGE_RE.test(pieces.join(" "));
+};
 const abortError = (msg = "Claude Code turn aborted") =>
   Object.assign(new Error(msg), { name: "AbortError" });
 const disposedError = () =>
@@ -239,41 +301,96 @@ export class ClaudeCodePool {
     if (opts.sessionId) args.push("--resume", String(opts.sessionId));
     if (opts.model) args.push("--model", String(opts.model));
     if (opts.reasoningEffort) args.push("--effort", String(opts.reasoningEffort));
-    let tempDir = null;
-    const writeSettings = (settings) => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "trihelm-cc-"));
-      const settingsFile = path.join(dir, "settings.json");
-      try {
-        fs.writeFileSync(settingsFile, JSON.stringify(settings), "utf8");
-      } catch (err) {
-        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
-        throw err;
-      }
-      tempDir = dir;
-      args.push("--settings", settingsFile);
-    };
+    const maxBudgetUsd = normalizePositiveNumber(opts.maxBudgetUsd);
+    if (maxBudgetUsd !== null) args.push("--max-budget-usd", String(maxBudgetUsd));
+
+    const allowedPaths = normalizePathList(opts.allowedPaths);
+    const forbiddenPaths = normalizePathList(opts.forbiddenPaths);
+    const allowSensitiveFiles = opts.allowSensitiveFiles === true;
     const denyRules = buildForbiddenDenyRules(opts.forbiddenPaths);
-    if (opts.effectivePolicy === "allow_all") {
+    const isAllowAll = opts.effectivePolicy === "allow_all";
+    let tempDir = null;
+    let auditLogPath = null;
+
+    if (isAllowAll) {
       args.push("--permission-mode", "bypassPermissions");
-      if (!opts.allowSensitiveFiles) {
+      if (!allowSensitiveFiles) {
         for (const rule of SENSITIVE_READ_DENY_RULES) {
           if (!denyRules.includes(rule)) denyRules.push(rule);
         }
       }
-      if (denyRules.length > 0) writeSettings({ permissions: { deny: denyRules } });
     } else {
       args.push("--tools", "Read,Grep,Glob", "--permission-mode", "bypassPermissions");
-      writeSettings({
-        disableAllHooks: true,
-        ...(denyRules.length > 0 ? { permissions: { deny: denyRules } } : {}),
-      });
     }
+
+    const wantsScopeHook =
+      isAllowAll &&
+      opts.enableScopeHook !== false &&
+      (allowedPaths.length > 0 || forbiddenPaths.length > 0 || !allowSensitiveFiles);
+    const needsSettings = !isAllowAll || denyRules.length > 0 || wantsScopeHook;
+
+    if (needsSettings) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "trihelm-cc-"));
+      try {
+        const settings = {};
+        if (isAllowAll) {
+          if (denyRules.length > 0) settings.permissions = { deny: denyRules };
+          if (wantsScopeHook) {
+            auditLogPath = path.join(dir, "hook-audit.ndjson");
+            const policyPath = path.join(dir, "policy.json");
+            fs.writeFileSync(
+              policyPath,
+              JSON.stringify(
+                {
+                  cwd: opts.cwd ?? null,
+                  allowedPaths,
+                  forbiddenPaths,
+                  allowSensitiveFiles,
+                  auditLogPath,
+                },
+                null,
+                2
+              ),
+              "utf8"
+            );
+            settings.hooks = {
+              PreToolUse: [
+                {
+                  matcher: PRE_TOOL_USE_MATCHER,
+                  hooks: [
+                    {
+                      type: "command",
+                      command: [
+                        quoteShellArg(process.execPath),
+                        quoteShellArg(CC_HOOK_SCRIPT),
+                        quoteShellArg(policyPath),
+                      ].join(" "),
+                    },
+                  ],
+                },
+              ],
+            };
+          }
+        } else {
+          settings.disableAllHooks = true;
+          if (denyRules.length > 0) settings.permissions = { deny: denyRules };
+        }
+        const settingsFile = path.join(dir, "settings.json");
+        fs.writeFileSync(settingsFile, JSON.stringify(settings), "utf8");
+        tempDir = dir;
+        args.push("--settings", settingsFile);
+      } catch (err) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+        throw err;
+      }
+    }
+
     const shouldIsolateMcp =
       opts.isolateMcp === true ||
       (opts.effectivePolicy !== "allow_all" && opts.isolateMcp !== false);
     if (shouldIsolateMcp) args.push("--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}');
     if (opts.outputSchema && typeof opts.outputSchema === "object") args.push("--json-schema", JSON.stringify(opts.outputSchema));
-    return { args, tempDir };
+    return { args, tempDir, auditLogPath };
   }
   _consume(turn, event) {
     if (!event || typeof event !== "object") return;
@@ -283,13 +400,46 @@ export class ClaudeCodePool {
     if (event.type === "result") {
       turn.result = event;
       if (typeof event.result === "string" && event.result.length > 0) turn.response = event.result;
+      if (turn.maxBudgetUsd !== null) {
+        const usage = extractClaudeUsage(event);
+        if (usage.costUsd !== null && usage.costUsd > turn.maxBudgetUsd) {
+          turn.signalCap?.("max_budget_usd_exceeded");
+        }
+      }
       return turn.emit("running");
     }
     if (event.type !== "assistant" && event.type !== "user") return;
     const message = event.message && typeof event.message === "object" ? event.message : {};
     if (typeof message.model === "string" && message.model) turn.model = message.model;
+    const content = Array.isArray(message.content) ? message.content : [];
+    if (event.type === "assistant") {
+      const messageId =
+        typeof message.id === "string" && message.id
+          ? message.id
+          : typeof event.message_id === "string" && event.message_id
+            ? event.message_id
+            : null;
+      const hasToolUse = content.some(
+        (block) => block && typeof block === "object" && block.type === "tool_use"
+      );
+      let countsAsTurn = false;
+      if (messageId) {
+        if (!turn.seenAssistantMessageIds.has(messageId)) {
+          turn.seenAssistantMessageIds.add(messageId);
+          countsAsTurn = true;
+        }
+      } else if (hasToolUse) {
+        countsAsTurn = true;
+      }
+      if (countsAsTurn) {
+        turn.assistantTurns += 1;
+        if (turn.maxTurns !== null && turn.assistantTurns > turn.maxTurns) {
+          turn.signalCap?.("max_turns_exceeded");
+        }
+      }
+    }
     let touched = false;
-    for (const block of Array.isArray(message.content) ? message.content : []) {
+    for (const block of content) {
       if (!block || typeof block !== "object") continue;
       if (block.type === "text" && typeof block.text === "string") { if (event.type === "assistant") turn.response += block.text; touched = true; }
       else if (block.type === "thinking") { turn.thoughtChars += String(block.thinking || block.text || "").length; touched = true; }
@@ -302,6 +452,17 @@ export class ClaudeCodePool {
       } else if (block.type === "tool_result") {
         const entry = block.tool_use_id ? turn.toolById.get(block.tool_use_id) : null;
         if (entry) { entry.status = block.is_error ? "error" : "completed"; touched = true; }
+        if (block.is_error === true) {
+          turn.consecutiveToolErrors += 1;
+          if (
+            turn.maxConsecutiveToolErrors !== null &&
+            turn.consecutiveToolErrors >= turn.maxConsecutiveToolErrors
+          ) {
+            turn.signalCap?.("consecutive_tool_errors");
+          }
+        } else {
+          turn.consecutiveToolErrors = 0;
+        }
       }
     }
     if (touched) turn.emit("running");
@@ -309,7 +470,9 @@ export class ClaudeCodePool {
   async runTurn({
     prompt, cwd = process.cwd(), sessionId = null, model = null,
     reasoningEffort = null, permissionPolicy = "read_only", outputSchema = null,
-    forbiddenPaths = [], isolateMcp = null, allowSensitiveFiles = false,
+    allowedPaths = [], forbiddenPaths = [], isolateMcp = null, allowSensitiveFiles = false,
+    maxBudgetUsd = null, maxTurns = null, maxConsecutiveToolErrors = null,
+    enableScopeHook = true,
     timeoutMs = 150_000, deadlineAt = null, signal = null,
     onProgress = null, onBeforeExecute = null,
   }) {
@@ -325,7 +488,10 @@ export class ClaudeCodePool {
     const requestedSessionId = sessionId || null;
     const workerId = `cc-worker-${this.nextWorkerNum++}`;
     const effectivePolicy = permissionPolicy === "allow_all" ? "allow_all" : "read_only";
-    let tempDir = null, child = null, deferCleanupToClose = false;
+    const budgetCap = normalizePositiveNumber(maxBudgetUsd);
+    const maxTurnsCap = normalizePositiveInteger(maxTurns);
+    const maxToolErrorCap = normalizePositiveInteger(maxConsecutiveToolErrors);
+    let tempDir = null, auditLogPath = null, child = null, deferCleanupToClose = false;
     try {
       if (this.disposed) throw Object.assign(disposedError(), { preSpawn: true });
       if (signal?.aborted) throw Object.assign(abortError(), { preSpawn: true });
@@ -333,10 +499,12 @@ export class ClaudeCodePool {
         throw Object.assign(timeoutError(`Claude Code turn timed out after ${timeoutMs}ms`), { preSpawn: true });
       }
       const built = this._buildArgs({
-        prompt, sessionId: requestedSessionId, model, reasoningEffort, effectivePolicy,
-        forbiddenPaths, isolateMcp, allowSensitiveFiles, outputSchema,
+        prompt, cwd, sessionId: requestedSessionId, model, reasoningEffort, effectivePolicy,
+        allowedPaths, forbiddenPaths, isolateMcp, allowSensitiveFiles, outputSchema,
+        maxBudgetUsd: budgetCap, enableScopeHook,
       });
       tempDir = built.tempDir;
+      auditLogPath = built.auditLogPath || null;
       if (typeof onBeforeExecute === "function") {
         await onBeforeExecute();
         if (this.disposed) throw Object.assign(disposedError(), { preSpawn: true });
@@ -355,6 +523,7 @@ export class ClaudeCodePool {
         const state = {
           settled: false, buffer: "", stderr: "", timedOut: false, aborted: false,
           terminating: false, flushed: false, exit: null, exitFallback: null,
+          capReason: null,
           killTimer: null, safetyTimer: null, timeoutTimer: null, abortListener: null,
         };
         const stdoutDecoder = new StringDecoder("utf8");
@@ -363,13 +532,21 @@ export class ClaudeCodePool {
         const turn = {
           sessionId: requestedSessionId, model: model || null, response: "",
           result: null, toolCalls, toolById: new Map(), latestTool: null, thoughtChars: 0,
+          assistantTurns: 0, seenAssistantMessageIds: new Set(),
+          consecutiveToolErrors: 0,
+          maxTurns: maxTurnsCap, maxBudgetUsd: budgetCap,
+          maxConsecutiveToolErrors: maxToolErrorCap,
+          signalCap: null,
           emit: (stage) => {
             if (typeof onProgress !== "function") return;
             try {
               const pending = onProgress({
                 stage, workerId, sessionId: turn.sessionId, activeModel: turn.model,
                 responseChars: turn.response.length, thoughtChars: turn.thoughtChars,
-                toolCallCount: toolCalls.length, latestTool: turn.latestTool ? turn.latestTool.name : null, queueWaitMs,
+                toolCallCount: toolCalls.length, latestTool: turn.latestTool ? turn.latestTool.name : null,
+                assistantTurns: turn.assistantTurns,
+                hookBlocksCount: readHookBlocks(auditLogPath).length,
+                queueWaitMs,
               });
               if (pending && typeof pending.catch === "function") pending.catch(() => {});
             } catch { /* progress must never break a turn */ }
@@ -388,14 +565,20 @@ export class ClaudeCodePool {
           if (child && !deferCleanupToClose) this.activeChildren.delete(child);
           fn();
         };
-        const fail = (err, extra = {}) => { Object.assign(err, { stderr: state.stderr.trim() }, extra); settle(() => reject(err)); };
+        const fail = (err, extra = {}) => {
+          if (err && typeof err === "object" && err.hookBlocks === undefined) {
+            try { err.hookBlocks = readHookBlocks(auditLogPath); } catch { /* ignore */ }
+          }
+          Object.assign(err, { stderr: state.stderr.trim() }, extra);
+          settle(() => reject(err));
+        };
         const finishTurn = () => {
           if (!state.flushed) {
             state.flushed = true;
             state.buffer += stdoutDecoder.end();
             state.stderr += stderrDecoder.end();
           }
-          if (state.buffer.trim()) {
+          if (!state.terminating && state.buffer.trim()) {
             const parsed = parseClaudeStreamLine(state.buffer);
             if (parsed) this._consume(turn, parsed);
             state.buffer = "";
@@ -403,32 +586,81 @@ export class ClaudeCodePool {
           const trimmedStderr = state.stderr.trim();
           const code = state.exit?.code;
           const exitSignal = state.exit?.signal;
+          const buildCapError = (reason, detail = "") => {
+            const usage = extractClaudeUsage(turn.result);
+            const capValue =
+              reason === "max_turns_exceeded"
+                ? maxTurnsCap
+                : reason === "max_budget_usd_exceeded"
+                  ? budgetCap
+                  : maxToolErrorCap;
+            const capLabel =
+              reason === "max_turns_exceeded"
+                ? `maxTurns cap (${maxTurnsCap} turns; observed ${turn.assistantTurns})`
+                : reason === "max_budget_usd_exceeded"
+                  ? `maxBudgetUsd cap (${budgetCap ?? "unknown"}${usage.costUsd !== null ? `, spent ${usage.costUsd}` : ""})`
+                  : `maxConsecutiveToolErrors cap (${maxToolErrorCap} consecutive tool errors)`;
+            const message = `Claude Code stopped: ${reason} — ${capLabel}${detail ? `: ${detail}` : ""}`;
+            const sessionIdResolved = turn.sessionId || requestedSessionId || null;
+            const err = new Error(message);
+            err.code = "CC_CAP_EXCEEDED";
+            err.sessionId = sessionIdResolved;
+            err.workerId = workerId;
+            err.hookBlocks = readHookBlocks(auditLogPath);
+            err.errorInfo = {
+              errorKind: "budget_exceeded",
+              reason,
+              backend: "cc",
+              retryable: false,
+              reportBeforeFallback: false,
+              sessionId: sessionIdResolved,
+              workerId,
+              completedTurns: turn.assistantTurns,
+              toolCallCount: toolCalls.length,
+              costUsd: usage.costUsd,
+              cap: capValue,
+              message,
+              hint: "Task stopped by opt-in cap; partial edits and sessionId are preserved—inspect diff and resume with sessionId and a higher cap if needed.",
+            };
+            return err;
+          };
+          if (state.capReason) {
+            return fail(buildCapError(state.capReason), {
+              result: state.capReason,
+              exitCode: code ?? null,
+            });
+          }
           if (state.timedOut || state.aborted) {
             const err = state.timedOut
               ? timeoutError(`Claude Code turn timed out after ${timeoutMs}ms`)
               : abortError();
             return fail(err);
           }
+          if (turn.result && isClaudeBudgetResult(turn.result)) {
+            const detail = collectResultDetail(turn.result, trimmedStderr) || "max budget reached";
+            return fail(buildCapError("max_budget_usd_exceeded", detail), {
+              result: detail,
+              exitCode: code ?? null,
+            });
+          }
           if (turn.result?.is_error === true) {
-            const parts = [];
-            const pushPart = (value) => {
-              const text = str(value);
-              if (text && !parts.includes(text)) parts.push(text);
-            };
-            if (Array.isArray(turn.result.errors)) {
-              for (const entry of turn.result.errors) {
-                if (typeof entry === "string") pushPart(entry);
-              }
+            const detail = collectResultDetail(turn.result, trimmedStderr) || "unknown error";
+            if (CLAUDE_BUDGET_MESSAGE_RE.test(detail)) {
+              return fail(buildCapError("max_budget_usd_exceeded", detail), {
+                result: detail,
+                exitCode: code ?? null,
+              });
             }
-            pushPart(turn.result.result);
-            pushPart(turn.result.error);
-            pushPart(turn.result.subtype);
-            pushPart(trimmedStderr);
-            const detail = parts.length > 0 ? parts.join(" | ") : "unknown error";
             return fail(new Error(`Claude Code reported an error: ${detail}`), { result: detail, exitCode: code ?? null });
           }
           if (code !== 0) {
             const detail = trimmedStderr || str(turn.result?.result) || str(turn.result?.error) || "";
+            if (CLAUDE_BUDGET_MESSAGE_RE.test(detail) || isClaudeBudgetResult(turn.result)) {
+              return fail(buildCapError("max_budget_usd_exceeded", detail), {
+                result: detail,
+                exitCode: code ?? null,
+              });
+            }
             return fail(
               new Error(`Claude Code exited with code ${code}${exitSignal ? ` (signal ${exitSignal})` : ""}${detail ? `: ${detail}` : ""}`),
               { exitCode: code ?? null }
@@ -458,6 +690,8 @@ export class ClaudeCodePool {
             response: finalResponse,
             structuredOutput,
             toolCalls, usage: extractClaudeUsage(turn.result), queueWaitMs, stderr: trimmedStderr,
+            assistantTurns: turn.assistantTurns,
+            hookBlocks: readHookBlocks(auditLogPath),
           }));
         };
 
@@ -466,10 +700,11 @@ export class ClaudeCodePool {
         if (!child || typeof child.on !== "function") return settle(() => reject(new Error("Failed to spawn claude binary.")));
         this.activeChildren.add(child);
         child.stdout?.on?.("data", (chunk) => {
-          if (state.settled) return;
+          if (state.settled || state.terminating) return;
           state.buffer += decodeChunk(stdoutDecoder, chunk);
           let idx;
           while ((idx = state.buffer.indexOf("\n")) !== -1) {
+            if (state.settled || state.terminating) return;
             const line = state.buffer.slice(0, idx);
             state.buffer = state.buffer.slice(idx + 1);
             const parsed = parseClaudeStreamLine(line);
@@ -532,6 +767,10 @@ export class ClaudeCodePool {
             }
             finishTurn();
           }, this.killGraceMs + 500);
+        };
+        turn.signalCap = (reason) => {
+          if (!reason || state.capReason || state.settled || state.terminating) return;
+          triggerAbort(() => { state.capReason = reason; });
         };
         if (signal && typeof signal.addEventListener === "function") {
           state.abortListener = () => triggerAbort(() => (state.aborted = true));

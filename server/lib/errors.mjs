@@ -37,8 +37,21 @@ const AUTH_PATTERNS = [
 
 const TIMEOUT_PATTERNS = [/timed?\s*out/i, /\betimedout\b/i];
 
+const BUDGET_PATTERNS = [
+  /error_max_budget_usd/i,
+  /max[_\s-]*budget[_\s-]*usd/i,
+  /max[_\s-]*turns?[_\s-]*(?:exceeded|reached|limit)/i,
+  /max_turns_exceeded/i,
+  /consecutive[_\s-]*tool[_\s-]*errors?/i,
+  /max_consecutive_tool_errors/i,
+  /(?:max(?:imum)?[_\s-]+)?budget[_\s-]*(?:limit[_\s-]*|cap[_\s-]*)?(?:exceeded|reached)/i,
+  /(?:exceeded|reached)[_\s-]+(?:the[_\s-]+)?(?:max(?:imum)?[_\s-]+)?(?:usd[_\s-]+)?budget/i,
+  /\bCC_CAP_EXCEEDED\b/,
+];
+
 export function inferBackendFromTool(toolName) {
   if (!toolName || typeof toolName !== "string") return "unknown";
+  if (toolName.startsWith("cc_")) return "cc";
   if (toolName.startsWith("codex_")) return "codex";
   if (toolName.startsWith("dsh_")) return "dsh";
   if (toolName.startsWith("zcode_")) return "zcode";
@@ -96,6 +109,33 @@ export function classifyBackendError(errOrMessage, toolName = "") {
       retryable: false,
       reportBeforeFallback: false,
       message,
+      ...resumable,
+    };
+  }
+
+  const isCapError = Boolean(
+    errOrMessage &&
+      typeof errOrMessage === "object" &&
+      errOrMessage.code === "CC_CAP_EXCEEDED"
+  );
+  if (isCapError || BUDGET_PATTERNS.some((re) => re.test(message))) {
+    let reason;
+    if (/max_turns_exceeded|max[_\s-]*turns/i.test(message)) reason = "max_turns_exceeded";
+    else if (/consecutive[_\s-]*tool[_\s-]*errors/i.test(message)) reason = "consecutive_tool_errors";
+    else if (/budget/i.test(message)) reason = "max_budget_usd_exceeded";
+    const rawCap =
+      errOrMessage && typeof errOrMessage === "object"
+        ? errOrMessage.cap ?? errOrMessage.errorInfo?.cap
+        : undefined;
+    return {
+      errorKind: "budget_exceeded",
+      backend,
+      retryable: false,
+      reportBeforeFallback: false,
+      message,
+      ...(reason ? { reason } : {}),
+      ...(rawCap !== undefined && rawCap !== null ? { cap: rawCap } : {}),
+      hint: "Opt-in per-task cap reached (budget/turns/consecutive tool errors), not an account quota. Inspect the partial diff and resume with sessionId and a higher cap; no model cooldown is needed.",
       ...resumable,
     };
   }
@@ -164,7 +204,9 @@ export function formatMcpErrorText(errInfo) {
       errInfo.loopWarning ||
       errInfo.cooldownBlocked ||
       errInfo.threadId ||
-      errInfo.sessionId
+      errInfo.sessionId ||
+      errInfo.reason ||
+      errInfo.errorKind === "budget_exceeded"
   );
   if (!includeMeta) {
     return base;
@@ -174,6 +216,8 @@ export function formatMcpErrorText(errInfo) {
     backend: errInfo.backend,
     retryable: errInfo.retryable,
     reportBeforeFallback: Boolean(errInfo.reportBeforeFallback),
+    ...(errInfo.reason ? { reason: errInfo.reason } : {}),
+    ...(errInfo.cap !== undefined && errInfo.cap !== null ? { cap: errInfo.cap } : {}),
     ...(errInfo.threadId ? { threadId: errInfo.threadId } : {}),
     ...(errInfo.sessionId ? { sessionId: errInfo.sessionId } : {}),
     ...(errInfo.workerId ? { workerId: errInfo.workerId } : {}),
