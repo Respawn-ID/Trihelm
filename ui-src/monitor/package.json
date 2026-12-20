@@ -1,0 +1,14 @@
+{
+  "name": "trihelm-monitor-ui",
+  "version": "1.11.0",
+  "private": true,
+  "type": "module",
+  "description": "Trihelm Live Monitor — Antigravity MCP App UI source (bundled into server/ui/monitor.html).",
+  "scripts": {
+    "build": "node ../../scripts/build-monitor-ui.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0",
+    "esbuild": "^0.28.2"
+  }
+}

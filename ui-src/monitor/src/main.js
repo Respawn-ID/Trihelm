@@ -1,0 +1,497 @@
+// Trihelm Live Monitor — Entry point & state loop.
+import { createBridge } from "./bridge.js";
+import { arr, fileUri, fmtAgo, fmtDuration, hash } from "./format.js";
+import { emblem, icon } from "./icons.js";
+import {
+  buildMarkdownSummary,
+  filterJobs,
+  isRunningStatus,
+  liveCooldownMs,
+  liveElapsed,
+  renderBanners,
+  renderInspector,
+  renderJobFilters,
+  renderJobList,
+  renderKpis,
+  renderModelTelemetry,
+  renderNavTabs,
+  renderPools,
+  renderProfile,
+  renderRoutingMatrix,
+  renderTopbar,
+  renderWorktrees,
+} from "./render.js";
+
+const POLL_MS = 2500;
+const TICK_MS = 1000;
+const CONFIRM_RESET_MS = 4000;
+
+const state = {
+  snapshot: null,
+  receivedAt: null,
+  connected: false,
+  canCallTools: true,
+  canMessage: false,
+  paused: false,
+  polling: false,
+  pollError: null,
+
+  narrowTab: "jobs", // "jobs" | "telemetry" | "infra"
+  narrowInspect: false,
+  jobFilter: "all", // "all" | "running" | "completed" | "failed"
+  jobQuery: "",
+  selectedJobId: null,
+  inspectorTab: "overview", // "overview" | "metrics" | "scope" | "output"
+
+  confirmCancelId: null,
+  cancellingIds: new Set(),
+};
+
+let bridge = null;
+let pollTimer = null;
+let tickTimer = null;
+let confirmTimer = null;
+let toastTimer = null;
+
+const hashes = new WeakMap();
+const dom = {};
+
+function patch(el, html, { preserveScroll = false } = {}) {
+  if (!el) return;
+  const h = hash(html);
+  if (hashes.get(el) === h) return;
+  const top = preserveScroll ? el.scrollTop : 0;
+  hashes.set(el, h);
+  el.innerHTML = html;
+  if (preserveScroll) el.scrollTop = top;
+}
+
+function showToast(msg) {
+  if (!dom.toast) return;
+  dom.toast.textContent = msg;
+  dom.toast.classList.add("is-show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => dom.toast.classList.remove("is-show"), 2400);
+}
+
+function mountShell() {
+  const root = document.getElementById("root");
+  root.innerHTML = `
+    <div class="app" id="app" data-tab="jobs">
+      <header class="topbar" id="topbar"></header>
+      <div class="banners" id="banners"></div>
+      <main class="content" id="content">
+        <div class="skeleton-wrap" id="loading">
+          ${emblem({ size: 32 })}
+          <div style="font-weight:600;font-size:13px">Connecting to Trihelm…</div>
+          <div style="font-size:11.5px;color:var(--tx-3)">Waiting for initial orchestrator snapshot</div>
+        </div>
+        <div id="dash" style="display:none;flex-direction:column;gap:10px;min-width:0;width:100%">
+          <section class="kpi-grid" id="kpis" aria-label="Summary KPIs"></section>
+          <nav class="nav-tabs" id="nav-tabs" aria-label="View sections"></nav>
+          <section class="pools-grid" id="pools" data-section="pools" aria-label="Concurrency Pools"></section>
+          <div class="workspace">
+            <div class="main-col">
+              <section class="panel" data-section="jobs" aria-label="Job Stream">
+                <div class="panel-hd">
+                  <div class="panel-title">${icon("layers", "ic-sm")} Live Job Stream <span class="panel-sub" id="jobs-sub"></span></div>
+                </div>
+                <div class="jobs-toolbar">
+                  <div class="filter-pills" id="job-filters"></div>
+                  <div class="search-wrap">
+                    ${icon("search", "ic-sm")}
+                    <input class="search-input" id="job-search" type="text" placeholder="Filter job, task, model, tool…" autocomplete="off" spellcheck="false" />
+                    <button class="search-clear" id="job-search-clear" data-act="clear-search" title="Clear search" style="display:none">${icon("x", "ic-sm")}</button>
+                  </div>
+                </div>
+                <div class="job-list" id="job-list"></div>
+              </section>
+              <section class="panel" id="models" data-section="telemetry" aria-label="Model Telemetry"></section>
+              <section class="panel" id="routing" data-section="telemetry" aria-label="Adaptive Routing Matrix"></section>
+              <div class="infra-grid" data-section="infra">
+                <section class="panel" id="worktrees" aria-label="Worktrees and Checkpoints"></section>
+                <section class="panel" id="profile" aria-label="Active Profile"></section>
+              </div>
+            </div>
+            <aside class="inspector" id="inspector" aria-label="Job Inspector"></aside>
+          </div>
+        </div>
+      </main>
+      <div class="toast" id="toast" role="status" aria-live="polite"></div>
+    </div>
+  `;
+
+  dom.app = document.getElementById("app");
+  dom.topbar = document.getElementById("topbar");
+  dom.banners = document.getElementById("banners");
+  dom.loading = document.getElementById("loading");
+  dom.dash = document.getElementById("dash");
+  dom.kpis = document.getElementById("kpis");
+  dom.navTabs = document.getElementById("nav-tabs");
+  dom.pools = document.getElementById("pools");
+  dom.jobsSub = document.getElementById("jobs-sub");
+  dom.jobFilters = document.getElementById("job-filters");
+  dom.jobSearch = document.getElementById("job-search");
+  dom.jobSearchClear = document.getElementById("job-search-clear");
+  dom.jobList = document.getElementById("job-list");
+  dom.models = document.getElementById("models");
+  dom.routing = document.getElementById("routing");
+  dom.worktrees = document.getElementById("worktrees");
+  dom.profile = document.getElementById("profile");
+  dom.inspector = document.getElementById("inspector");
+  dom.toast = document.getElementById("toast");
+
+  bindEvents();
+}
+
+function ensureSelection() {
+  const jobs = arr(state.snapshot?.jobs);
+  if (jobs.length === 0) {
+    state.selectedJobId = null;
+    state.narrowInspect = false;
+    return;
+  }
+  const exists = state.selectedJobId && jobs.some((j) => j.jobId === state.selectedJobId);
+  if (!exists) {
+    // Prefer first running job, otherwise most recent job (for wide master-detail view)
+    const firstRun = jobs.find((j) => isRunningStatus(j.status));
+    state.selectedJobId = (firstRun || jobs[0]).jobId;
+  }
+}
+
+function render() {
+  const now = Date.now();
+  dom.app.dataset.tab = state.narrowTab;
+  dom.app.classList.toggle("is-narrow-inspect", Boolean(state.narrowInspect && state.selectedJobId));
+
+  patch(dom.topbar, renderTopbar(state));
+  patch(dom.banners, renderBanners(state, now));
+
+  if (!state.snapshot) {
+    dom.loading.style.display = "flex";
+    dom.dash.style.display = "none";
+    return;
+  }
+
+  dom.loading.style.display = "none";
+  dom.dash.style.display = "flex";
+
+  ensureSelection();
+
+  patch(dom.kpis, renderKpis(state.snapshot));
+  patch(dom.navTabs, renderNavTabs(state));
+  patch(dom.pools, renderPools(state.snapshot));
+  patch(dom.jobFilters, renderJobFilters(state));
+
+  const filtered = filterJobs(state.snapshot.jobs, { filter: state.jobFilter, query: state.jobQuery });
+  const totalJobs = arr(state.snapshot.jobs).length;
+  dom.jobsSub.textContent = filtered.length === totalJobs ? `${totalJobs} total` : `${filtered.length} of ${totalJobs}`;
+  dom.jobSearchClear.style.display = state.jobQuery ? "inline-flex" : "none";
+
+  patch(dom.jobList, renderJobList(state, now), { preserveScroll: true });
+  patch(dom.models, renderModelTelemetry(state.snapshot));
+  patch(dom.routing, renderRoutingMatrix(state.snapshot));
+  patch(dom.worktrees, renderWorktrees(state.snapshot));
+  patch(dom.profile, renderProfile(state.snapshot));
+
+  // Preserve inspector body scroll across refreshes
+  const inspBody = dom.inspector.querySelector(".insp-body");
+  const prevInspScroll = inspBody ? inspBody.scrollTop : 0;
+  patch(dom.inspector, renderInspector(state, now));
+  const nextInspBody = dom.inspector.querySelector(".insp-body");
+  if (nextInspBody && prevInspScroll) nextInspBody.scrollTop = prevInspScroll;
+}
+
+/** 1-second smooth client-side ticker — updates durations & cooldown countdowns in place. */
+function tickInPlace() {
+  if (!state.snapshot) return;
+  const now = Date.now();
+
+  // Header "updated Xs ago"
+  const updEl = dom.topbar?.querySelector("[data-tick-updated]");
+  if (updEl && state.receivedAt) {
+    updEl.textContent = fmtAgo(state.receivedAt, now);
+  }
+
+  // Running job elapsed durations
+  const jobs = arr(state.snapshot.jobs);
+  if (jobs.length) {
+    const byId = new Map();
+    for (const j of jobs) {
+      if (isRunningStatus(j.status)) byId.set(j.jobId, j);
+    }
+    if (byId.size > 0) {
+      document.querySelectorAll("[data-tick-job]").forEach((el) => {
+        const j = byId.get(el.getAttribute("data-tick-job"));
+        if (j) el.textContent = fmtDuration(liveElapsed(j, now, state.receivedAt));
+      });
+    }
+  }
+
+  // Cooldown countdowns
+  const cds = arr(state.snapshot.cooldowns);
+  if (cds.length) {
+    document.querySelectorAll("[data-tick-cd]").forEach((el) => {
+      const idx = Number(el.getAttribute("data-tick-cd"));
+      const cd = cds[idx];
+      if (cd) el.textContent = fmtDuration(liveCooldownMs(cd, now, state.receivedAt));
+    });
+  }
+}
+
+function receiveSnapshot(snap) {
+  if (!snap || typeof snap !== "object") return;
+  state.snapshot = snap;
+  state.receivedAt = Date.now();
+  state.pollError = null;
+  // Clear cancellingIds for jobs that have reached terminal state
+  const jobs = arr(snap.jobs);
+  for (const id of [...state.cancellingIds]) {
+    const j = jobs.find((x) => x.jobId === id);
+    if (!j || !isRunningStatus(j.status)) state.cancellingIds.delete(id);
+  }
+  render();
+}
+
+async function pollSnapshot({ manual = false } = {}) {
+  if (!bridge || !state.canCallTools) return;
+  if (state.polling) return;
+  state.polling = true;
+  if (manual) patch(dom.topbar, renderTopbar(state));
+  try {
+    const snap = await bridge.snapshot();
+    receiveSnapshot(snap);
+  } catch (err) {
+    state.pollError = err?.message || String(err);
+    render();
+  } finally {
+    state.polling = false;
+    patch(dom.topbar, renderTopbar(state));
+  }
+}
+
+function startTimers() {
+  clearInterval(pollTimer);
+  clearInterval(tickTimer);
+  pollTimer = setInterval(() => {
+    if (!state.paused) pollSnapshot();
+  }, POLL_MS);
+  tickTimer = setInterval(tickInPlace, TICK_MS);
+}
+
+function clearCancelConfirm() {
+  clearTimeout(confirmTimer);
+  if (state.confirmCancelId) {
+    state.confirmCancelId = null;
+    render();
+  }
+}
+
+async function handleCancelClick(jobId) {
+  if (!jobId || !bridge) return;
+  if (state.confirmCancelId !== jobId) {
+    state.confirmCancelId = jobId;
+    clearTimeout(confirmTimer);
+    confirmTimer = setTimeout(clearCancelConfirm, CONFIRM_RESET_MS);
+    render();
+    return;
+  }
+
+  // Confirmed!
+  clearTimeout(confirmTimer);
+  state.confirmCancelId = null;
+  state.cancellingIds.add(jobId);
+  render();
+
+  try {
+    await bridge.callTool("job_cancel", { jobId });
+    showToast(`Cancel requested for ${jobId.slice(0, 10)}`);
+    await pollSnapshot({ manual: true });
+  } catch (err) {
+    state.cancellingIds.delete(jobId);
+    showToast(`Cancel failed: ${err?.message || err}`);
+    render();
+  }
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      showToast("Copied to clipboard");
+      return;
+    }
+  } catch {
+    /* fallback below */
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.cssText = "position:fixed;opacity:0;pointer-events:none";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+    showToast("Copied to clipboard");
+  } catch {
+    showToast("Copy unavailable in this frame");
+  }
+}
+
+async function handleOpenFile(filePath) {
+  if (!filePath || !bridge) return;
+  const ok = await bridge.openFile(fileUri(filePath));
+  if (ok) {
+    showToast("Opened file in side pane");
+  } else {
+    showToast("Side pane unavailable here — path copied");
+    copyText(filePath);
+  }
+}
+
+async function handleSendToChat() {
+  if (!bridge || !state.canMessage) return;
+  const md = buildMarkdownSummary(state.snapshot, Date.now(), state.receivedAt);
+  try {
+    await bridge.sendMessage(md);
+    showToast("Snapshot sent to conversation");
+  } catch (err) {
+    showToast(`Send failed: ${err?.message || err}`);
+  }
+}
+
+function bindEvents() {
+  // Search input — never replaced on re-render
+  dom.jobSearch.addEventListener("input", (e) => {
+    state.jobQuery = e.target.value;
+    render();
+  });
+
+  // Global delegated click handler
+  dom.app.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-act]");
+    if (!btn) {
+      if (state.confirmCancelId) clearCancelConfirm();
+      return;
+    }
+
+    const act = btn.getAttribute("data-act");
+
+    // Cancel button stops row selection
+    if (act === "cancel-job") {
+      e.stopPropagation();
+      handleCancelClick(btn.getAttribute("data-job"));
+      return;
+    }
+
+    if (state.confirmCancelId && act !== "cancel-job") {
+      clearCancelConfirm();
+    }
+
+    switch (act) {
+      case "toggle-pause":
+        state.paused = !state.paused;
+        showToast(state.paused ? "Auto-refresh paused" : "Auto-refresh resumed");
+        render();
+        if (!state.paused) pollSnapshot({ manual: true });
+        break;
+      case "refresh":
+        pollSnapshot({ manual: true });
+        break;
+      case "dismiss-error":
+        state.pollError = null;
+        render();
+        break;
+      case "send-chat":
+        handleSendToChat();
+        break;
+      case "nav-tab":
+        state.narrowTab = btn.getAttribute("data-tab") || "jobs";
+        state.narrowInspect = false;
+        render();
+        break;
+      case "job-filter":
+        state.jobFilter = btn.getAttribute("data-filter") || "all";
+        render();
+        break;
+      case "clear-search":
+        state.jobQuery = "";
+        dom.jobSearch.value = "";
+        dom.jobSearch.focus();
+        render();
+        break;
+      case "select-job": {
+        const jobId = btn.getAttribute("data-job");
+        if (jobId) {
+          state.selectedJobId = jobId;
+          state.narrowInspect = true;
+          render();
+        }
+        break;
+      }
+      case "close-inspector":
+        state.narrowInspect = false;
+        render();
+        break;
+      case "insp-tab":
+        state.inspectorTab = btn.getAttribute("data-tab") || "overview";
+        render();
+        break;
+      case "copy":
+        e.stopPropagation();
+        copyText(btn.getAttribute("data-copy") || "");
+        break;
+      case "open-file":
+        e.stopPropagation();
+        handleOpenFile(btn.getAttribute("data-path") || "");
+        break;
+    }
+  });
+}
+
+async function boot() {
+  mountShell();
+  render();
+
+  const handlers = {
+    onInput: () => {
+      // Initial tool call started — loading shell is already visible.
+    },
+    onSnapshot: (snap) => {
+      if (snap) receiveSnapshot(snap);
+    },
+    onCancelled: (reason) => {
+      if (reason) showToast(`Tool cancelled: ${reason}`);
+    },
+    onContext: () => {
+      // Theme / host CSS vars already applied by bridge.
+    },
+  };
+
+  try {
+    // Preview harness hook (only present when loaded via ui-src/monitor/preview.html)
+    if (typeof window.__TRIHELM_MOCK_BRIDGE__ === "function") {
+      bridge = await window.__TRIHELM_MOCK_BRIDGE__(handlers);
+    } else {
+      bridge = await createBridge(handlers);
+    }
+    state.connected = true;
+    state.canCallTools = bridge.canCallTools();
+    state.canMessage = bridge.canMessage();
+    render();
+    startTimers();
+
+    // If initial toolresult hasn't arrived within 400ms (e.g. direct entrypoint launch),
+    // fetch snapshot eagerly so the frame never stays blank.
+    setTimeout(() => {
+      if (!state.snapshot && !state.polling && state.canCallTools) {
+        pollSnapshot();
+      }
+    }, 400);
+  } catch (err) {
+    state.pollError = `Bridge init failed: ${err?.message || err}`;
+    render();
+  }
+}
+
+boot();
