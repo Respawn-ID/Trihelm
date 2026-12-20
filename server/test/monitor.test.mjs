@@ -213,15 +213,23 @@ test("MCP Apps: resources capability, monitor HTML fallback/override, tool metad
     assert.ok(snapshot && typeof snapshot === "object");
     assertSnapshotShape(snapshot);
 
-    // trihelm_monitor_snapshot returns the same structuredContent with JSON text.
+    // trihelm_monitor_snapshot returns a concise one-line content summary (no
+    // duplicated JSON blob) alongside structuredContent for the MCP App.
     const snapshotRes = await call("tools/call", {
       name: "trihelm_monitor_snapshot",
       arguments: { jobLimit: 10 },
     });
     assert.notEqual(snapshotRes.result.isError, true);
-    const fromText = JSON.parse(snapshotRes.result.content[0].text);
-    assert.deepEqual(fromText, snapshotRes.result.structuredContent);
+    assert.match(
+      snapshotRes.result.content[0].text,
+      /^Trihelm monitor snapshot \(\d+ jobs, \d+ running\)$/
+    );
+    assert.equal(snapshotRes.result.content[0].text.includes('"summary"'), false);
     assertSnapshotShape(snapshotRes.result.structuredContent);
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(snapshotRes.result.structuredContent), "utf8") <=
+        256 * 1024
+    );
   } finally {
     await server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -324,6 +332,19 @@ test("MCP Apps: TRIHELM_MONITOR_HTML override, live job snapshot, and worktree m
     assert.equal(wt.latestCheckpointId, checkpoint.checkpointId);
     assert.equal(wt.dirtyFiles, 1);
     assert.equal(wt.conflictStatus, "dirty");
+    assert.equal(wt.probeStatus, "ok");
+    assert.equal(snapshot.worktreesProbeStatus, "ok");
+
+    // A second snapshot within the TTL is served from the async cache and
+    // stays fast (no synchronous git worktree/status subprocesses per poll).
+    const cachedStartedAt = Date.now();
+    const cachedRes = await call("tools/call", {
+      name: "trihelm_monitor_snapshot",
+      arguments: { repoCwd: repoDir, jobLimit: 10 },
+    });
+    assert.ok(Date.now() - cachedStartedAt < 1500, "cached monitor snapshot should be fast");
+    assert.equal(cachedRes.result.structuredContent.worktreesProbeStatus, "ok");
+    assert.equal(cachedRes.result.structuredContent.worktrees.length, 1);
 
     const monitorToolRes = await call("tools/call", {
       name: "trihelm_monitor",
@@ -335,5 +356,102 @@ test("MCP Apps: TRIHELM_MONITOR_HTML override, live job snapshot, and worktree m
   } finally {
     await server.close();
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP Apps: monitor snapshot compacts job fields and enforces the 256 KiB byte budget", async () => {
+  const tmpDir = makeTempDir("trihelm-monitor-budget-");
+  const jobsDir = path.join(tmpDir, "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const now = Date.now();
+  for (let i = 0; i < 60; i += 1) {
+    const id = `job-synth-${String(i).padStart(3, "0")}`;
+    const ts = new Date(now - (60 - i) * 1000).toISOString();
+    const job = {
+      jobId: id,
+      tool: "codex_run",
+      status: "completed",
+      startedAt: ts,
+      updatedAt: ts,
+      finishedAt: ts,
+      meta: { cwd: tmpDir, model: "m" },
+      result: {
+        response: "R".repeat(2000),
+        verdict: { verdict: "ACCEPTED", summary: "ok" },
+        hookBlocks: Array.from({ length: 25 }, (_, j) => ({
+          toolName: "Write",
+          paths: Array.from(
+            { length: 6 },
+            (_, k) => `deep/path/${i}/${j}/file-${k}-${"x".repeat(200)}.txt`
+          ),
+          reason: "X".repeat(500),
+          matchedRule: "src/",
+          ts,
+        })),
+        scopeAudit: {
+          enforced: true,
+          changedFiles: Array.from(
+            { length: 80 },
+            (_, j) => `src/${i}/changed-${j}-${"y".repeat(300)}.js`
+          ),
+          violations: Array.from({ length: 40 }, (_, j) => ({
+            path: `bad/${i}/${j}-${"z".repeat(300)}.js`,
+            reason: "forbidden_path",
+            matchedRule: "**/secret/**",
+          })),
+          diffStat: { totalAdded: 10, totalDeleted: 2, files: [] },
+        },
+        errorInfo: {
+          errorKind: "backend_error",
+          reason: "some_reason",
+          cap: 5,
+          hint: "H".repeat(1000),
+          extra: "should be stripped",
+        },
+      },
+    };
+    fs.writeFileSync(path.join(jobsDir, `${id}.json`), JSON.stringify(job), "utf8");
+  }
+
+  const server = startMcpServer(monitorEnv(tmpDir));
+  const call = server.call;
+  try {
+    await call("initialize", { protocolVersion: "2025-03-26" });
+    const res = await call("tools/call", {
+      name: "trihelm_monitor_snapshot",
+      arguments: { jobLimit: 500 },
+    });
+    assert.notEqual(res.result.isError, true, res.result.content?.[0]?.text);
+    const snapshot = res.result.structuredContent;
+    assert.ok(snapshot.jobs.length >= 1);
+    assert.ok(snapshot.jobs.length <= 60, "jobLimit must clamp to 60");
+    assert.equal(snapshot.truncated, true, "oversized snapshot must be marked truncated");
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(snapshot), "utf8") <= 256 * 1024,
+      "serialized snapshot must stay within the 256 KiB budget"
+    );
+
+    for (const job of snapshot.jobs) {
+      assert.ok(
+        job.verdict === "ACCEPTED" || job.verdict === "REJECTED" || job.verdict === null,
+        "verdict must be a string or null"
+      );
+      assert.ok(job.hookBlocks.length <= 10);
+      for (const block of job.hookBlocks) {
+        assert.ok(!block.reason || block.reason.length <= 160);
+        assert.ok(!block.paths || block.paths.length <= 3);
+      }
+      assert.ok(job.scopeAudit.changedFiles.length <= 30);
+      assert.ok(job.scopeAudit.violations.length <= 10);
+      assert.ok(job.errorInfo);
+      assert.deepEqual(
+        Object.keys(job.errorInfo).sort(),
+        ["cap", "errorKind", "hint", "reason"]
+      );
+      assert.ok(job.errorInfo.hint.length <= 200);
+    }
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

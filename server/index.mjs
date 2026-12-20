@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -337,18 +337,71 @@ function validateCheckpointControlArgs(args, toolLabel = "tool") {
   );
 }
 
+function isGitRepositoryPath(cwd) {
+  if (!cwd || typeof cwd !== "string") return false;
+  try {
+    if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return false;
+    const res = spawnSync("git", ["-C", cwd, "rev-parse", "--is-inside-work-tree"], {
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return !res.error && res.status === 0 && String(res.stdout || "").trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Best-effort pre-turn checkpoint. Uses the non-polluting worktree checkpoint
- * store (refs/trihelm/checkpoints/...). Returns the checkpointId or null when
- * the cwd is not an eligible linked worktree/repo.
+ * Attempts a pre-turn checkpoint and distinguishes a non-Git directory
+ * (`eligible: false`) from a Git repo/worktree where checkpoint creation
+ * failed (`eligible: true, error`).
  */
-function createWorktreeCheckpointBestEffort(cwd, label) {
+function createWorktreeCheckpointDetailed(cwd, label) {
   try {
     const cp = worktreeCheckpoint({ worktreePath: cwd, label });
-    return cp && typeof cp.checkpointId === "string" ? cp.checkpointId : null;
-  } catch {
-    return null;
+    if (cp && typeof cp.checkpointId === "string") {
+      return { eligible: true, checkpointId: cp.checkpointId, error: null };
+    }
+    const eligible = isGitRepositoryPath(cwd);
+    return {
+      eligible,
+      checkpointId: null,
+      error: eligible ? "worktreeCheckpoint returned no checkpointId" : null,
+    };
+  } catch (err) {
+    const message = err?.stderr?.toString()?.trim() || err?.message || String(err);
+    const eligible = isGitRepositoryPath(cwd);
+    return {
+      eligible,
+      checkpointId: null,
+      error: eligible ? message : null,
+      reason: message,
+    };
   }
+}
+
+function createPreTurnCheckpoint(
+  cwd,
+  label,
+  { rollbackOnScopeViolation = false, toolLabel = "tool" } = {}
+) {
+  const res = createWorktreeCheckpointDetailed(cwd, label);
+  if (res.checkpointId) {
+    return { checkpointId: res.checkpointId, checkpointError: null };
+  }
+  if (res.eligible && rollbackOnScopeViolation) {
+    const err = new Error(
+      `Pre-turn checkpoint creation failed in git repository ${cwd} for ${toolLabel}: ${res.error}. Refusing to proceed with rollbackOnScopeViolation enabled because writes would be unprotected.`
+    );
+    err.checkpointError = res.error;
+    err.code = "CHECKPOINT_CREATE_FAILED";
+    throw err;
+  }
+  return {
+    checkpointId: null,
+    checkpointError: res.eligible ? res.error : null,
+  };
 }
 
 function scopeAuditHasViolations(scopeAudit) {
@@ -511,9 +564,16 @@ async function runCodex(args, { signal, onProgress, isAsync = false, deadlineAt 
   const autoCheckpointRequested =
     args.autoCheckpoint === true || args.rollbackOnScopeViolation === true;
   const rollbackOnScopeViolation = args.rollbackOnScopeViolation === true;
-  const preTurnCheckpointId = autoCheckpointRequested
-    ? createWorktreeCheckpointBestEffort(cwd, "codex_run pre-turn")
-    : null;
+  let preTurnCheckpointId = null;
+  let checkpointError = null;
+  if (autoCheckpointRequested) {
+    const cp = createPreTurnCheckpoint(cwd, "codex_run pre-turn", {
+      rollbackOnScopeViolation,
+      toolLabel: "codex_run",
+    });
+    preTurnCheckpointId = cp.checkpointId;
+    checkpointError = cp.checkpointError;
+  }
 
   const threadOptions = {
     workingDirectory: cwd,
@@ -730,6 +790,7 @@ async function runCodex(args, { signal, onProgress, isAsync = false, deadlineAt 
     }
     payload.checkpointId = preTurnCheckpointId;
     payload.rolledBack = false;
+    if (checkpointError) payload.checkpointError = checkpointError;
     const rollbackInfo = maybeRollbackAfterScopeViolation({
       cwd,
       checkpointId: preTurnCheckpointId,
@@ -760,6 +821,9 @@ async function runCodex(args, { signal, onProgress, isAsync = false, deadlineAt 
     }
     if (preTurnCheckpointId && outErr && typeof outErr === "object") {
       outErr.checkpointId = preTurnCheckpointId;
+    }
+    if (checkpointError && outErr && typeof outErr === "object" && !outErr.checkpointError) {
+      outErr.checkpointError = checkpointError;
     }
     const rollbackInfo = maybeRollbackAfterScopeViolation({
       cwd,
@@ -1146,9 +1210,17 @@ async function runCcTurn(
     args.autoCheckpoint === true || args.rollbackOnScopeViolation === true;
   const rollbackOnScopeViolation = args.rollbackOnScopeViolation === true;
   let preTurnCheckpointId = null;
+  let checkpointError = null;
+  let checkpointAttempted = false;
   const ensurePreTurnCheckpoint = () => {
-    if (preTurnCheckpointId || !autoCheckpointRequested) return;
-    preTurnCheckpointId = createWorktreeCheckpointBestEffort(cwd, "cc_run pre-turn");
+    if (preTurnCheckpointId || !autoCheckpointRequested || checkpointAttempted) return;
+    checkpointAttempted = true;
+    const cp = createPreTurnCheckpoint(cwd, "cc_run pre-turn", {
+      rollbackOnScopeViolation,
+      toolLabel: "cc_run",
+    });
+    preTurnCheckpointId = cp.checkpointId;
+    checkpointError = cp.checkpointError;
   };
   let beforeSnapshot = null;
   if (shouldAuditScope && !CC_POOL_SUPPORTS_PRE_EXECUTE_HOOK) {
@@ -1230,6 +1302,9 @@ async function runCcTurn(
     if (preTurnCheckpointId && err && typeof err === "object") {
       err.checkpointId = preTurnCheckpointId;
     }
+    if (checkpointError && err && typeof err === "object" && !err.checkpointError) {
+      err.checkpointError = checkpointError;
+    }
     const rollbackInfo = maybeRollbackAfterScopeViolation({
       cwd,
       checkpointId: preTurnCheckpointId,
@@ -1259,6 +1334,7 @@ async function runCcTurn(
     checkpointId: preTurnCheckpointId,
     rolledBack: false,
   };
+  if (checkpointError) payload.checkpointError = checkpointError;
   if (verdictPrep.active) {
     payload.verdictMode = true;
     const hasPlainStructured =
@@ -1377,6 +1453,8 @@ async function runPooledBackend({
     args.autoCheckpoint === true || args.rollbackOnScopeViolation === true;
   const rollbackOnScopeViolation = args.rollbackOnScopeViolation === true;
   let preTurnCheckpointId = null;
+  let checkpointError = null;
+  let checkpointAttempted = false;
   // Captured only AFTER pool admission (see `onBeforeExecute` below). A turn
   // that expires while queued never snapshots, so it can never report another
   // turn's edits as its own `scopeAudit`.
@@ -1416,11 +1494,14 @@ async function runPooledBackend({
         ? {
             onBeforeExecute: () => {
               if (shouldAuditScope) beforeSnapshot = captureGitSnapshot(cwd);
-              if (autoCheckpointRequested && !preTurnCheckpointId) {
-                preTurnCheckpointId = createWorktreeCheckpointBestEffort(
-                  cwd,
-                  `${backend}_run pre-turn`
-                );
+              if (autoCheckpointRequested && !preTurnCheckpointId && !checkpointAttempted) {
+                checkpointAttempted = true;
+                const cp = createPreTurnCheckpoint(cwd, `${backend}_run pre-turn`, {
+                  rollbackOnScopeViolation,
+                  toolLabel: `${backend}_run`,
+                });
+                preTurnCheckpointId = cp.checkpointId;
+                checkpointError = cp.checkpointError;
               }
             },
           }
@@ -1435,6 +1516,9 @@ async function runPooledBackend({
     }
     if (preTurnCheckpointId && err && typeof err === "object") {
       err.checkpointId = preTurnCheckpointId;
+    }
+    if (checkpointError && err && typeof err === "object" && !err.checkpointError) {
+      err.checkpointError = checkpointError;
     }
     const rollbackInfo = maybeRollbackAfterScopeViolation({
       cwd,
@@ -1503,6 +1587,7 @@ async function runPooledBackend({
   }
   payload.checkpointId = preTurnCheckpointId;
   payload.rolledBack = false;
+  if (checkpointError) payload.checkpointError = checkpointError;
   const rollbackInfo = maybeRollbackAfterScopeViolation({
     cwd,
     checkpointId: preTurnCheckpointId,
@@ -2800,6 +2885,115 @@ function shouldRunAsync(toolName, toolArgs) {
  * Compact a partial scope audit for error payloads: only surface it when the
  * failed turn actually changed files or violated the configured scope.
  */
+function truncateHard(str, max) {
+  if (typeof str !== "string") return "";
+  if (str.length <= max) return str;
+  if (max <= 3) return str.slice(0, max);
+  return `${str.slice(0, max - 3)}...`;
+}
+
+function compactErrorHookBlocks(blocks, limit = 10) {
+  if (!Array.isArray(blocks)) return [];
+  return blocks
+    .slice(0, limit)
+    .map((entry) => {
+      if (!entry || typeof entry !== "object") return null;
+      const out = {};
+      if (typeof entry.toolName === "string" && entry.toolName) {
+        out.toolName = truncateHard(entry.toolName, 80);
+      }
+      if (Array.isArray(entry.paths)) {
+        out.paths = entry.paths
+          .slice(0, 3)
+          .map((p) => truncateHard(String(p), 160));
+      }
+      if (typeof entry.reason === "string" && entry.reason) {
+        out.reason = truncateHard(entry.reason, 160);
+      }
+      if (typeof entry.matchedRule === "string" && entry.matchedRule) {
+        out.matchedRule = truncateHard(entry.matchedRule, 80);
+      }
+      if (typeof entry.ts === "string" && entry.ts) {
+        out.ts = truncateHard(entry.ts, 40);
+      }
+      return Object.keys(out).length > 0 ? out : null;
+    })
+    .filter(Boolean);
+}
+
+function compactErrorRollbackInfo(info) {
+  if (!info || typeof info !== "object") return null;
+  const out = {};
+  for (const key of [
+    "rolledBack",
+    "checkpointId",
+    "worktreePath",
+    "headSha",
+    "restoredTreeSha",
+    "stagedTreeSha",
+    "recoveryRef",
+    "concurrentMutationDetected",
+    "restoredFailedStep",
+  ]) {
+    if (info[key] !== undefined) {
+      out[key] = typeof info[key] === "string" ? truncate(info[key], 300) : info[key];
+    }
+  }
+  if (typeof info.error === "string" && info.error) {
+    out.error = truncate(info.error, 300);
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function attachErrorExecutionFields(errInfo, source) {
+  if (!errInfo || !source || typeof source !== "object") return errInfo;
+  const candidates = [source, source.errorInfo].filter(
+    (v) => v && typeof v === "object"
+  );
+  for (const src of candidates) {
+    if (typeof src.checkpointId === "string" && src.checkpointId && !errInfo.checkpointId) {
+      errInfo.checkpointId = truncate(src.checkpointId, 200);
+    }
+    if (typeof src.rolledBack === "boolean" && errInfo.rolledBack === undefined) {
+      errInfo.rolledBack = src.rolledBack;
+    }
+    if (src.rollbackInfo && typeof src.rollbackInfo === "object" && !errInfo.rollbackInfo) {
+      const compact = compactErrorRollbackInfo(src.rollbackInfo);
+      if (compact) errInfo.rollbackInfo = compact;
+    }
+    if (Array.isArray(src.hookBlocks) && !errInfo.hookBlocks) {
+      errInfo.hookBlocks = compactErrorHookBlocks(src.hookBlocks, 10);
+    }
+    if (
+      typeof src.checkpointError === "string" &&
+      src.checkpointError &&
+      !errInfo.checkpointError
+    ) {
+      errInfo.checkpointError = truncate(src.checkpointError, 300);
+    }
+  }
+  return errInfo;
+}
+
+function formatExecutionErrorExtras(errInfo) {
+  if (!errInfo || typeof errInfo !== "object") return "";
+  const lines = [];
+  if (errInfo.checkpointId) lines.push(`checkpointId: ${errInfo.checkpointId}`);
+  if (typeof errInfo.rolledBack === "boolean") {
+    lines.push(`rolledBack: ${errInfo.rolledBack}`);
+  }
+  if (errInfo.rollbackInfo) {
+    lines.push(`rollbackInfo: ${JSON.stringify(errInfo.rollbackInfo)}`);
+  }
+  if (Array.isArray(errInfo.hookBlocks) && errInfo.hookBlocks.length > 0) {
+    lines.push(`hookBlocks: ${JSON.stringify(errInfo.hookBlocks)}`);
+  }
+  if (errInfo.checkpointError) {
+    lines.push(`checkpointError: ${errInfo.checkpointError}`);
+  }
+  return lines.length > 0 ? `\n\n${lines.join("\n")}` : "";
+}
+
 function summarizeScopeAudit(scopeAudit) {
   if (!scopeAudit || typeof scopeAudit !== "object") return null;
   const changedFiles = Array.isArray(scopeAudit.changedFiles) ? scopeAudit.changedFiles : [];
@@ -2881,12 +3075,26 @@ async function dispatchBackendTool({
     ) {
       outErr = admissionReason;
       if (priorScopeAudit && !outErr.scopeAudit) outErr.scopeAudit = priorScopeAudit;
+      if (err && typeof err === "object") {
+        for (const key of [
+          "checkpointId",
+          "rolledBack",
+          "rollbackInfo",
+          "hookBlocks",
+          "checkpointError",
+        ]) {
+          if (err[key] !== undefined && outErr[key] === undefined) {
+            outErr[key] = err[key];
+          }
+        }
+      }
     }
     const errInfo = classifyBackendError(outErr, toolName);
     const scopeAudit = summarizeScopeAudit(
       outErr && typeof outErr === "object" ? outErr.scopeAudit : null
     );
     if (scopeAudit) errInfo.scopeAudit = scopeAudit;
+    attachErrorExecutionFields(errInfo, outErr);
     const rec = telemetry.recordCall({
       tool: toolName,
       args: effectiveTelemetryArgs,
@@ -3641,7 +3849,7 @@ const TOOLS = [
       type: "object",
       properties: {
         repoCwd: { type: "string", description: "Optional absolute path inside a git repository to scope worktree stats." },
-        jobLimit: { type: "number", description: "Maximum recent jobs to include (1 to 200, default 40)." },
+        jobLimit: { type: "number", description: "Maximum recent jobs to include (1 to 60, default 40)." },
       },
       additionalProperties: false,
     },
@@ -3663,7 +3871,7 @@ const TOOLS = [
       type: "object",
       properties: {
         repoCwd: { type: "string", description: "Optional absolute path inside a git repository to scope worktree stats." },
-        jobLimit: { type: "number", description: "Maximum recent jobs to include (1 to 200, default 40)." },
+        jobLimit: { type: "number", description: "Maximum recent jobs to include (1 to 60, default 40)." },
       },
       additionalProperties: false,
     },
@@ -3751,6 +3959,12 @@ function writeMcpMessage(msg) {
 // 5b. MCP Apps live monitor snapshot + monitor resource loading
 // ---------------------------------------------------------------------------
 
+const MONITOR_MAX_JOB_LIMIT = 60;
+const MONITOR_DEFAULT_JOB_LIMIT = 40;
+const MONITOR_SNAPSHOT_MAX_BYTES = 256 * 1024;
+const MONITOR_WORKTREE_TTL_MS = 10_000;
+const MONITOR_REPO_ROOT_TTL_MS = 10_000;
+
 const MONITOR_DISK_JOB_CACHE = new Map();
 let cachedMonitorPoolProbes = null;
 let cachedMonitorPoolProbesPromise = null;
@@ -3836,20 +4050,86 @@ function compactMonitorScopeAudit(audit) {
   if (!audit || typeof audit !== "object") return null;
   const out = {
     enforced: audit.enforced === true,
-    changedFiles: Array.isArray(audit.changedFiles) ? audit.changedFiles.slice(0, 100) : [],
-    violations: Array.isArray(audit.violations) ? audit.violations.slice(0, 100) : [],
+    changedFiles: Array.isArray(audit.changedFiles)
+      ? audit.changedFiles.slice(0, 30).map((f) => truncate(String(f), 300))
+      : [],
+    violations: Array.isArray(audit.violations)
+      ? audit.violations
+          .slice(0, 10)
+          .map((v) => {
+            if (!v || typeof v !== "object") return null;
+            const item = {};
+            if (typeof v.path === "string") item.path = truncate(v.path, 300);
+            if (typeof v.reason === "string") item.reason = truncate(v.reason, 160);
+            if (typeof v.matchedRule === "string") {
+              item.matchedRule = truncate(v.matchedRule, 160);
+            }
+            return Object.keys(item).length > 0 ? item : null;
+          })
+          .filter(Boolean)
+      : [],
   };
-  if (Array.isArray(audit.allowedPaths)) out.allowedPaths = audit.allowedPaths.slice(0, 20);
-  if (Array.isArray(audit.forbiddenPaths)) out.forbiddenPaths = audit.forbiddenPaths.slice(0, 20);
+  if (Array.isArray(audit.allowedPaths)) {
+    out.allowedPaths = audit.allowedPaths.slice(0, 20).map((p) => truncate(String(p), 200));
+  }
+  if (Array.isArray(audit.forbiddenPaths)) {
+    out.forbiddenPaths = audit.forbiddenPaths.slice(0, 20).map((p) => truncate(String(p), 200));
+  }
   if (typeof audit.reason === "string" && audit.reason) out.reason = truncate(audit.reason, 200);
   if (audit.diffStat && typeof audit.diffStat === "object") {
     out.diffStat = {
       totalAdded: Number(audit.diffStat.totalAdded) || 0,
       totalDeleted: Number(audit.diffStat.totalDeleted) || 0,
-      files: Array.isArray(audit.diffStat.files) ? audit.diffStat.files.slice(0, 20) : [],
+      files: Array.isArray(audit.diffStat.files)
+        ? audit.diffStat.files.slice(0, 20).map((f) => {
+            if (!f || typeof f !== "object") return null;
+            const item = {};
+            if (typeof f.path === "string") item.path = truncate(f.path, 300);
+            if (f.added !== undefined) item.added = Number(f.added) || 0;
+            if (f.deleted !== undefined) item.deleted = Number(f.deleted) || 0;
+            return Object.keys(item).length > 0 ? item : null;
+          }).filter(Boolean)
+        : [],
     };
   }
   return out;
+}
+
+function compactMonitorErrorInfo(info) {
+  if (!info || typeof info !== "object") return null;
+  const out = {};
+  if (typeof info.errorKind === "string" && info.errorKind) {
+    out.errorKind = truncateHard(info.errorKind, 80);
+  }
+  if (typeof info.reason === "string" && info.reason) {
+    out.reason = truncateHard(info.reason, 120);
+  }
+  if (info.cap !== undefined && info.cap !== null) {
+    out.cap = typeof info.cap === "string" ? truncateHard(info.cap, 80) : info.cap;
+  }
+  if (typeof info.hint === "string" && info.hint) {
+    out.hint = truncateHard(info.hint, 200);
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function normalizeMonitorVerdict(value) {
+  const pick = (v) => {
+    if (typeof v !== "string") return null;
+    const up = v.trim().toUpperCase();
+    return up === "ACCEPTED" || up === "REJECTED" ? up : null;
+  };
+  if (typeof value === "string") return pick(value);
+  if (value && typeof value === "object") {
+    return (
+      pick(value.verdict) ||
+      pick(value.decision) ||
+      pick(value.result) ||
+      pick(value.status) ||
+      null
+    );
+  }
+  return null;
 }
 
 function compactMonitorProgress(progress) {
@@ -3878,9 +4158,54 @@ function compactMonitorProgress(progress) {
     out[key] = typeof value === "string" ? truncate(value, 240) : value;
   }
   if (Array.isArray(progress.hookBlocks)) {
-    out.hookBlocks = progress.hookBlocks.slice(0, 20);
+    out.hookBlocks = compactErrorHookBlocks(progress.hookBlocks, 10);
   }
   return Object.keys(out).length > 0 ? out : null;
+}
+
+function enforceMonitorSnapshotByteBudget(
+  snapshot,
+  maxBytes = MONITOR_SNAPSHOT_MAX_BYTES
+) {
+  let size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+  if (size <= maxBytes) return snapshot;
+  snapshot.truncated = true;
+  const jobs = Array.isArray(snapshot.jobs) ? snapshot.jobs : [];
+  // 1) Trim responsePreview from oldest terminal jobs first (jobs are newest-first).
+  for (let i = jobs.length - 1; i >= 0 && size > maxBytes; i -= 1) {
+    const job = jobs[i];
+    if (!job || !job.responsePreview) continue;
+    if (job.status === "running" || job.status === "cancelling") continue;
+    job.responsePreview = "";
+    size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+  }
+  // 2) Drop oldest terminal jobs while preserving active jobs.
+  while (size > maxBytes) {
+    let dropIdx = -1;
+    for (let i = jobs.length - 1; i >= 0; i -= 1) {
+      const status = jobs[i]?.status;
+      if (status === "running" || status === "cancelling") continue;
+      dropIdx = i;
+      break;
+    }
+    if (dropIdx === -1) break;
+    jobs.splice(dropIdx, 1);
+    snapshot.truncatedJobs = (Number(snapshot.truncatedJobs) || 0) + 1;
+    size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+  }
+  // 3) Last resort trims for very large telemetry/routing/worktree sections.
+  if (size > maxBytes && Array.isArray(snapshot.routingStats) && snapshot.routingStats.length > 10) {
+    snapshot.routingStats = snapshot.routingStats.slice(0, 10);
+    size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+  }
+  if (size > maxBytes && Array.isArray(snapshot.todayByModel) && snapshot.todayByModel.length > 10) {
+    snapshot.todayByModel = snapshot.todayByModel.slice(0, 10);
+    size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+  }
+  if (size > maxBytes && Array.isArray(snapshot.worktrees) && snapshot.worktrees.length > 20) {
+    snapshot.worktrees = snapshot.worktrees.slice(0, 20);
+  }
+  return snapshot;
 }
 
 function normalizeMonitorJob(raw, now = Date.now()) {
@@ -3938,15 +4263,15 @@ function normalizeMonitorJob(raw, now = Date.now()) {
     workerId: result?.workerId || progress?.workerId || null,
     progress: compactMonitorProgress(progress),
     usage: compactMonitorUsage(result?.usage),
-    verdict: result?.parsedVerdict ?? result?.verdict ?? null,
+    verdict: normalizeMonitorVerdict(result?.parsedVerdict ?? result?.verdict ?? null),
     scopeAudit: compactMonitorScopeAudit(raw.scopeAudit || result?.scopeAudit),
-    hookBlocks: hookBlocks.slice(0, 50),
+    hookBlocks: compactErrorHookBlocks(hookBlocks, 10),
     checkpointId: result?.checkpointId || progress?.checkpointId || null,
     rolledBack: result?.rolledBack === true || progress?.rolledBack === true,
     outputFile: result?.outputFile || null,
     responsePreview: responseText ? responseText.slice(0, 800) : "",
     error: errorText ? truncate(errorText, 500) : null,
-    errorInfo: raw.errorInfo || result?.errorInfo || null,
+    errorInfo: compactMonitorErrorInfo(raw.errorInfo || result?.errorInfo || null),
   };
 }
 
@@ -4050,7 +4375,35 @@ function safePoolStats(pool) {
   }
 }
 
-function resolveMonitorRepoRoot(repoCwd, rawJobs = []) {
+function gitExecFileAsync(args, { cwd, timeoutMs = 1500, maxBuffer = 4 * 1024 * 1024 } = {}) {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        "git",
+        args,
+        { cwd, encoding: "utf8", timeout: timeoutMs, maxBuffer },
+        (error, stdout, stderr) => {
+          if (error) {
+            resolve({
+              ok: false,
+              error,
+              stdout: String(stdout || ""),
+              stderr: String(stderr || ""),
+            });
+            return;
+          }
+          resolve({ ok: true, error: null, stdout: String(stdout || ""), stderr: String(stderr || "") });
+        }
+      );
+    } catch (error) {
+      resolve({ ok: false, error, stdout: "", stderr: "" });
+    }
+  });
+}
+
+const monitorRepoRootCache = new Map();
+
+async function resolveMonitorRepoRoot(repoCwd, rawJobs = []) {
   const candidates = [];
   if (typeof repoCwd === "string" && repoCwd.trim()) candidates.push(path.resolve(repoCwd.trim()));
   const seen = new Set(candidates);
@@ -4069,61 +4422,98 @@ function resolveMonitorRepoRoot(repoCwd, rawJobs = []) {
     candidates.push(resolved);
     if (candidates.length >= 5) break;
   }
+  const now = Date.now();
   for (const candidate of candidates) {
+    const cached = monitorRepoRootCache.get(candidate);
+    if (cached && now - cached.fetchedAt < MONITOR_REPO_ROOT_TTL_MS) {
+      if (fs.existsSync(cached.root)) return cached.root;
+    }
     try {
       if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) continue;
-      const res = spawnSync("git", ["-C", candidate, "rev-parse", "--show-toplevel"], {
-        encoding: "utf8",
-        timeout: 1200,
-        stdio: ["ignore", "pipe", "pipe"],
+      const res = await gitExecFileAsync(["-C", candidate, "rev-parse", "--show-toplevel"], {
+        timeoutMs: 1200,
         maxBuffer: 1024 * 1024,
       });
-      if (res.error || res.status !== 0) continue;
-      const top = String(res.stdout || "").trim();
+      if (!res.ok) continue;
+      const top = res.stdout.trim();
       if (!top) continue;
-      return fs.existsSync(top) ? fs.realpathSync(top) : top;
+      const root = fs.existsSync(top) ? fs.realpathSync(top) : top;
+      monitorRepoRootCache.set(candidate, { root, fetchedAt: Date.now() });
+      return root;
     } catch {}
   }
   return null;
 }
 
-function buildMonitorWorktrees(repoRoot) {
-  if (!repoRoot) return [];
+const monitorWorktreeCache = new Map();
+
+function readMonitorManifestEntries(repoRoot) {
   const worktreesRoot = path.join(path.dirname(repoRoot), ".codex-dsh-worktrees");
-  let entries = {};
   try {
     const manifestPath = path.join(worktreesRoot, ".manifest.json");
     if (fs.existsSync(manifestPath)) {
       const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-      if (parsed?.entries && typeof parsed.entries === "object") entries = parsed.entries;
+      if (parsed?.entries && typeof parsed.entries === "object") return parsed.entries;
     }
   } catch {}
+  return {};
+}
+
+function buildMonitorManifestWorktreeEntries(repoRoot, probeStatus = "stale") {
+  if (!repoRoot) return [];
+  const entries = readMonitorManifestEntries(repoRoot);
+  const out = [];
+  for (const [entryPath, entry] of Object.entries(entries)) {
+    try {
+      if (!fs.existsSync(entryPath)) continue;
+      const realPath = fs.realpathSync(entryPath);
+      if (realPath === repoRoot) continue;
+      if (!fs.statSync(realPath).isDirectory()) continue;
+      const checkpoints = Array.isArray(entry?.checkpoints) ? entry.checkpoints : [];
+      const latest = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
+      out.push({
+        path: realPath,
+        branch: entry?.branch || null,
+        dirtyFiles: null,
+        checkpointsCount: checkpoints.length,
+        latestCheckpointId: latest?.checkpointId || null,
+        conflictStatus: "unknown",
+        probeStatus,
+      });
+    } catch {}
+  }
+  out.sort((a, b) => a.path.localeCompare(b.path));
+  return out;
+}
+
+async function collectMonitorWorktrees(repoRoot) {
+  if (!repoRoot) return [];
+  const entries = readMonitorManifestEntries(repoRoot);
+  const listRes = await gitExecFileAsync(["-C", repoRoot, "worktree", "list", "--porcelain"], {
+    timeoutMs: 1500,
+    maxBuffer: 2 * 1024 * 1024,
+  });
+  if (!listRes.ok) {
+    throw new Error(
+      listRes.stderr.trim() || listRes.error?.message || "git worktree list failed"
+    );
+  }
   const listed = new Map();
-  try {
-    const res = spawnSync("git", ["-C", repoRoot, "worktree", "list", "--porcelain"], {
-      encoding: "utf8",
-      timeout: 1500,
-      stdio: ["ignore", "pipe", "pipe"],
-      maxBuffer: 2 * 1024 * 1024,
-    });
-    if (!res.error && res.status === 0) {
-      let cur = null;
-      for (const line of String(res.stdout || "").split(/\r?\n/)) {
-        if (line.startsWith("worktree ")) {
-          cur = { path: line.slice("worktree ".length).trim(), branch: null, bare: false };
-        } else if (cur && line.startsWith("branch ")) {
-          const branch = line.slice("branch ".length).trim();
-          cur.branch = branch.startsWith("refs/heads/") ? branch.slice("refs/heads/".length) : branch;
-        } else if (cur && line === "bare") {
-          cur.bare = true;
-        } else if (cur && line === "") {
-          if (cur.path && !listed.has(cur.path)) listed.set(cur.path, cur);
-          cur = null;
-        }
-      }
-      if (cur?.path && !listed.has(cur.path)) listed.set(cur.path, cur);
+  let cur = null;
+  for (const line of listRes.stdout.split(/\r?\n/)) {
+    if (line.startsWith("worktree ")) {
+      cur = { path: line.slice("worktree ".length).trim(), branch: null, bare: false };
+    } else if (cur && line.startsWith("branch ")) {
+      const branch = line.slice("branch ".length).trim();
+      cur.branch = branch.startsWith("refs/heads/") ? branch.slice("refs/heads/".length) : branch;
+    } else if (cur && line === "bare") {
+      cur.bare = true;
+    } else if (cur && line === "") {
+      if (cur.path && !listed.has(cur.path)) listed.set(cur.path, cur);
+      cur = null;
     }
-  } catch {}
+  }
+  if (cur?.path && !listed.has(cur.path)) listed.set(cur.path, cur);
   for (const entryPath of Object.keys(entries)) {
     if (!listed.has(entryPath)) {
       listed.set(entryPath, {
@@ -4133,7 +4523,7 @@ function buildMonitorWorktrees(repoRoot) {
       });
     }
   }
-  const out = [];
+  const targets = [];
   for (const info of listed.values()) {
     if (!info.path || info.bare) continue;
     let realPath = path.resolve(info.path);
@@ -4147,40 +4537,108 @@ function buildMonitorWorktrees(repoRoot) {
       continue;
     }
     const entry = entries[realPath] || entries[info.path] || null;
-    let dirtyFiles = 0;
-    try {
-      const st = spawnSync("git", ["-C", realPath, "status", "--porcelain=v1", "-uall"], {
-        encoding: "utf8",
-        timeout: 1500,
-        stdio: ["ignore", "pipe", "pipe"],
-        maxBuffer: 4 * 1024 * 1024,
-      });
-      if (!st.error && st.status === 0) {
-        const text = String(st.stdout || "").trim();
-        dirtyFiles = text ? text.split(/\r?\n/).filter(Boolean).length : 0;
-      }
-    } catch {}
-    const checkpoints = Array.isArray(entry?.checkpoints) ? entry.checkpoints : [];
-    const latest = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
-    out.push({
-      path: realPath,
-      branch: info.branch || entry?.branch || null,
-      dirtyFiles,
-      checkpointsCount: checkpoints.length,
-      latestCheckpointId: latest?.checkpointId || null,
-      conflictStatus: dirtyFiles > 0 ? "dirty" : "clean",
-    });
+    targets.push({ info, realPath, entry });
   }
-  out.sort((a, b) => a.path.localeCompare(b.path));
-  return out;
+  const results = await Promise.all(
+    targets.map(async ({ info, realPath, entry }) => {
+      let dirtyFiles = 0;
+      let probeStatus = "ok";
+      const st = await gitExecFileAsync(
+        ["-C", realPath, "status", "--porcelain=v1", "-uall"],
+        { timeoutMs: 1500, maxBuffer: 4 * 1024 * 1024 }
+      );
+      if (st.ok) {
+        const text = st.stdout.trim();
+        dirtyFiles = text ? text.split(/\r?\n/).filter(Boolean).length : 0;
+      } else {
+        probeStatus = "error";
+        dirtyFiles = null;
+      }
+      const checkpoints = Array.isArray(entry?.checkpoints) ? entry.checkpoints : [];
+      const latest = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
+      return {
+        path: realPath,
+        branch: info.branch || entry?.branch || null,
+        dirtyFiles,
+        checkpointsCount: checkpoints.length,
+        latestCheckpointId: latest?.checkpointId || null,
+        conflictStatus:
+          probeStatus === "ok" ? (dirtyFiles > 0 ? "dirty" : "clean") : "unknown",
+        probeStatus,
+      };
+    })
+  );
+  results.sort((a, b) => a.path.localeCompare(b.path));
+  return results;
 }
 
-async function buildMonitorSnapshot({ repoCwd, jobLimit = 40 } = {}) {
+/**
+ * TTL-cached, non-blocking worktree collector. Never runs synchronous git on a
+ * monitor poll: fresh cache entries are returned immediately, stale entries are
+ * served while a coalesced async refresh runs in the background, and first-call
+ * cache misses await the async refresh (with manifest fallback on error).
+ */
+async function getMonitorWorktrees(repoRoot) {
+  if (!repoRoot) return [];
+  const now = Date.now();
+  let state = monitorWorktreeCache.get(repoRoot);
+  if (!state) {
+    state = { entries: [], fetchedAt: 0, probeStatus: "stale", error: null, inFlight: null };
+    monitorWorktreeCache.set(repoRoot, state);
+  }
+  const fresh = state.probeStatus === "ok" && now - state.fetchedAt < MONITOR_WORKTREE_TTL_MS;
+  if (fresh) {
+    return state.entries.map((e) => ({ ...e, probeStatus: e.probeStatus || "ok" }));
+  }
+  if (!state.inFlight) {
+    const p = collectMonitorWorktrees(repoRoot)
+      .then((entries) => {
+        const cur = monitorWorktreeCache.get(repoRoot) || state;
+        cur.entries = entries;
+        cur.fetchedAt = Date.now();
+        cur.probeStatus = "ok";
+        cur.error = null;
+        cur.inFlight = null;
+        return cur.entries;
+      })
+      .catch((err) => {
+        const cur = monitorWorktreeCache.get(repoRoot) || state;
+        cur.error = err?.message || String(err);
+        cur.inFlight = null;
+        if (!cur.entries || cur.entries.length === 0) {
+          cur.entries = buildMonitorManifestWorktreeEntries(repoRoot, "error");
+        }
+        cur.probeStatus = "error";
+        return cur.entries;
+      });
+    state.inFlight = p;
+  }
+  if (state.fetchedAt === 0 && state.probeStatus !== "ok" && state.entries.length === 0) {
+    const entries = await state.inFlight;
+    const cur = monitorWorktreeCache.get(repoRoot) || state;
+    const status = cur.probeStatus === "ok" ? "ok" : "error";
+    return entries.map((e) => ({ ...e, probeStatus: e.probeStatus || status }));
+  }
+  const status = state.probeStatus === "error" ? "error" : "stale";
+  const entries =
+    state.entries.length > 0
+      ? state.entries
+      : buildMonitorManifestWorktreeEntries(repoRoot, status);
+  return entries.map((e) => ({
+    ...e,
+    probeStatus: e.probeStatus === "ok" ? status : e.probeStatus,
+  }));
+}
+
+async function buildMonitorSnapshot({ repoCwd, jobLimit = MONITOR_DEFAULT_JOB_LIMIT } = {}) {
   const now = Date.now();
   const numericLimit = Number(jobLimit);
   const limit = Math.min(
-    Math.max(Number.isFinite(numericLimit) ? Math.floor(numericLimit) : 40, 1),
-    200
+    Math.max(
+      Number.isFinite(numericLimit) ? Math.floor(numericLimit) : MONITOR_DEFAULT_JOB_LIMIT,
+      1
+    ),
+    MONITOR_MAX_JOB_LIMIT
   );
   const probes = await getMonitorPoolProbes();
   const telemetrySummary = telemetry.getSummary(now);
@@ -4377,8 +4835,16 @@ async function buildMonitorSnapshot({ repoCwd, jobLimit = 40 } = {}) {
     (a, b) => a.taskType.localeCompare(b.taskType) || a.pool.localeCompare(b.pool)
   );
 
-  const repoRoot = resolveMonitorRepoRoot(repoCwd, sortedRawJobs);
-  const worktrees = buildMonitorWorktrees(repoRoot);
+  const repoRoot = await resolveMonitorRepoRoot(repoCwd, sortedRawJobs);
+  const worktrees = await getMonitorWorktrees(repoRoot);
+  const worktreesProbeStatus =
+    !repoRoot && typeof repoCwd === "string" && repoCwd.trim()
+      ? "error"
+      : worktrees.some((w) => w.probeStatus === "error")
+        ? "error"
+        : worktrees.some((w) => w.probeStatus === "stale")
+          ? "stale"
+          : "ok";
 
   const availableBackends = ["cc", "dsh", "zcode", "codex"].filter(
     (backend) => probes[backend]?.available === true
@@ -4390,7 +4856,7 @@ async function buildMonitorSnapshot({ repoCwd, jobLimit = 40 } = {}) {
 
   const jobs = sortedRawJobs.slice(0, limit).map((job) => normalizeMonitorJob(job, now));
 
-  return {
+  const snapshot = {
     generatedAt: new Date(now).toISOString(),
     version: SERVER_VERSION,
     summary: {
@@ -4418,6 +4884,7 @@ async function buildMonitorSnapshot({ repoCwd, jobLimit = 40 } = {}) {
     todayByModel,
     routingStats,
     worktrees,
+    worktreesProbeStatus,
     profile: {
       primaryCodingPool: effectiveProfile.primaryCodingPool ?? null,
       availableBackends,
@@ -4431,6 +4898,7 @@ async function buildMonitorSnapshot({ repoCwd, jobLimit = 40 } = {}) {
       profilePath: runtimeProfile.profilePath || PROFILE_FILE,
     },
   };
+  return enforceMonitorSnapshotByteBudget(snapshot);
 }
 
 function loadMonitorHtml() {
@@ -4704,7 +5172,12 @@ async function handleMcpRequest(msg) {
         const snapshot = await buildMonitorSnapshot(toolArgs);
         payload = {
           __mcpRawResult: true,
-          content: [{ type: "text", text: JSON.stringify(snapshot) }],
+          content: [
+            {
+              type: "text",
+              text: `Trihelm monitor snapshot (${snapshot.jobs.length} jobs, ${snapshot.summary.runningJobs} running)`,
+            },
+          ],
           structuredContent: snapshot,
         };
       } else if (name === "dag_run") {
@@ -4749,7 +5222,9 @@ async function handleMcpRequest(msg) {
   } catch (err) {
     if (method === "tools/call") {
       const errInfo = classifyBackendError(err, params?.name || "");
+      attachErrorExecutionFields(errInfo, err);
       let text = formatMcpErrorText(errInfo);
+      text += formatExecutionErrorExtras(errInfo);
       if (errInfo.scopeAudit) {
         text += `\n\nscopeAudit: ${JSON.stringify(errInfo.scopeAudit, null, 2)}`;
       }
