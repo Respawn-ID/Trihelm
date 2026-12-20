@@ -25,10 +25,24 @@ const DEFAULT_JOBS_DIR =
     "jobs"
   );
 
+function quoteShellArg(value) {
+  const text = String(value);
+  if (process.platform === "win32") return `"${text.replace(/"/g, '\\"')}"`;
+  return `"${text.replace(/(["\\$`])/g, "\\$1")}"`;
+}
+
+function quoteShellArgIfNeeded(value) {
+  const text = String(value);
+  if (/^[A-Za-z0-9._@%+=:,/-]+$/.test(text)) return text;
+  return quoteShellArg(text);
+}
+
 function parseCliArgs(argv) {
   let mode = "all";
   let timeoutMs = 1_860_000; // 31 min safety ceiling (slightly above 30 min async default)
+  let timeoutMsExplicit = false;
   let jobsDir = DEFAULT_JOBS_DIR;
+  let jobsDirExplicit = false;
   const jobIds = [];
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -39,9 +53,11 @@ function parseCliArgs(argv) {
       mode = "all";
     } else if (a === "--timeout-ms" && argv[i + 1]) {
       timeoutMs = Math.max(500, Number(argv[i + 1]) || timeoutMs);
+      timeoutMsExplicit = true;
       i += 1;
     } else if (a === "--jobs-dir" && argv[i + 1]) {
       jobsDir = path.resolve(argv[i + 1]);
+      jobsDirExplicit = true;
       i += 1;
     } else if (a === "-h" || a === "--help") {
       process.stdout.write(
@@ -53,7 +69,7 @@ function parseCliArgs(argv) {
     }
   }
 
-  return { mode, timeoutMs, jobsDir, jobIds };
+  return { mode, timeoutMs, timeoutMsExplicit, jobsDir, jobsDirExplicit, jobIds };
 }
 
 /**
@@ -172,7 +188,8 @@ function summarizeRunningJob(data, now = Date.now()) {
   };
 }
 
-const { mode, timeoutMs, jobsDir, jobIds } = parseCliArgs(process.argv.slice(2));
+const { mode, timeoutMs, timeoutMsExplicit, jobsDir, jobsDirExplicit, jobIds } =
+  parseCliArgs(process.argv.slice(2));
 
 if (jobIds.length === 0) {
   process.stderr.write("Error: at least one <jobId> is required.\n");
@@ -258,7 +275,13 @@ function evaluate() {
     if (mode === "any" && pendingJobIds.length > 0) {
       const scriptPath = process.argv[1] ? path.resolve(process.argv[1]) : "wait-job.mjs";
       payload.pendingJobIds = pendingJobIds;
-      payload.nextWaitCommand = `node ${JSON.stringify(scriptPath)} --any ${pendingJobIds.join(" ")}`;
+      const waitParts = [`node ${quoteShellArg(scriptPath)}`];
+      if (jobsDirExplicit || path.resolve(jobsDir) !== path.resolve(DEFAULT_JOBS_DIR)) {
+        waitParts.push(`--jobs-dir ${quoteShellArg(jobsDir)}`);
+      }
+      if (timeoutMsExplicit) waitParts.push(`--timeout-ms ${timeoutMs}`);
+      waitParts.push("--any", ...pendingJobIds.map(quoteShellArgIfNeeded));
+      payload.nextWaitCommand = waitParts.join(" ");
       payload.hint =
         "Handle finished job(s) now; resume watching the still-running tracks with nextWaitCommand (or poll each pendingJobId via job_status).";
     }

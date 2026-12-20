@@ -59,19 +59,12 @@ const collectResultDetail = (resultEvent, stderrText) => {
   pushPart(stderrText);
   return parts.join(" | ");
 };
+// Only the CLI's explicit structured budget-cap subtype counts as a local
+// max-budget stop without a configured cap; free-text budget messages alone
+// must not be misclassified (they can be account-level quota errors).
 const isClaudeBudgetResult = (resultEvent) => {
   if (!resultEvent || typeof resultEvent !== "object") return false;
-  const subtype = str(resultEvent.subtype);
-  if (/error_max_budget_usd|max[_\s-]*budget[_\s-]*usd/i.test(subtype)) return true;
-  const isErrorResult = resultEvent.is_error === true || (Boolean(subtype) && subtype !== "success");
-  if (!isErrorResult) return false;
-  const pieces = [str(resultEvent.result), str(resultEvent.error)];
-  if (Array.isArray(resultEvent.errors)) {
-    for (const entry of resultEvent.errors) {
-      if (typeof entry === "string") pieces.push(entry);
-    }
-  }
-  return CLAUDE_BUDGET_MESSAGE_RE.test(pieces.join(" "));
+  return str(resultEvent.subtype).toLowerCase() === "error_max_budget_usd";
 };
 const abortError = (msg = "Claude Code turn aborted") =>
   Object.assign(new Error(msg), { name: "AbortError" });
@@ -492,6 +485,32 @@ export class ClaudeCodePool {
     const maxTurnsCap = normalizePositiveInteger(maxTurns);
     const maxToolErrorCap = normalizePositiveInteger(maxConsecutiveToolErrors);
     let tempDir = null, auditLogPath = null, child = null, deferCleanupToClose = false;
+    let childCleanedUp = false;
+    let slotReleased = false;
+    let clearCloseGrace = null;
+    // Single idempotent cleanup routine: deletes activeChildren tracking,
+    // removes the temp dir, and releases the worker slot exactly once.
+    const finalizeChildCleanup = ({ destroyStreams = false } = {}) => {
+      if (childCleanedUp) return;
+      childCleanedUp = true;
+      if (typeof clearCloseGrace === "function") {
+        try { clearCloseGrace(); } catch { /* ignore */ }
+        clearCloseGrace = null;
+      }
+      if (destroyStreams && child) {
+        try { child.stdout?.destroy?.(); } catch { /* ignore */ }
+        try { child.stderr?.destroy?.(); } catch { /* ignore */ }
+      }
+      if (child) this.activeChildren.delete(child);
+      if (tempDir) {
+        try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        tempDir = null;
+      }
+      if (!slotReleased) {
+        slotReleased = true;
+        this._releaseSlot();
+      }
+    };
     try {
       if (this.disposed) throw Object.assign(disposedError(), { preSpawn: true });
       if (signal?.aborted) throw Object.assign(abortError(), { preSpawn: true });
@@ -562,7 +581,6 @@ export class ClaudeCodePool {
           if (signal && state.abortListener && typeof signal.removeEventListener === "function") {
             signal.removeEventListener("abort", state.abortListener);
           }
-          if (child && !deferCleanupToClose) this.activeChildren.delete(child);
           fn();
         };
         const fail = (err, extra = {}) => {
@@ -586,6 +604,7 @@ export class ClaudeCodePool {
           const trimmedStderr = state.stderr.trim();
           const code = state.exit?.code;
           const exitSignal = state.exit?.signal;
+          const hasConfiguredBudgetCap = budgetCap !== null;
           const buildCapError = (reason, detail = "") => {
             const usage = extractClaudeUsage(turn.result);
             const capValue =
@@ -645,7 +664,10 @@ export class ClaudeCodePool {
           }
           if (turn.result?.is_error === true) {
             const detail = collectResultDetail(turn.result, trimmedStderr) || "unknown error";
-            if (CLAUDE_BUDGET_MESSAGE_RE.test(detail)) {
+            // Free-text budget-looking CLI errors are only local cap stops
+            // when an explicit maxBudgetUsd cap was configured on this turn;
+            // otherwise they may be account-level quota errors.
+            if (hasConfiguredBudgetCap && CLAUDE_BUDGET_MESSAGE_RE.test(detail)) {
               return fail(buildCapError("max_budget_usd_exceeded", detail), {
                 result: detail,
                 exitCode: code ?? null,
@@ -655,7 +677,10 @@ export class ClaudeCodePool {
           }
           if (code !== 0) {
             const detail = trimmedStderr || str(turn.result?.result) || str(turn.result?.error) || "";
-            if (CLAUDE_BUDGET_MESSAGE_RE.test(detail) || isClaudeBudgetResult(turn.result)) {
+            if (
+              isClaudeBudgetResult(turn.result) ||
+              (hasConfiguredBudgetCap && CLAUDE_BUDGET_MESSAGE_RE.test(detail))
+            ) {
               return fail(buildCapError("max_budget_usd_exceeded", detail), {
                 result: detail,
                 exitCode: code ?? null,
@@ -718,34 +743,77 @@ export class ClaudeCodePool {
           if (state.terminating) return;
           settle(() => reject(err));
         });
-        let deferredCleaned = false;
-        const finishDeferredCleanup = () => {
-          if (deferredCleaned) return;
-          deferredCleaned = true;
-          if (tempDir) { try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ } }
-          if (child && !deferCleanupToClose) this.activeChildren.delete(child);
-          this._releaseSlot();
+        let closeGraceTimer = null;
+        let childClosed = false;
+        clearCloseGrace = () => {
+          if (closeGraceTimer) {
+            clearTimeout(closeGraceTimer);
+            closeGraceTimer = null;
+          }
+        };
+        const startCloseGrace = () => {
+          if (closeGraceTimer || childClosed || childCleanedUp) return;
+          // If the OS process exited but a grandchild kept stdout/stderr open,
+          // "close" may never arrive. Destroy the streams and finalize after a
+          // short bounded grace so the slot, tracking, and temp dir never leak.
+          closeGraceTimer = setTimeout(() => {
+            closeGraceTimer = null;
+            if (child) {
+              try { child.stdout?.destroy?.(); } catch { /* ignore */ }
+              try { child.stderr?.destroy?.(); } catch { /* ignore */ }
+            }
+            if (!state.settled) {
+              if (!state.exit) state.exit = { code: null, signal: null };
+              finishTurn();
+            }
+            finalizeChildCleanup();
+          }, 1000);
         };
         child.on("close", (code, exitSignal) => {
+          childClosed = true;
+          if (closeGraceTimer) {
+            clearTimeout(closeGraceTimer);
+            closeGraceTimer = null;
+          }
+          this.activeChildren.delete(child);
           if (deferCleanupToClose) {
-            finishDeferredCleanup();
+            finalizeChildCleanup();
             return;
           }
-          if (state.settled) return;
+          if (state.settled) {
+            finalizeChildCleanup();
+            return;
+          }
           state.exit = { code, signal: exitSignal };
           finishTurn();
         });
         child.on("exit", (code, exitSignal) => {
+          // Stop tracking the OS process as soon as it exits, even when
+          // cleanup is deferred or stdio streams are still held open.
+          this.activeChildren.delete(child);
+          if (childClosed || childCleanedUp) return;
+          if (!state.exit) state.exit = { code, signal: exitSignal };
           if (deferCleanupToClose && !child.stdout && !child.stderr) {
-            finishDeferredCleanup();
+            finalizeChildCleanup();
             return;
           }
-          if (state.settled || state.exit) return;
+          if (state.settled) {
+            if (child.stdout || child.stderr) startCloseGrace();
+            return;
+          }
           // Only fall back to "exit" when the child has no stdio streams;
-          // otherwise wait for "close" so stdout/stderr are fully drained.
-          if (child.stdout || child.stderr) return;
-          state.exit = { code, signal: exitSignal };
-          state.exitFallback = setTimeout(() => finishTurn(), 50);
+          // otherwise wait for "close" so stdout/stderr are fully drained,
+          // bounded by the close grace so a grandchild cannot wedge cleanup.
+          if (!child.stdout && !child.stderr) {
+            if (!state.exitFallback) {
+              state.exitFallback = setTimeout(() => {
+                state.exitFallback = null;
+                if (!state.settled) finishTurn();
+              }, 50);
+            }
+            return;
+          }
+          startCloseGrace();
         });
         const triggerAbort = (flagSetter) => {
           if (state.settled || state.terminating) return;
@@ -766,6 +834,8 @@ export class ClaudeCodePool {
               try { child.kill("SIGKILL"); } catch { /* ignore */ }
             }
             finishTurn();
+            // Even if SIGKILL never produces exit/close, bound cleanup time.
+            startCloseGrace();
           }, this.killGraceMs + 500);
         };
         turn.signalCap = (reason) => {
@@ -785,11 +855,7 @@ export class ClaudeCodePool {
         }
       });
     } finally {
-      if (!deferCleanupToClose) {
-        if (tempDir) { try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* ignore */ } }
-        if (child) this.activeChildren.delete(child);
-        this._releaseSlot();
-      }
+      if (!deferCleanupToClose) finalizeChildCleanup();
     }
   }
   async closeSession(sessionId) {

@@ -9,8 +9,9 @@
  *    Reads the hook payload JSON from stdin. Exits 0 to allow the tool call,
  *    or exits 2 (Claude Code's official hard-block code) with a concise
  *    denial message on stderr so Claude can self-correct without ending the
- *    turn. Missing/unreadable policy or malformed stdin fails open (exit 0)
- *    so a transient temp-file issue can never wedge Claude.
+ *    turn. Missing/unreadable/malformed policy or payload JSON, or an
+ *    evaluation exception, fails closed (exit 2 + stderr diagnostic) so a
+ *    broken guard can never silently permit unscoped writes.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -590,27 +591,171 @@ function findInlineCode(commandName, args) {
   return null;
 }
 
-function extractBashWriteTargetsInternal(command, cwd, depth) {
-  if (typeof command !== "string" || !command.trim()) return [];
-  const tokens = tokenizeShell(command);
-
-  const segments = [];
+function splitShellUnits(tokens) {
+  const units = [];
   let current = [];
-  const flushSegment = () => {
+  const flush = () => {
     if (current.length > 0) {
-      segments.push(current);
+      units.push({ type: "segment", tokens: current });
       current = [];
     }
   };
   for (const token of tokens) {
-    if (token.type === "op") flushSegment();
-    else current.push(token);
+    if (token.type === "op") {
+      flush();
+      units.push({ type: "op", value: token.value });
+    } else {
+      current.push(token);
+    }
   }
-  flushSegment();
+  flush();
+  return units;
+}
 
-  const targets = [];
+function parseCdTarget(args) {
+  let endOfFlags = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!endOfFlags && arg === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && arg === "-") return { dynamic: true };
+    if (!endOfFlags && arg.startsWith("-") && arg.length > 1) continue;
+    return { target: arg };
+  }
+  return { target: null };
+}
 
-  for (const segment of segments) {
+function isDynamicDirectoryTarget(target) {
+  if (typeof target !== "string" || !target) return true;
+  if (target === "-") return true;
+  if (target.startsWith("~")) return true;
+  if (/[$`*?[\]{}]/.test(target)) return true;
+  return false;
+}
+
+function analyzeBashCommandInternal(command, baseCwd, startCwd, startUnresolved, depth) {
+  const result = {
+    targets: [],
+    readTargets: [],
+    unresolvedWrite: false,
+    unresolvedWritePath: null,
+    endCwd: startCwd,
+    endUnresolved: startUnresolved,
+  };
+  if (typeof command !== "string" || !command.trim()) return result;
+
+  const tokens = tokenizeShell(command);
+  const units = splitShellUnits(tokens);
+  const seenWrites = new Set();
+  const seenReads = new Set();
+
+  let effectiveCwd = startCwd;
+  let cwdUnresolved = startUnresolved;
+  const dirStack = [];
+  const subshellStack = [];
+
+  const normalizeTarget = (raw) => {
+    const value = typeof raw === "string" ? raw.trim() : "";
+    if (!value) return null;
+    const isAbs = path.isAbsolute(value);
+    if (cwdUnresolved && !isAbs) {
+      return { value: toPosixPath(value) || value, unresolved: true };
+    }
+    if (baseCwd) {
+      const anchor = effectiveCwd || baseCwd;
+      const resolved = isAbs ? value : path.resolve(anchor, value);
+      return { value: normalizeRelPath(resolved, baseCwd) || value, unresolved: false };
+    }
+    return { value: toPosixPath(value) || value, unresolved: false };
+  };
+
+  const addWriteValue = (value) => {
+    if (!value || seenWrites.has(value)) return;
+    seenWrites.add(value);
+    result.targets.push(value);
+  };
+  const addReadValue = (value) => {
+    if (!value || seenReads.has(value)) return;
+    seenReads.add(value);
+    result.readTargets.push(value);
+  };
+
+  const recordWrite = (raw) => {
+    if (typeof raw !== "string" || isIgnoreableOutputTarget(raw)) return;
+    const normalized = normalizeTarget(raw);
+    if (!normalized || !normalized.value) return;
+    if (normalized.unresolved && !result.unresolvedWrite) {
+      result.unresolvedWrite = true;
+      result.unresolvedWritePath = normalized.value;
+    }
+    addWriteValue(normalized.value);
+  };
+
+  const recordRead = (raw) => {
+    if (typeof raw !== "string" || isIgnoreableOutputTarget(raw)) return;
+    const normalized = normalizeTarget(raw);
+    if (!normalized || !normalized.value) return;
+    addReadValue(normalized.value);
+  };
+
+  const applyDirectoryChange = (commandName, args) => {
+    if (commandName === "popd") {
+      if (dirStack.length > 0) {
+        const frame = dirStack.pop();
+        effectiveCwd = frame.effectiveCwd;
+        cwdUnresolved = frame.cwdUnresolved;
+      } else {
+        cwdUnresolved = true;
+      }
+      return;
+    }
+    if (commandName === "pushd") {
+      dirStack.push({ effectiveCwd, cwdUnresolved });
+    }
+    const parsedTarget = parseCdTarget(args);
+    const target = parsedTarget.target;
+    if (parsedTarget.dynamic || target === null || isDynamicDirectoryTarget(target)) {
+      cwdUnresolved = true;
+      return;
+    }
+    if (path.isAbsolute(target)) {
+      effectiveCwd = path.normalize(target);
+      cwdUnresolved = false;
+      return;
+    }
+    if (!cwdUnresolved && effectiveCwd) {
+      effectiveCwd = path.resolve(effectiveCwd, target);
+      cwdUnresolved = false;
+      return;
+    }
+    if (!cwdUnresolved && baseCwd) {
+      effectiveCwd = path.resolve(baseCwd, target);
+      cwdUnresolved = false;
+      return;
+    }
+    cwdUnresolved = true;
+  };
+
+  for (const unit of units) {
+    if (unit.type === "op") {
+      // Subshells `( ... )` run in a copied working directory.
+      if (unit.value === "(") {
+        subshellStack.push({ effectiveCwd, cwdUnresolved });
+      } else if (unit.value === ")") {
+        const frame = subshellStack.pop();
+        if (frame) {
+          effectiveCwd = frame.effectiveCwd;
+          cwdUnresolved = frame.cwdUnresolved;
+        } else {
+          effectiveCwd = baseCwd;
+          cwdUnresolved = false;
+        }
+      }
+      continue;
+    }
+    const segment = unit.tokens;
     const words = [];
     const redirectTargets = [];
     for (let i = 0; i < segment.length; i += 1) {
@@ -635,17 +780,29 @@ function extractBashWriteTargetsInternal(command, cwd, depth) {
       if (token.type === "word") words.push(token.value);
     }
 
-    targets.push(...redirectTargets);
+    // Redirections on a simple command run in the directory in effect before
+    // `cd`/`pushd` executes.
+    for (const target of redirectTargets) recordWrite(target);
 
     const parsed = stripCommandPrefixes(words);
     if (!parsed) continue;
     const { commandName, args } = parsed;
 
+    if (commandName === "cd" || commandName === "pushd" || commandName === "popd") {
+      applyDirectoryChange(commandName, args);
+      continue;
+    }
+
+    const writeRaw = [];
+    const readRaw = [];
+
     if (FILE_MUTATORS.has(commandName)) {
       const valueFlags = FILE_MUTATOR_VALUE_FLAGS[commandName] || new Set();
-      if (["cp", "mv", "ln", "install"].includes(commandName)) {
-        targets.push(...collectOptionValues(args, ["-t", "--target-directory"]));
-      }
+      const isCopyLike = commandName === "cp" || commandName === "install";
+      const targetDirValues = ["cp", "mv", "ln", "install"].includes(commandName)
+        ? collectOptionValues(args, ["-t", "--target-directory"])
+        : [];
+      writeRaw.push(...targetDirValues);
       let operands = extractOperands(args, valueFlags);
       if (commandName === "chmod" || commandName === "chown") {
         const hasReference = args.some(
@@ -655,83 +812,97 @@ function extractBashWriteTargetsInternal(command, cwd, depth) {
       }
       if (commandName === "install" && args.includes("-d")) {
         operands = extractOperands(args, new Set(["-m", "-o", "-g"]));
+        writeRaw.push(...operands);
+        for (const raw of writeRaw) recordWrite(raw);
+        continue;
       }
-      targets.push(...operands);
+      if (isCopyLike) {
+        if (targetDirValues.length > 0) {
+          // `-t <dir>` / `--target-directory=<dir>`: option values are the
+          // write destinations; ordinary operands are sources (read targets).
+          readRaw.push(...operands);
+        } else if (operands.length > 1) {
+          // Ordinary cp/install: sources are reads; only the final operand is
+          // the write destination.
+          readRaw.push(...operands.slice(0, -1));
+          writeRaw.push(operands[operands.length - 1]);
+        } else {
+          writeRaw.push(...operands);
+        }
+      } else {
+        writeRaw.push(...operands);
+      }
+      for (const raw of writeRaw) recordWrite(raw);
+      for (const raw of readRaw) recordRead(raw);
       continue;
     }
 
     if (commandName === "tee") {
-      targets.push(...extractOperands(args));
-      continue;
-    }
-
-    if (commandName === "dd") {
+      writeRaw.push(...extractOperands(args));
+    } else if (commandName === "dd") {
       for (const arg of args) {
         if (arg.startsWith("of=")) {
           const target = arg.slice(3);
-          if (!isIgnoreableOutputTarget(target)) targets.push(target);
+          if (!isIgnoreableOutputTarget(target)) writeRaw.push(target);
         }
       }
-      continue;
-    }
-
-    if (commandName === "sed") {
-      targets.push(...extractSedTargets(args));
-      continue;
-    }
-
-    if (commandName === "perl") {
-      targets.push(...extractPerlTargets(args));
-      continue;
-    }
-
-    if (commandName === "git") {
-      targets.push(...extractGitTargets(args));
-      continue;
-    }
-
-    if (["sh", "bash", "zsh", "dash", "ksh"].includes(commandName)) {
+    } else if (commandName === "sed") {
+      writeRaw.push(...extractSedTargets(args));
+    } else if (commandName === "perl") {
+      writeRaw.push(...extractPerlTargets(args));
+    } else if (commandName === "git") {
+      writeRaw.push(...extractGitTargets(args));
+    } else if (["sh", "bash", "zsh", "dash", "ksh"].includes(commandName)) {
       if (depth < MAX_SHELL_RECURSION_DEPTH) {
         const cIdx = args.indexOf("-c");
         if (cIdx !== -1 && typeof args[cIdx + 1] === "string") {
-          targets.push(...extractBashWriteTargetsInternal(args[cIdx + 1], cwd, depth + 1));
+          const nested = analyzeBashCommandInternal(
+            args[cIdx + 1],
+            baseCwd,
+            effectiveCwd,
+            cwdUnresolved,
+            depth + 1
+          );
+          for (const target of nested.targets) addWriteValue(target);
+          for (const target of nested.readTargets) addReadValue(target);
+          if (nested.unresolvedWrite && !result.unresolvedWrite) {
+            result.unresolvedWrite = true;
+            result.unresolvedWritePath = nested.unresolvedWritePath;
+          }
         }
       }
-      continue;
-    }
-
-    if (
+    } else if (
       ["python", "python3", "python2", "node", "nodejs", "bun", "deno", "ruby"].includes(
         commandName
       )
     ) {
       const code = findInlineCode(commandName, args);
-      if (code) targets.push(...extractInlineScriptTargets(code));
-      continue;
+      if (code) writeRaw.push(...extractInlineScriptTargets(code));
     }
+
+    for (const raw of writeRaw) recordWrite(raw);
+    for (const raw of readRaw) recordRead(raw);
   }
 
-  const unique = [];
-  const seen = new Set();
-  for (const raw of targets) {
-    if (isIgnoreableOutputTarget(raw)) continue;
-    const value = raw.trim();
-    if (!value) continue;
-    const normalized = cwd ? normalizeRelPath(value, cwd) || value : toPosixPath(value) || value;
-    if (!normalized || seen.has(normalized)) continue;
-    seen.add(normalized);
-    unique.push(normalized);
-  }
-  return unique;
+  result.endCwd = effectiveCwd;
+  result.endUnresolved = cwdUnresolved;
+  return result;
+}
+
+function analyzeBashWriteTargets(command, cwd = null) {
+  const baseCwd = cwd || null;
+  return analyzeBashCommandInternal(command, baseCwd, baseCwd, false, 0);
 }
 
 /**
  * Extract explicit mutating file targets from a shell command string.
  * Pathless validation/build/test commands (npm test, node --test, tsc
  * --noEmit, git status, git diff, pytest, cargo test, ...) return [].
+ * Relative targets resolve against the effective working directory after any
+ * preceding `cd`/`pushd`/`popd` within the same command.
  */
 export function extractBashWriteTargets(command, cwd = null) {
-  return extractBashWriteTargetsInternal(command, cwd, 0);
+  return analyzeBashWriteTargets(command, cwd).targets;
 }
 
 // ---------------------------------------------------------------------------
@@ -820,6 +991,8 @@ function formatViolationReason(violation) {
       return `path "${violationPath}" is outside allowed paths "${violation.matchedRule || ""}" (outside_allowed_paths)`;
     case "outside_workspace":
       return `path "${violationPath}" is outside the workspace (outside_workspace)`;
+    case "unresolved_working_directory":
+      return `path "${violationPath}" blocked: unresolved working directory before write (unresolved_working_directory)`;
     default:
       return `path "${violationPath}" blocked (${violation?.reason || "disallowed"})`;
   }
@@ -878,11 +1051,29 @@ export function evaluatePreToolUse(payload, policy = {}) {
 
   if (normalizedTool === "bash") {
     const command = typeof toolInput.command === "string" ? toolInput.command : "";
-    const writeTargets = extractBashWriteTargets(command, cwd);
+    const analysis = analyzeBashWriteTargets(command, cwd);
+    if (analysis.unresolvedWrite && scopeConfig.enforced) {
+      return denyResult(uniqueStrings(analysis.targets), {
+        allowed: false,
+        path: analysis.unresolvedWritePath || "",
+        reason: "unresolved_working_directory",
+        matchedRule: "cd",
+      });
+    }
+    const writeTargets = analysis.targets;
     const writeChecks = writeTargets.map((target) => scopeConfig.checkPath(target, cwd));
     const paths = writeChecks.map((check) => check.path).filter(Boolean);
     const writeViolation = writeChecks.find((check) => !check.allowed);
     if (writeViolation) return denyResult(uniqueStrings(paths), writeViolation);
+
+    // cp/install source operands are read targets: they are only blocked by
+    // forbidden/sensitive path rules, never by allowedPaths.
+    for (const rawTarget of analysis.readTargets || []) {
+      const readCheck = checkForbiddenReadPath(rawTarget, cwd, scopeConfig);
+      if (!readCheck.allowed) {
+        return denyResult(uniqueStrings([...paths, readCheck.path]), readCheck);
+      }
+    }
 
     for (const candidate of collectEnvReadCandidates(command)) {
       const readCheck = checkForbiddenReadPath(candidate, cwd, scopeConfig);
@@ -956,37 +1147,53 @@ function isMainModule() {
   }
 }
 
+function failClosed(detail) {
+  try {
+    process.stderr.write(
+      `[Trihelm Scope Guard] Hook policy/evaluation error (fail-closed): ${detail}\n`
+    );
+  } catch {
+    /* ignore stderr write errors */
+  }
+  process.exit(2);
+}
+
 function runCli() {
   const policyPath = process.argv[2] || process.env.TRIHELM_CC_HOOK_POLICY || "";
-  if (!policyPath) process.exit(0);
+  if (!policyPath) failClosed("missing policy path");
 
   let policy;
   try {
     policy = JSON.parse(fs.readFileSync(policyPath, "utf8"));
-  } catch {
-    // Fail open: a missing/unreadable temp policy file must never wedge Claude.
-    process.exit(0);
+  } catch (err) {
+    failClosed(`unable to read policy "${policyPath}": ${err?.message || err}`);
+  }
+  if (!policy || typeof policy !== "object" || Array.isArray(policy)) {
+    failClosed(`malformed policy "${policyPath}": expected a JSON object`);
   }
 
   let rawInput = "";
   try {
     rawInput = fs.readFileSync(0, "utf8");
-  } catch {
-    process.exit(0);
+  } catch (err) {
+    failClosed(`unable to read hook payload: ${err?.message || err}`);
   }
 
   let payload;
   try {
     payload = JSON.parse(rawInput);
-  } catch {
-    process.exit(0);
+  } catch (err) {
+    failClosed(`malformed hook payload JSON: ${err?.message || err}`);
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    failClosed("malformed hook payload: expected a JSON object");
   }
 
   let result;
   try {
     result = evaluatePreToolUse(payload, policy);
-  } catch {
-    process.exit(0);
+  } catch (err) {
+    failClosed(`evaluation error: ${err?.message || err}`);
   }
 
   if (result.allow === true) process.exit(0);

@@ -8,6 +8,8 @@ const QUOTA_PATTERNS = [
   /billing\s*(hard\s*)?limit/i,
   /plan\s*limit/i,
   /spending\s*limit/i,
+  /budget[_\s-]*(?:limit|cap|exceeded|reached)/i,
+  /(?:account|monthly|organization|org)[_\s-]*budget/i,
   /额度(已用尽|不足|耗尽|用完|受限)/,
   /配额(已用尽|不足|耗尽|用完|受限)/,
   /余额不足/,
@@ -37,16 +39,20 @@ const AUTH_PATTERNS = [
 
 const TIMEOUT_PATTERNS = [/timed?\s*out/i, /\betimedout\b/i];
 
+// Only explicit structured local-cap markers count as a Trihelm opt-in cap.
+// Free-text account/billing budget errors ("Account monthly budget exceeded",
+// "spending limit", "billing hard limit") stay classified as quota_exhausted.
 const BUDGET_PATTERNS = [
-  /error_max_budget_usd/i,
-  /max[_\s-]*budget[_\s-]*usd/i,
-  /max[_\s-]*turns?[_\s-]*(?:exceeded|reached|limit)/i,
-  /max_turns_exceeded/i,
-  /consecutive[_\s-]*tool[_\s-]*errors?/i,
-  /max_consecutive_tool_errors/i,
-  /(?:max(?:imum)?[_\s-]+)?budget[_\s-]*(?:limit[_\s-]*|cap[_\s-]*)?(?:exceeded|reached)/i,
-  /(?:exceeded|reached)[_\s-]+(?:the[_\s-]+)?(?:max(?:imum)?[_\s-]+)?(?:usd[_\s-]+)?budget/i,
+  /\berror_max_budget_usd\b/i,
+  /\bmax_budget_usd_exceeded\b/i,
+  /\bmax_turns_exceeded\b/i,
+  /\bmax_consecutive_tool_errors\b/i,
+  /\bconsecutive_tool_errors\b/i,
   /\bCC_CAP_EXCEEDED\b/,
+  /\bmaxBudgetUsd\b/,
+  /\bmaxTurns\b/,
+  /\bmaxConsecutiveToolErrors\b/,
+  /\bopt-in\b[^.\n]*[_\s-]*\bcap\b/i,
 ];
 
 export function inferBackendFromTool(toolName) {
@@ -120,9 +126,13 @@ export function classifyBackendError(errOrMessage, toolName = "") {
   );
   if (isCapError || BUDGET_PATTERNS.some((re) => re.test(message))) {
     let reason;
-    if (/max_turns_exceeded|max[_\s-]*turns/i.test(message)) reason = "max_turns_exceeded";
-    else if (/consecutive[_\s-]*tool[_\s-]*errors/i.test(message)) reason = "consecutive_tool_errors";
-    else if (/budget/i.test(message)) reason = "max_budget_usd_exceeded";
+    if (/max_turns_exceeded|maxTurns|max[_\s-]*turns/i.test(message)) {
+      reason = "max_turns_exceeded";
+    } else if (/consecutive[_\s-]*tool[_\s-]*errors/i.test(message) || /\bmaxConsecutiveToolErrors\b/.test(message)) {
+      reason = "consecutive_tool_errors";
+    } else if (/budget|maxBudgetUsd/i.test(message)) {
+      reason = "max_budget_usd_exceeded";
+    }
     const rawCap =
       errOrMessage && typeof errOrMessage === "object"
         ? errOrMessage.cap ?? errOrMessage.errorInfo?.cap
