@@ -28,7 +28,7 @@ function writeFakeClaude(tmpDir, logFile, { name = "fake-claude.mjs" } = {}) {
   fs.writeFileSync(
     file,
     `#!/usr/bin/env node
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn as spawnChild } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -176,6 +176,26 @@ if (prompt.includes("UTF8_SPLIT")) {
 } else if (prompt.includes("HANG")) {
   log({ kind: "hang", prompt });
   setInterval(() => {}, 1000);
+} else if (prompt.includes("GRANDCHILD_HOLD")) {
+  // Keep stdout/stderr pipes open via a grandchild while the direct child exits.
+  const gc = spawnChild(
+    process.execPath,
+    ["-e", "setTimeout(() => process.exit(0), 4000)"],
+    { stdio: ["ignore", "inherit", "inherit"] }
+  );
+  log({ kind: "grandchild", pid: gc.pid });
+  process.exit(0);
+} else if (prompt.includes("BUDGET_TEXT_ERROR")) {
+  const sessionId = "sess-budget-text";
+  emit({ type: "system", subtype: "init", session_id: sessionId, model: "claude-test-model" });
+  emit({
+    type: "result",
+    subtype: "error_during_execution",
+    is_error: true,
+    session_id: sessionId,
+    result: "Reached maximum budget ($0.50)",
+  });
+  process.exit(0);
 } else if (prompt.includes("CLI_BUDGET_ERROR")) {
   const sessionId = "sess-budget-cli";
   emit({ type: "system", subtype: "init", session_id: sessionId, model: "claude-test-model" });
@@ -1652,4 +1672,174 @@ test("errors.mjs infers cc backend and classifies opt-in budget caps without quo
   assert.equal(quota.errorKind, "quota_exhausted");
   assert.equal(quota.reportBeforeFallback, true);
   assert.equal(quota.backend, "cc");
+
+  // Free-text account/billing budget errors stay quota_exhausted.
+  for (const message of [
+    "Account monthly budget exceeded",
+    "spending limit reached",
+    "billing hard limit reached",
+  ]) {
+    const info = classifyBackendError(message, "cc_run");
+    assert.equal(info.errorKind, "quota_exhausted", `expected quota_exhausted for: ${message}`);
+    assert.equal(info.reportBeforeFallback, true, message);
+  }
+
+  // Explicit Trihelm opt-in cap markers still classify as local budget caps.
+  const optIn = classifyBackendError("Task stopped by opt-in per-task cap", "cc_run");
+  assert.equal(optIn.errorKind, "budget_exceeded");
+  assert.equal(optIn.reportBeforeFallback, false);
 });
+
+test("ClaudeCodePool only treats CLI budget stops as local caps when subtype matches or maxBudgetUsd is configured", async () => {
+  const tmp = makeTempDir("trihelm-cc-budget-text-");
+  try {
+    const logFile = path.join(tmp, "budget-text.log");
+    const script = writeFakeClaude(tmp, logFile);
+    const pool = makePool(tmp, script);
+
+    // Without maxBudgetUsd, a free-text budget-looking error is a normal error.
+    await assert.rejects(
+      () => pool.runTurn({ prompt: "TAG:BUDGET_TEXT_ERROR" }),
+      (err) => {
+        assert.notEqual(err.code, "CC_CAP_EXCEEDED");
+        assert.match(err.message, /Claude Code reported an error/);
+        return true;
+      }
+    );
+
+    // With an explicit maxBudgetUsd cap configured, the same error is a cap stop.
+    await assert.rejects(
+      () => pool.runTurn({ prompt: "TAG:BUDGET_TEXT_ERROR", maxBudgetUsd: 0.5 }),
+      (err) => {
+        assert.equal(err.code, "CC_CAP_EXCEEDED");
+        assert.equal(err.errorInfo.reason, "max_budget_usd_exceeded");
+        assert.equal(err.errorInfo.cap, 0.5);
+        assert.equal(err.errorInfo.reportBeforeFallback, false);
+        return true;
+      }
+    );
+    assert.equal(pool.getPoolStats().busyWorkers, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ClaudeCodePool deferred cleanup removes activeChildren on exit and releases slot once on close", async () => {
+  const tmp = makeTempDir("trihelm-cc-defer-");
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+  class FakeChild extends EventEmitter {
+    constructor() {
+      super();
+      this.stdout = new PassThrough();
+      this.stderr = new PassThrough();
+      this.killed = [];
+    }
+    kill(signal) {
+      this.killed.push(signal);
+      return true;
+    }
+  }
+  const child = new FakeChild();
+  try {
+    let settingsPath = null;
+    const pool = new ClaudeCodePool({
+      claudeBin: "fake-claude",
+      maxConcurrency: 1,
+      killGraceMs: 10,
+      env: { ...process.env },
+      spawnImpl: (bin, args) => {
+        const idx = args.indexOf("--settings");
+        if (idx !== -1) settingsPath = args[idx + 1];
+        return child;
+      },
+    });
+    await assert.rejects(
+      () => pool.runTurn({ prompt: "defer", timeoutMs: 20 }),
+      (err) => {
+        assert.equal(err.code, "CC_TIMEOUT");
+        return true;
+      }
+    );
+    // Safety fuse deferred cleanup until child exit/close.
+    assert.ok(settingsPath, "settings path captured");
+    assert.equal(
+      fs.existsSync(path.dirname(settingsPath)),
+      true,
+      "temp dir kept while child is still alive"
+    );
+    assert.equal(pool.activeChildren.size, 1);
+    assert.equal(pool.getPoolStats().busyWorkers, 1);
+
+    child.emit("exit", null, "SIGKILL");
+    assert.equal(pool.activeChildren.size, 0, "activeChildren removed immediately on exit");
+    assert.equal(pool.getPoolStats().busyWorkers, 1, "slot held until close/grace");
+
+    child.emit("close", null, "SIGKILL");
+    assert.equal(pool.getPoolStats().busyWorkers, 0, "slot released on close");
+    assert.equal(fs.existsSync(path.dirname(settingsPath)), false, "temp dir removed");
+
+    // Waiting past the close grace must not double-release the slot.
+    await delay(1100);
+    assert.equal(pool.getPoolStats().busyWorkers, 0);
+    assert.equal(pool.getPoolStats().queuedWaiters, 0);
+  } finally {
+    try { child.stdout.destroy(); } catch {}
+    try { child.stderr.destroy(); } catch {}
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test(
+  "ClaudeCodePool finalizes cleanup after child exit grace when a grandchild holds stdio open",
+  { skip: process.platform === "win32" },
+  async () => {
+    const tmp = makeTempDir("trihelm-cc-grandchild-");
+    const logFile = path.join(tmp, "grandchild.log");
+    try {
+      const script = writeFakeClaude(tmp, logFile);
+      const pool = makePool(tmp, script, { maxConcurrency: 1 });
+      const origSpawnImpl = pool.spawnImpl;
+      let settingsPath = null;
+      let childObj = null;
+      pool.spawnImpl = (bin, args, spawnOptions) => {
+        const idx = args.indexOf("--settings");
+        if (idx !== -1) settingsPath = args[idx + 1];
+        childObj = origSpawnImpl(bin, args, spawnOptions);
+        return childObj;
+      };
+      const startedAt = Date.now();
+      const rejection = assert.rejects(
+        () => pool.runTurn({ prompt: "GRANDCHILD_HOLD", timeoutMs: 10_000 }),
+        (err) => {
+          assert.match(err.message, /without a terminal result event|exited with code/);
+          return true;
+        }
+      );
+      // Wait until the direct child has exited; the grandchild still holds pipes.
+      for (let attempt = 0; attempt < 200; attempt += 1) {
+        if (readLog(logFile).some((entry) => entry.kind === "grandchild")) break;
+        await delay(10);
+      }
+      await rejection;
+      const elapsed = Date.now() - startedAt;
+      assert.ok(
+        elapsed >= 900 && elapsed < 5000,
+        `expected bounded close-grace cleanup, got ${elapsed}ms`
+      );
+      assert.equal(pool.getPoolStats().busyWorkers, 0, "slot released after close grace");
+      assert.equal(pool.activeChildren.size, 0, "activeChildren cleaned up");
+      assert.ok(settingsPath, "settings path captured");
+      assert.equal(fs.existsSync(path.dirname(settingsPath)), false, "temp dir removed");
+      assert.equal(childObj?.stdout?.destroyed, true, "child stdout destroyed on grace");
+    } finally {
+      for (const entry of readLog(logFile)) {
+        if (entry.kind === "grandchild" && Number.isInteger(entry.pid)) {
+          try { process.kill(entry.pid, "SIGKILL"); } catch {}
+        }
+      }
+      await delay(50);
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+);

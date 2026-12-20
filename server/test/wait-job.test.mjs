@@ -82,6 +82,11 @@ test("wait-job.mjs --any wakes when one job finishes and reports live sibling pr
     assert.match(payload.nextWaitCommand, /^node /);
     assert.match(payload.nextWaitCommand, /wait-job\.mjs/);
     assert.match(payload.nextWaitCommand, /--any job-beta$/);
+    assert.ok(
+      payload.nextWaitCommand.includes(`--jobs-dir "${jobsDir}"`),
+      `expected --jobs-dir in nextWaitCommand: ${payload.nextWaitCommand}`
+    );
+    assert.match(payload.nextWaitCommand, /--timeout-ms 10000/);
 
     const byId = Object.fromEntries(payload.jobs.map((job) => [job.jobId, job]));
     assert.equal(byId["job-alpha"].status, "completed");
@@ -195,6 +200,76 @@ test("wait-job.mjs --all waits for every job and keeps its output backward compa
     }
   } finally {
     fs.rmSync(jobsDir, { recursive: true, force: true });
+  }
+});
+
+test("wait-job.mjs nextWaitCommand quotes --jobs-dir with spaces and omits defaults", async () => {
+  const base = makeTempDir("trihelm-wait-quote-");
+  try {
+    const now = Date.now();
+    const jobsDir = path.join(base, "jobs with space");
+    fs.mkdirSync(jobsDir, { recursive: true });
+    writeJob(jobsDir, "job-one", {
+      tool: "dsh_run",
+      status: "completed",
+      pid: process.pid,
+      startedAt: now - 1_000,
+      finishedAt: now,
+      result: {},
+    });
+    writeJob(jobsDir, "job-two", {
+      tool: "dsh_run",
+      status: "running",
+      pid: process.pid,
+      startedAt: now - 1_000,
+      updatedAt: now,
+      progress: { stage: "running" },
+    });
+    const res = await runWaitJob([
+      "--any",
+      "--jobs-dir",
+      jobsDir,
+      "--timeout-ms",
+      "5000",
+      "job-one",
+      "job-two",
+    ]);
+    assert.equal(res.code, 0, res.stderr);
+    const payload = JSON.parse(res.stdout);
+    assert.match(payload.nextWaitCommand, /--jobs-dir ".*jobs with space"/);
+    assert.match(payload.nextWaitCommand, /--timeout-ms 5000/);
+    assert.match(payload.nextWaitCommand, /--any job-two$/);
+
+    // Default jobs dir + default timeout are omitted from nextWaitCommand.
+    const defaultDir = path.join(base, "default-jobs");
+    fs.mkdirSync(defaultDir, { recursive: true });
+    writeJob(defaultDir, "job-one", {
+      tool: "dsh_run",
+      status: "completed",
+      pid: process.pid,
+      startedAt: now - 1_000,
+      finishedAt: now,
+      result: {},
+    });
+    writeJob(defaultDir, "job-two", {
+      tool: "dsh_run",
+      status: "running",
+      pid: process.pid,
+      startedAt: now - 1_000,
+      updatedAt: now,
+      progress: { stage: "running" },
+    });
+    const resDefault = await runWaitJob(
+      ["--any", "job-one", "job-two"],
+      { JOBS_DIR: defaultDir }
+    );
+    assert.equal(resDefault.code, 0, resDefault.stderr);
+    const payloadDefault = JSON.parse(resDefault.stdout);
+    assert.equal(payloadDefault.nextWaitCommand.includes("--jobs-dir"), false);
+    assert.equal(payloadDefault.nextWaitCommand.includes("--timeout-ms"), false);
+    assert.match(payloadDefault.nextWaitCommand, /--any job-two$/);
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
   }
 });
 

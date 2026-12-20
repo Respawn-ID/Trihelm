@@ -1,6 +1,7 @@
 // Claude Code PreToolUse scope guard hook: pure extraction/evaluation helpers
 // and CLI exit-code contract (exit 2 + stderr + NDJSON audit on deny, exit 0
-// on allow or fail-open). Uses temp directories only.
+// on allow, exit 2 fail-closed on policy/payload/evaluation errors). Uses
+// temp directories only.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -91,7 +92,6 @@ test("extractBashWriteTargets extracts redirects, tee, file mutators, sed/perl -
       "src/b.js",
     ]);
     assert.deepEqual(extractBashWriteTargets("cp -r src/a.js src/b.js", cwd), [
-      "src/a.js",
       "src/b.js",
     ]);
     assert.deepEqual(extractBashWriteTargets("touch src/a.js", cwd), ["src/a.js"]);
@@ -100,7 +100,6 @@ test("extractBashWriteTargets extracts redirects, tee, file mutators, sed/perl -
     assert.deepEqual(extractBashWriteTargets("chmod 755 src/a.js", cwd), ["src/a.js"]);
     assert.deepEqual(extractBashWriteTargets("chown user:group src/a.js", cwd), ["src/a.js"]);
     assert.deepEqual(extractBashWriteTargets("install -m 755 src/a.sh bin/a.sh", cwd), [
-      "src/a.sh",
       "bin/a.sh",
     ]);
     assert.deepEqual(extractBashWriteTargets("dd if=/dev/zero of=outside.bin bs=1 count=1", cwd), [
@@ -181,6 +180,147 @@ test("extractBashWriteTargets returns [] for pathless validation, build, and tes
     }
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test("extractBashWriteTargets tracks cd/pushd effective cwd across shell segments", () => {
+  const root = makeTempDir("trihelm-hook-cd-");
+  try {
+    const cwd = path.join(root, "server");
+    fs.mkdirSync(path.join(cwd, "test", "sub"), { recursive: true });
+    assert.deepEqual(extractBashWriteTargets("cd test && echo ok > lib/x", cwd), [
+      "test/lib/x",
+    ]);
+    assert.deepEqual(extractBashWriteTargets("cd test && rm lib/x", cwd), ["test/lib/x"]);
+    assert.deepEqual(extractBashWriteTargets("cd test; echo ok > a.txt", cwd), [
+      "test/a.txt",
+    ]);
+    assert.deepEqual(extractBashWriteTargets("cd test\necho ok > a.txt", cwd), [
+      "test/a.txt",
+    ]);
+    assert.deepEqual(
+      extractBashWriteTargets("cd test && cd sub && echo ok > a.txt", cwd),
+      ["test/sub/a.txt"]
+    );
+    assert.deepEqual(extractBashWriteTargets("pushd test && echo ok > a.txt", cwd), [
+      "test/a.txt",
+    ]);
+    assert.deepEqual(
+      extractBashWriteTargets("pushd test && popd && echo ok > a.txt", cwd),
+      ["a.txt"]
+    );
+    // Subshell cwd changes do not leak past the closing paren.
+    assert.deepEqual(
+      extractBashWriteTargets("(cd test && echo ok > a.txt) && echo ok > b.txt", cwd),
+      ["test/a.txt", "b.txt"]
+    );
+    // Parent directory resolution relative to base cwd.
+    assert.deepEqual(extractBashWriteTargets("cd .. && echo ok > a.txt", cwd), [
+      "../a.txt",
+    ]);
+    // Dynamic target stays unresolved but still reports the relative path.
+    assert.deepEqual(extractBashWriteTargets('cd "$DIR" && echo ok > lib/x', cwd), [
+      "lib/x",
+    ]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("evaluatePreToolUse Bash denies writes whose cd-resolved cwd escapes allowedPaths and denies unresolved cwd writes", () => {
+  const { root, cwd } = makeProject();
+  try {
+    fs.mkdirSync(path.join(cwd, "lib"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "lib", "x"), "x\n");
+    const policy = { cwd, allowedPaths: ["lib/**"], forbiddenPaths: [] };
+    const evalBash = (command, overrides = {}) =>
+      evaluatePreToolUse(
+        { tool_name: "Bash", tool_input: { command }, cwd },
+        { ...policy, ...overrides }
+      );
+
+    // `cd tests && echo ok > lib/x` resolves to tests/lib/x, outside lib/**.
+    for (const command of ["cd tests && echo ok > lib/x", "cd tests && rm lib/x"]) {
+      const escaped = evalBash(command);
+      assert.equal(escaped.allow, false, `expected deny for: ${command}`);
+      assert.equal(escaped.violation.reason, "outside_allowed_paths", command);
+      assert.deepEqual(escaped.paths, ["tests/lib/x"], command);
+    }
+
+    // In-scope relative write after cd resolves to allowed/lib path.
+    const inScope = evalBash("cd lib && echo ok > x2");
+    assert.equal(inScope.allow, true);
+    assert.deepEqual(inScope.paths, ["lib/x2"]);
+
+    // Dynamic/unresolvable cd followed by a relative mutating write fails closed.
+    for (const command of ['cd "$DIR" && echo ok > lib/x', "cd - && rm lib/x"]) {
+      const unresolved = evalBash(command);
+      assert.equal(unresolved.allow, false, `expected deny for: ${command}`);
+      assert.equal(unresolved.violation.reason, "unresolved_working_directory", command);
+      assert.match(unresolved.reason, /unresolved working directory before write/);
+    }
+
+    // Read-only/pathless commands after dynamic cd are not flagged as writes.
+    assert.equal(evalBash('cd "$DIR" && npm test').allow, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("evaluatePreToolUse Bash treats cp/install sources as reads and only destinations as writes", () => {
+  const { root, cwd } = makeProject();
+  try {
+    fs.mkdirSync(path.join(cwd, "lib"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "other.txt"), "other\n");
+    fs.writeFileSync(path.join(cwd, "lib", "x"), "x\n");
+    const policy = {
+      cwd,
+      allowedPaths: ["lib", "lib/**"],
+      forbiddenPaths: ["tests", "tests/**"],
+    };
+    const evalBash = (command) =>
+      evaluatePreToolUse(
+        { tool_name: "Bash", tool_input: { command }, cwd },
+        policy
+      );
+
+    // Reading an ordinary source outside allowedPaths is fine when the write
+    // destination is inside allowedPaths.
+    assert.equal(evalBash("cp other.txt lib/x").allow, true);
+    assert.equal(evalBash("install -m 755 other.txt lib/x").allow, true);
+    assert.equal(evalBash("cp -t lib other.txt").allow, true);
+    assert.equal(evalBash("cp --target-directory=lib other.txt").allow, true);
+
+    // Sensitive / forbidden source reads are blocked.
+    for (const command of [
+      "cp .env lib/x",
+      "cp tests/secret.txt lib/x",
+      "cp -t lib .env",
+      "install -m 755 tests/secret.txt lib/x",
+    ]) {
+      const denied = evalBash(command);
+      assert.equal(denied.allow, false, `expected deny for: ${command}`);
+      assert.equal(denied.violation.reason, "forbidden_path", command);
+    }
+
+    // Writing outside allowedPaths (or into forbidden) is blocked.
+    const badDest = evalBash("cp lib/x other.txt");
+    assert.equal(badDest.allow, false);
+    assert.equal(badDest.violation.reason, "outside_allowed_paths");
+    const badInstall = evalBash("install -m 755 lib/x other.txt");
+    assert.equal(badInstall.allow, false);
+    assert.equal(badInstall.violation.reason, "outside_allowed_paths");
+    const badTarget = evalBash("cp -t tests lib/x");
+    assert.equal(badTarget.allow, false);
+    assert.equal(badTarget.violation.reason, "forbidden_path");
+
+    // cd + cp resolves both source and destination against effective cwd.
+    assert.equal(evalBash("cd lib && cp ../other.txt y").allow, true);
+    const cdEscaped = evalBash("cd lib && cp y ../other.txt");
+    assert.equal(cdEscaped.allow, false);
+    assert.equal(cdEscaped.violation.reason, "outside_allowed_paths");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -568,17 +708,31 @@ test("cc-hook CLI exits 2 with stderr and NDJSON audit on deny, exit 0 on allow"
     });
     assert.equal(pathless.code, 0);
 
-    // Missing/unreadable policy file fails open.
+    // Missing/unreadable policy file fails closed.
     const missing = await runHookCli(path.join(root, "does-not-exist.json"), denyPayload);
-    assert.equal(missing.code, 0);
-    // Invalid policy JSON fails open.
+    assert.equal(missing.code, 2);
+    assert.match(
+      missing.stderr,
+      /\[Trihelm Scope Guard\] Hook policy\/evaluation error \(fail-closed\):/
+    );
+    // Invalid policy JSON fails closed.
     const invalidPolicyPath = path.join(policyDir, "invalid.json");
     fs.writeFileSync(invalidPolicyPath, "{not json", "utf8");
     const invalidPolicy = await runHookCli(invalidPolicyPath, denyPayload);
-    assert.equal(invalidPolicy.code, 0);
-    // Invalid stdin JSON fails open.
+    assert.equal(invalidPolicy.code, 2);
+    assert.match(invalidPolicy.stderr, /fail-closed/);
+    // Invalid stdin JSON fails closed.
     const invalidStdin = await runHookCli(policyPath, "{not json");
-    assert.equal(invalidStdin.code, 0);
+    assert.equal(invalidStdin.code, 2);
+    assert.match(invalidStdin.stderr, /fail-closed/);
+    // Non-object hook payload fails closed.
+    const nullPayload = await runHookCli(policyPath, "null");
+    assert.equal(nullPayload.code, 2);
+    assert.match(nullPayload.stderr, /fail-closed/);
+    // Missing policy path entirely fails closed.
+    const noPolicy = await runHookCli(null, denyPayload);
+    assert.equal(noPolicy.code, 2);
+    assert.match(noPolicy.stderr, /fail-closed/);
 
     // Env var fallback when argv[2] is omitted.
     const viaEnv = await runHookCli(null, denyPayload, {
