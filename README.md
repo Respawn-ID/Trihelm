@@ -106,7 +106,7 @@ Trihelm applies routing automatically (`rules/AGENTS.md` + `skills/orchestrate-r
 
 ## Personalization (`profile.json`) & Live Hot-Reload
 
-Trihelm v1.11.0 works out of the box on any machine with zero manual configuration: it auto-detects the Claude Code model family from `~/.claude/settings.json` (and DSH/ZCode defaults), inherits the Codex default from `~/.codex/config.toml` when profile fields are `null`, and only routes to backends that are actually installed and enabled. On top of that, v1.11 adds live `PreToolUse` scope enforcement and opt-in caps for `cc_run`, worktree checkpoints/rollback/atomic merge, multi-job `wait-job.mjs --any` wakeups, and the `trihelm_monitor` MCP App live monitor.
+Trihelm v1.11.0 works out of the box on any machine with zero manual configuration: it auto-detects the Claude Code model family from `~/.claude/settings.json` (and DSH/ZCode defaults), inherits the Codex default from `~/.codex/config.toml` when profile fields are `null`, and only routes to backends that are actually installed and enabled. On top of that, v1.11 adds live `PreToolUse` scope enforcement and opt-in caps for `cc_run`, worktree checkpoints/rollback/atomic merge, multi-job `wait-job.mjs --any` wakeups, automatic `models.dev` pricing with per-model overrides, and the bilingual (`中/EN`) `trihelm_monitor` MCP App live monitor.
 
 To customize, edit the user-owned profile at **`profile.profilePath`** (`~/.gemini/antigravity/plugin_data/codex-dsh-orchestrator/profile.json`). It is **reloaded on demand** — changes take effect on the very next tool call with **no MCP restart** — and **survives all future `node install.mjs` upgrades**.
 
@@ -129,6 +129,12 @@ To customize, edit the user-owned profile at **`profile.profilePath`** (`~/.gemi
     "cc": { "family": "auto", "defaultEffort": "high" },
     "dsh": { "family": "deepseek", "defaultEffort": "high" },
     "zcode": { "family": "glm", "defaultEffort": "high" }
+  },
+  "pricing": {
+    "sourceUrl": "https://models.dev/api.json",
+    "autoSync": true,
+    "ttlHours": 24,
+    "models": {}
   }
 }
 ```
@@ -139,6 +145,7 @@ To customize, edit the user-owned profile at **`profile.profilePath`** (`~/.gemi
 - **`primaryCodingPool`**: `"auto"` lets adaptive routing decide, or pin `"cc"` / `"dsh"` / `"zcode"`.
 - **`pools[pool].family`**: `"auto"` infers the model family from local CLI config; set explicitly (e.g., `"anthropic"`, `"openai"`, `"deepseek"`, `"google"`) to override cross-family review matching.
 - **`pools[pool].defaultEffort`**: Sweet-spot default reasoning effort for that coding pool.
+- **`pricing`**: Automatically downloads and caches a compact pricing index from `https://models.dev/api.json` (24h TTL, ETag `304` aware) for accurate USD cost accounting across CC, Codex, DSH, and ZCode. Add entries under `pricing.models` to map a local model to a `models.dev` ID (e.g. `"my-alias": "deepseek/deepseek-flash"`), specify custom USD-per-1M-token rates (`{ "input": 0.15, "output": 0.6, "cache_read": 0.003 }`), or mark flat-rate plans `{ "free": true }`.
 - **`controller.uiModel`**: Optional model for first-pass UI work (L1B); `null` means handle in the current controller model without prompting.
 - **`controller.notes`**: Freeform custom rules (e.g., reply language/style) honored alongside built-in rules.
 
@@ -219,7 +226,7 @@ Optional environment overrides inside `codex-dsh-orchestrator.env` in `~/.gemini
 | Category | Tools | Key Features |
 | :--- | :--- | :--- |
 | **Diagnostics & Routing** | `orchestrator_status` | Parallel backend health probes (`cc`, `codex`, `dsh`, `zcode`), live `profile` (`effective`, `detected`, `activeCodingPools`, `availableBackends`, `profilePath`), pool stats, telemetry summary, cooldowns, and adaptive `routing` recommendations (optional `taskType` + `preference`). |
-| **Live Monitor (MCP App)** | `trihelm_monitor`, `trihelm_monitor_snapshot` | Interactive live monitor panel (`ui://trihelm/monitor.html`, `text/html;profile=mcp-app`) plus raw JSON snapshots of jobs, pools, cooldowns, model telemetry, routing stats, worktrees, and live profile. |
+| **Live Monitor (MCP App)** | `trihelm_monitor`, `trihelm_monitor_snapshot` | Bilingual (`中/EN`) interactive live monitor panel (`ui://trihelm/monitor.html`, `text/html;profile=mcp-app`) with review-before-send modal, one-click `models.dev` pricing sync, plus raw JSON snapshots of jobs, pools, cooldowns, model telemetry, routing stats, worktrees, pricing, and live profile. |
 | **DAG Orchestration** | `dag_run`, `dag_resume` | Multi-stage/parallel `worker` + zero-LLM `shell` + read-only `review` nodes, auto-worktree isolation, checkpointed resume with `patchNodes`/`addNodes`/`rewireDependencies`/`skipNodes`, `preference`, async jobs. |
 | **Claude Code Pool** | `cc_run`, `cc_close` | Zero-dependency concurrent CLI pool, `--resume` session continuity, live `PreToolUse` scope guard (`hookBlocks`), opt-in `maxBudgetUsd`/`maxTurns`/`maxConsecutiveToolErrors` caps, physical read-only `--tools` + `--json-schema` `verdictMode`, exact 4-metric tokens, `async`. |
 | **Codex / Review / Image** | `codex_run`, `codex_review` | Role aliases `model: "daily"` / `"heavy"` / `"image"`, freeform `reasoningEffort`, `verdictMode`, `taskType`, `images`, `allowedPaths`/`forbiddenPaths`, `taskId`/`acceptance`, `async`. |

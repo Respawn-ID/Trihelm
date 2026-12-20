@@ -104,7 +104,7 @@ node install.mjs
 
 ## 个性化配置（`profile.json`）与实时热加载
 
-Trihelm v1.11.0 在任何机器上零配置即可工作：自动从 `~/.claude/settings.json` 推断 Claude Code 的模型家族（以及 DSH/ZCode 默认配置），当 profile 字段为 `null` 时继承 `~/.codex/config.toml` 的默认模型，并且只会路由到本机实际安装且启用的后端。v1.11 还新增了 `cc_run` 实时 `PreToolUse` 路径守卫与可选上限、工作树快照/回滚/原子合并、`wait-job.mjs --any` 多任务唤醒，以及 `trihelm_monitor` MCP App 实时监控面板。
+Trihelm v1.11.0 在任何机器上零配置即可工作：自动从 `~/.claude/settings.json` 推断 Claude Code 的模型家族（以及 DSH/ZCode 默认配置），当 profile 字段为 `null` 时继承 `~/.codex/config.toml` 的默认模型，并且只会路由到本机实际安装且启用的后端。v1.11 还新增了 `cc_run` 实时 `PreToolUse` 路径守卫与可选上限、工作树快照/回滚/原子合并、`wait-job.mjs --any` 多任务唤醒、基于 `models.dev` 的自动计费与自定义单价覆盖，以及中英双语（`中/EN`）的 `trihelm_monitor` MCP App 实时监控面板。
 
 如需自定义，直接编辑归用户所有的配置文件 **`profile.profilePath`**（`~/.gemini/antigravity/plugin_data/codex-dsh-orchestrator/profile.json`）。它**按需热加载**——改完下一次工具调用立即生效，**无需重启 MCP**——并且**在所有后续 `node install.mjs` 升级中都会保留**。
 
@@ -127,6 +127,12 @@ Trihelm v1.11.0 在任何机器上零配置即可工作：自动从 `~/.claude/s
     "cc": { "family": "auto", "defaultEffort": "high" },
     "dsh": { "family": "deepseek", "defaultEffort": "high" },
     "zcode": { "family": "glm", "defaultEffort": "high" }
+  },
+  "pricing": {
+    "sourceUrl": "https://models.dev/api.json",
+    "autoSync": true,
+    "ttlHours": 24,
+    "models": {}
   }
 }
 ```
@@ -137,6 +143,7 @@ Trihelm v1.11.0 在任何机器上零配置即可工作：自动从 `~/.claude/s
 - **`primaryCodingPool`**：`"auto"` 由自适应路由决定，也可固定为 `"cc"` / `"dsh"` / `"zcode"`。
 - **`pools[pool].family`**：`"auto"` 自动从本机 CLI 配置推断模型家族；也可显式指定（如 `"anthropic"`、`"openai"`、`"deepseek"`、`"google"`）以精确控制跨家族复查匹配。
 - **`pools[pool].defaultEffort`**：该编码池的甜点默认推理档位。
+- **`pricing`**：默认自动从 `https://models.dev/api.json` 拉取并精简缓存价格表（24 小时刷新、支持 ETag `304` 校验），统一计算 CC / Codex / DSH / ZCode 真实费用。可在 `pricing.models` 下把本地模型映射到 `models.dev` 条目（如 `"my-alias": "deepseek/deepseek-flash"`）、自定义每百万 Token 单价（`{ "input": 0.15, "output": 0.6, "cache_read": 0.003 }`），或把包月套餐标为 `{ "free": true }`。
 - **`controller.uiModel`**：初版 UI 任务（L1B）可选的模型；`null` 表示直接由当前主控模型处理、不弹询问。
 - **`controller.notes`**：自定义规则（如回复语言/风格），与内置规则一并遵守。
 
@@ -217,7 +224,7 @@ node install.mjs --uninstall --purge-data        # 卸载并清理本地任务�
 | 分类 | 工具 | 核心能力 |
 | :--- | :--- | :--- |
 | **状态与推荐** | `orchestrator_status` | 并行检查各后端（`cc`、`codex`、`dsh`、`zcode`）连通性、实时 `profile`（`effective`、`detected`、`activeCodingPools`、`availableBackends`、`profilePath`）、并发池负载、冷却状态，以及按 `taskType` / `preference` 给出的自适应多目标推荐。 |
-| **实时监控（MCP App）** | `trihelm_monitor`、`trihelm_monitor_snapshot` | 交互式实时监控面板（`ui://trihelm/monitor.html`，`text/html;profile=mcp-app`）与原始 JSON 快照，展示任务、池状态、冷却、模型遥测、路由统计、工作树和实时 profile。 |
+| **实时监控（MCP App）** | `trihelm_monitor`、`trihelm_monitor_snapshot` | 中英双语（`中/EN`）交互式实时监控面板（`ui://trihelm/monitor.html`，`text/html;profile=mcp-app`），支持发送前预览审核弹窗、一键同步 `models.dev` 价格表，以及任务、池状态、冷却、模型遥测、路由统计、工作树、计费与实时 profile 的 JSON 快照。 |
 | **DAG 编排** | `dag_run`、`dag_resume` | 多阶段/并行的 `worker` + 零模型 `shell` + 只读 `review` 节点，自动隔离 Worktree，支持 `patchNodes` / `addNodes` / `rewireDependencies` / `skipNodes` 断点续跑。 |
 | **Claude Code 池** | `cc_run`、`cc_close` | 零依赖并发 CLI 池、`--resume` 续聊、实时 `PreToolUse` 路径守卫（`hookBlocks`）、可选 `maxBudgetUsd`/`maxTurns`/`maxConsecutiveToolErrors` 上限、物理只读 `--tools` + `--json-schema` 复查、精确 4 项 Token 账单与异步后台。 |
 | **Codex / 复查 / 生图** | `codex_run`、`codex_review` | 角色别名 `model: "daily"` / `"heavy"` / `"image"`、自由 `reasoningEffort`、`verdictMode`、`taskType`、`images`、路径护栏、`taskId`/`acceptance` 与异步后台。 |
