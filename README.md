@@ -10,9 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.10.0"><img src="https://img.shields.io/badge/version-v1.10.0-2563eb" alt="Version v1.10.0" /></a>
+  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.11.0"><img src="https://img.shields.io/badge/version-v1.11.0-2563eb" alt="Version v1.11.0" /></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A518-339933" alt="Node.js >= 18" />
-  <img src="https://img.shields.io/badge/MCP%20tools-17-7c3aed" alt="17 MCP Tools" />
+  <img src="https://img.shields.io/badge/MCP%20tools-22-7c3aed" alt="22 MCP Tools" />
   <img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" />
 </p>
 
@@ -78,7 +78,7 @@ The zero-dependency installer automatically:
 2. Installs the single runtime dependency (`@openai/codex-sdk`) inside `server/`.
 3. Auto-detects `node`, `claude`, `codex`, `dsh`, and `zcode` on your system and merges `codex-dsh-orchestrator` into `~/.gemini/config/mcp_config.json` while preserving all existing MCP servers.
 
-> **Why `~/.gemini/config/mcp_config.json`?** Registering globally avoids an Antigravity plugin-bundled MCP loader issue where tool parameter schemas can drop to `null`, ensuring all 17 MCP tools load cleanly.
+> **Why `~/.gemini/config/mcp_config.json`?** Registering globally avoids an Antigravity plugin-bundled MCP loader issue where tool parameter schemas can drop to `null`, ensuring all 22 MCP tools load cleanly.
 
 Restart Antigravity (or reload MCP servers), then run a quick check:
 
@@ -106,7 +106,7 @@ Trihelm applies routing automatically (`rules/AGENTS.md` + `skills/orchestrate-r
 
 ## Personalization (`profile.json`) & Live Hot-Reload
 
-Trihelm v1.10.0 works out of the box on any machine with zero manual configuration: it auto-detects the Claude Code model family from `~/.claude/settings.json` (and DSH/ZCode defaults), inherits the Codex default from `~/.codex/config.toml` when profile fields are `null`, and only routes to backends that are actually installed and enabled.
+Trihelm v1.11.0 works out of the box on any machine with zero manual configuration: it auto-detects the Claude Code model family from `~/.claude/settings.json` (and DSH/ZCode defaults), inherits the Codex default from `~/.codex/config.toml` when profile fields are `null`, and only routes to backends that are actually installed and enabled. On top of that, v1.11 adds live `PreToolUse` scope enforcement and opt-in caps for `cc_run`, worktree checkpoints/rollback/atomic merge, multi-job `wait-job.mjs --any` wakeups, and the `trihelm_monitor` MCP App live monitor.
 
 To customize, edit the user-owned profile at **`profile.profilePath`** (`~/.gemini/antigravity/plugin_data/codex-dsh-orchestrator/profile.json`). It is **reloaded on demand** — changes take effect on the very next tool call with **no MCP restart** — and **survives all future `node install.mjs` upgrades**.
 
@@ -214,18 +214,19 @@ Optional environment overrides inside `codex-dsh-orchestrator.env` in `~/.gemini
 
 ---
 
-## MCP Tools (17 Total)
+## MCP Tools (22 Total)
 
 | Category | Tools | Key Features |
 | :--- | :--- | :--- |
 | **Diagnostics & Routing** | `orchestrator_status` | Parallel backend health probes (`cc`, `codex`, `dsh`, `zcode`), live `profile` (`effective`, `detected`, `activeCodingPools`, `availableBackends`, `profilePath`), pool stats, telemetry summary, cooldowns, and adaptive `routing` recommendations (optional `taskType` + `preference`). |
+| **Live Monitor (MCP App)** | `trihelm_monitor`, `trihelm_monitor_snapshot` | Interactive live monitor panel (`ui://trihelm/monitor.html`, `text/html;profile=mcp-app`) plus raw JSON snapshots of jobs, pools, cooldowns, model telemetry, routing stats, worktrees, and live profile. |
 | **DAG Orchestration** | `dag_run`, `dag_resume` | Multi-stage/parallel `worker` + zero-LLM `shell` + read-only `review` nodes, auto-worktree isolation, checkpointed resume with `patchNodes`/`addNodes`/`rewireDependencies`/`skipNodes`, `preference`, async jobs. |
-| **Claude Code Pool** | `cc_run`, `cc_close` | Zero-dependency concurrent CLI pool, `--resume` session continuity, pre-execution `forbiddenPaths` deny overlays, physical read-only `--tools` + `--json-schema` `verdictMode`, exact 4-metric tokens, `async`. |
+| **Claude Code Pool** | `cc_run`, `cc_close` | Zero-dependency concurrent CLI pool, `--resume` session continuity, live `PreToolUse` scope guard (`hookBlocks`), opt-in `maxBudgetUsd`/`maxTurns`/`maxConsecutiveToolErrors` caps, physical read-only `--tools` + `--json-schema` `verdictMode`, exact 4-metric tokens, `async`. |
 | **Codex / Review / Image** | `codex_run`, `codex_review` | Role aliases `model: "daily"` / `"heavy"` / `"image"`, freeform `reasoningEffort`, `verdictMode`, `taskType`, `images`, `allowedPaths`/`forbiddenPaths`, `taskId`/`acceptance`, `async`. |
 | **DeepSeek Harness** | `dsh_run`, `dsh_close` | Optional pooled ACP workers, session affinity, `verdictMode`, `taskType`, real-time scope enforcement, `async`. |
 | **ZCode** | `zcode_run`, `zcode_close` | Optional pooled `app-server` workers, large-context support, `verdictMode`, `taskType`, real-time scope enforcement, `async`. |
-| **Git Worktrees** | `worktree_create`, `worktree_list`, `worktree_cleanup` | Isolated parallel branches, `copyEnv`, `symlinkDirs`, non-redundant `potentialConflicts` check. |
-| **Async Jobs** | `job_status`, `job_cancel`, `job_list` | Durable 30-min background execution paired with `server/wait-job.mjs` event-driven wakeup; also covers `dag_run` / `dag_resume`. |
+| **Git Worktrees** | `worktree_create`, `worktree_list`, `worktree_cleanup`, `worktree_checkpoint`, `worktree_rollback`, `worktree_merge` | Isolated parallel branches, `copyEnv`, `symlinkDirs`, non-redundant `potentialConflicts` check, full-tree checkpoints/rollback, atomic sequential merge with optional verification and auto-rollback. |
+| **Async Jobs** | `job_status`, `job_cancel`, `job_list` | Durable 30-min background execution paired with `server/wait-job.mjs` (including `--any <jobIds...>`) event-driven wakeup; also covers `dag_run` / `dag_resume`. |
 
 ---
 

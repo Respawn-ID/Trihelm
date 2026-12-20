@@ -33,7 +33,7 @@ import {
 } from "./helpers.mjs";
 
 const WAIT_JOB_SCRIPT = WAIT_JOB_ENTRY;
-const EXPECTED_TOOL_COUNT = 17;
+const EXPECTED_TOOL_COUNT = 22;
 const CLEAN_PROCESS_ENV = { ...process.env };
 for (const key of [
   "ZCODE_DISABLED",
@@ -169,6 +169,98 @@ send({
     output_tokens: 45,
   },
   total_cost_usd: 0.0123,
+});
+`,
+    "utf8"
+  );
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
+function writeGuardMockClaude(tmpDir, logFile, { name = "claude-guard-mock.mjs" } = {}) {
+  const file = path.join(tmpDir, name);
+  fs.writeFileSync(
+    file,
+    `#!/usr/bin/env node
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+
+const LOG_FILE = ${JSON.stringify(logFile)};
+const args = process.argv.slice(2);
+
+function log(entry) {
+  fs.appendFileSync(LOG_FILE, JSON.stringify(entry) + "\\n", "utf8");
+}
+
+if (args.includes("--version")) {
+  process.stdout.write("2.1.0 (Claude Code guard mock)\\n");
+  process.exit(0);
+}
+
+const promptIdx = args.indexOf("-p");
+const prompt = promptIdx !== -1 ? String(args[promptIdx + 1] || "") : "";
+const modelIdx = args.indexOf("--model");
+const model = modelIdx !== -1 ? String(args[modelIdx + 1]) : "claude-guard-model";
+const sessionIdx = args.indexOf("--resume");
+const sessionId = sessionIdx !== -1 ? String(args[sessionIdx + 1]) : "cc-guard-session-1";
+const settingsIdx = args.indexOf("--settings");
+const settingsPath = settingsIdx !== -1 ? args[settingsIdx + 1] : null;
+let settings = null;
+try {
+  settings = settingsPath && fs.existsSync(settingsPath)
+    ? JSON.parse(fs.readFileSync(settingsPath, "utf8"))
+    : null;
+} catch {}
+log({ kind: "run", args, prompt, settings, settingsPath });
+const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+emit({ type: "system", subtype: "init", session_id: sessionId, model });
+
+if (prompt.includes("CC_GUARD_VIOLATION")) {
+  const command = settings?.hooks?.PreToolUse?.[0]?.hooks?.[0]?.command || null;
+  if (command) {
+    try {
+      execFileSync("/bin/sh", ["-c", command], {
+        input: JSON.stringify({
+          tool_name: "Write",
+          tool_input: { file_path: "unauthorized.txt" },
+          cwd: process.cwd(),
+        }),
+        encoding: "utf8",
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      log({ kind: "hook-exec", status: 0 });
+    } catch (err) {
+      log({
+        kind: "hook-exec",
+        status: typeof err.status === "number" ? err.status : 1,
+        stderr: String(err.stderr || ""),
+      });
+    }
+  }
+  // Simulate a write that slipped past the hook so scopeAudit reports a
+  // violation and rollbackOnScopeViolation restores the pre-turn checkpoint.
+  fs.writeFileSync(path.join(process.cwd(), "unauthorized.txt"), "violating write\\n", "utf8");
+}
+
+const response = prompt.includes("CC_GUARD_VIOLATION")
+  ? "CC_GUARD_RESPONSE"
+  : "CC_GUARD_OK:" + prompt;
+emit({
+  type: "assistant",
+  session_id: sessionId,
+  message: { id: "msg-guard-1", model, content: [{ type: "text", text: response }] },
+});
+emit({
+  type: "result",
+  subtype: "success",
+  is_error: false,
+  session_id: sessionId,
+  model,
+  result: response,
+  stop_reason: "end_turn",
+  usage: { input_tokens: 20, cache_read_input_tokens: 5, output_tokens: 10 },
+  total_cost_usd: 0.01,
 });
 `,
     "utf8"
@@ -966,7 +1058,7 @@ test("MCP strict taskType validation rejects invalid strings/numbers and accepts
   }
 });
 
-test("MCP stdio: initialize reports the package version, 17 tools, and strict multi-objective preference routing", async () => {
+test("MCP stdio: initialize reports the package version, 22 tools, and strict multi-objective preference routing", async () => {
   const tmpDir = makeTempDir("trihelm-v18-e2e-status-");
   const repoDir = path.join(tmpDir, "repo");
   const logFile = path.join(tmpDir, "dsh-prompts.log");
@@ -3685,7 +3777,7 @@ function cleanProfileEnv(extra = {}) {
   return { ...env, ...extra };
 }
 
-test("MCP E2E: orchestrator_status reports v1.10.0 profile and hot-reloads profile.json live", async () => {
+test("MCP E2E: orchestrator_status reports v1.11.0 profile and hot-reloads profile.json live", async () => {
   const tmpDir = makeTempDir("trihelm-v110-profile-status-");
   const absent = path.join(tmpDir, "absent-backend");
   const profilePath = path.join(tmpDir, "profile.json");
@@ -3701,12 +3793,12 @@ test("MCP E2E: orchestrator_status reports v1.10.0 profile and hot-reloads profi
 
   try {
     const init = await server.call("initialize", { protocolVersion: "2025-03-26" });
-    assert.equal(init.result.serverInfo.version, "1.10.0");
+    assert.equal(init.result.serverInfo.version, EXPECTED_VERSION);
 
     const first = readPayload(
       await server.call("tools/call", { name: "orchestrator_status", arguments: {} })
     );
-    assert.equal(first.version, "1.10.0");
+    assert.equal(first.version, EXPECTED_VERSION);
     assert.ok(first.profile, "orchestrator_status must expose profile");
     assert.equal(first.profile.profilePath, profilePath);
     assert.equal(first.profile.exists, false);
@@ -4250,5 +4342,304 @@ rl.on("line", (line) => {
   } finally {
     await server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio E2E: worktree_checkpoint, worktree_rollback, and worktree_merge work over MCP", async () => {
+  const { root, repoDir } = makeTempGitRepo({
+    prefix: "trihelm-v111-worktree-tools-",
+    files: {
+      "README.md": "# Worktree tools\n",
+      "src/a.js": "export const a = 1;\n",
+    },
+  });
+  const runtimeDir = path.join(root, "runtime");
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const absent = path.join(root, "absent-backend");
+  const server = startMcpServer(
+    baseEnv(runtimeDir, { dshBin: absent, zcodeBin: absent, codexBin: absent })
+  );
+  const call = server.call;
+
+  try {
+    await call("initialize", { protocolVersion: "2025-03-26" });
+    const listed = await call("tools/list", {});
+    assertToolList(listed, [
+      "worktree_checkpoint",
+      "worktree_rollback",
+      "worktree_merge",
+      "trihelm_monitor",
+      "trihelm_monitor_snapshot",
+    ]);
+
+    const created = readPayload(
+      await call("tools/call", {
+        name: "worktree_create",
+        arguments: { repoCwd: repoDir, name: "wt-tools" },
+      })
+    );
+    const worktreePath = fs.realpathSync(created.worktreePath);
+
+    const checkpoint = readPayload(
+      await call("tools/call", {
+        name: "worktree_checkpoint",
+        arguments: { repoCwd: repoDir, worktreePath, label: "before-edit" },
+      })
+    );
+    assert.match(checkpoint.checkpointId, /^cp-/);
+    assert.match(checkpoint.ref, /^refs\/trihelm\/checkpoints\//);
+    assert.equal(checkpoint.worktreePath, worktreePath);
+    assert.equal(checkpoint.label, "before-edit");
+
+    // Dirty the linked worktree (tracked edit + new untracked file), then roll back.
+    fs.writeFileSync(path.join(worktreePath, "src/a.js"), "export const a = 2;\n", "utf8");
+    fs.writeFileSync(path.join(worktreePath, "new-file.txt"), "new\n", "utf8");
+    const rolledBack = readPayload(
+      await call("tools/call", {
+        name: "worktree_rollback",
+        arguments: { repoCwd: repoDir, worktreePath, checkpointId: checkpoint.checkpointId },
+      })
+    );
+    assert.equal(rolledBack.rolledBack, true);
+    assert.equal(rolledBack.checkpointId, checkpoint.checkpointId);
+    assert.equal(
+      fs.readFileSync(path.join(worktreePath, "src/a.js"), "utf8"),
+      "export const a = 1;\n"
+    );
+    assert.equal(fs.existsSync(path.join(worktreePath, "new-file.txt")), false);
+
+    // Commit a clean change in the linked worktree and merge it atomically.
+    fs.writeFileSync(path.join(worktreePath, "src/a.js"), "export const a = 3;\n", "utf8");
+    execFileSync("git", ["add", "-A"], { cwd: worktreePath });
+    execFileSync("git", ["commit", "-q", "-m", "feat: linked worktree change"], {
+      cwd: worktreePath,
+    });
+
+    const merged = readPayload(
+      await call("tools/call", {
+        name: "worktree_merge",
+        arguments: {
+          repoCwd: repoDir,
+          worktreePaths: [worktreePath],
+          verifyCommand: `"${process.execPath}" -e "process.exit(0)"`,
+          verifyMode: "final",
+          autoRollbackOnFailure: true,
+        },
+      })
+    );
+    assert.equal(merged.ok, true);
+    assert.equal(merged.merged.length, 1);
+    assert.equal(merged.merged[0].worktreePath, worktreePath);
+    assert.equal(merged.merged[0].status, "merged");
+    assert.equal(
+      fs.readFileSync(path.join(repoDir, "src/a.js"), "utf8"),
+      "export const a = 3;\n"
+    );
+
+    // Unknown checkpoints surface as MCP errors rather than crashing the server.
+    const badRollback = await call("tools/call", {
+      name: "worktree_rollback",
+      arguments: { repoCwd: repoDir, worktreePath, checkpointId: "cp-does-not-exist" },
+    });
+    assert.equal(badRollback.result.isError, true);
+    assert.match(badRollback.result.content[0].text, /Checkpoint not found/);
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio E2E: cc_run cap validation, live scope guard, autoCheckpoint rollback, and DAG forwarding", async () => {
+  const { root, repoDir } = makeTempGitRepo({
+    prefix: "trihelm-v111-cc-guard-",
+    files: {
+      "README.md": "# CC guard\n",
+      "src/a.js": "export const a = 1;\n",
+    },
+  });
+  const runtimeDir = path.join(root, "runtime");
+  fs.mkdirSync(runtimeDir, { recursive: true });
+  const absent = path.join(root, "absent-backend");
+  const logFile = path.join(root, "cc-guard.log");
+  const mockClaude = writeGuardMockClaude(root, logFile);
+
+  const server = startMcpServer(
+    baseEnv(runtimeDir, {
+      dshBin: absent,
+      zcodeBin: absent,
+      codexBin: absent,
+      claudeBin: mockClaude,
+    })
+  );
+  const call = server.call;
+
+  try {
+    await call("initialize", { protocolVersion: "2025-03-26" });
+
+    // Invalid opt-in caps / checkpoint controls are rejected synchronously.
+    const invalidCases = [
+      { maxBudgetUsd: 0 },
+      { maxBudgetUsd: -1 },
+      { maxBudgetUsd: null },
+      { maxBudgetUsd: "0.5" },
+      { maxTurns: 0 },
+      { maxTurns: 1.5 },
+      { maxTurns: null },
+      { maxConsecutiveToolErrors: 0 },
+      { maxConsecutiveToolErrors: -2 },
+      { enableScopeHook: "yes" },
+      { enableScopeHook: null },
+      { autoCheckpoint: "true" },
+      { rollbackOnScopeViolation: 1 },
+    ];
+    for (const bad of invalidCases) {
+      const res = await call("tools/call", {
+        name: "cc_run",
+        arguments: { prompt: "CC_BAD_CAPS", cwd: repoDir, ...bad },
+      });
+      assert.equal(res.result.isError, true, `expected validation error for ${JSON.stringify(bad)}`);
+      assert.match(res.result.content[0].text, /Invalid (max|enable|auto|rollback)/);
+    }
+    assert.equal(readLog(logFile).length, 0, "invalid caps must not spawn claude");
+
+    const created = readPayload(
+      await call("tools/call", {
+        name: "worktree_create",
+        arguments: { repoCwd: repoDir, name: "cc-guard" },
+      })
+    );
+    const worktreePath = fs.realpathSync(created.worktreePath);
+
+    // Synchronous write turn: PreToolUse hook records a block, the forbidden
+    // file write triggers scopeAudit violation, and auto rollback restores the
+    // pre-turn checkpoint.
+    const syncRes = await call("tools/call", {
+      name: "cc_run",
+      arguments: {
+        prompt: "CC_GUARD_VIOLATION",
+        cwd: worktreePath,
+        permissionPolicy: "allow_all",
+        allowedPaths: ["src/"],
+        model: "claude-guard-mock",
+        maxBudgetUsd: 0.05,
+        maxTurns: 5,
+        maxConsecutiveToolErrors: 2,
+        enableScopeHook: true,
+        autoCheckpoint: true,
+        rollbackOnScopeViolation: true,
+        async: false,
+        timeoutMs: 20_000,
+      },
+    });
+    assert.notEqual(syncRes.result.isError, true, syncRes.result.content?.[0]?.text);
+    const payload = readPayload(syncRes);
+    assert.match(payload.checkpointId, /^cp-/);
+    assert.equal(payload.rolledBack, true);
+    assert.equal(payload.rollbackInfo.rolledBack, true);
+    assert.equal(payload.rollbackInfo.checkpointId, payload.checkpointId);
+    assert.equal(payload.assistantTurns, 1);
+    assert.equal(payload.hookBlocks.length, 1);
+    assert.equal(payload.hookBlocks[0].toolName, "Write");
+    assert.deepEqual(payload.hookBlocks[0].paths, ["unauthorized.txt"]);
+    assert.ok(
+      payload.scopeAudit.violations.some((violation) => violation.path === "unauthorized.txt"),
+      "expected scopeAudit violation for unauthorized.txt"
+    );
+    assert.equal(fs.existsSync(path.join(worktreePath, "unauthorized.txt")), false);
+    assert.equal(
+      execFileSync("git", ["status", "--porcelain"], { cwd: worktreePath, encoding: "utf8" }).trim(),
+      "",
+      "rollback must restore the pre-turn worktree state"
+    );
+
+    const syncLogs = readLog(logFile).map((line) => JSON.parse(line));
+    const syncRun = syncLogs.find(
+      (entry) => entry.kind === "run" && entry.prompt.includes("CC_GUARD_VIOLATION")
+    );
+    assert.ok(syncRun, "expected mock claude run log");
+    assert.ok(syncRun.args.includes("--max-budget-usd"));
+    assert.equal(syncRun.args[syncRun.args.indexOf("--max-budget-usd") + 1], "0.05");
+    assert.ok(syncRun.settings?.hooks?.PreToolUse?.length >= 1, "scope hook settings expected");
+    assert.ok(
+      syncLogs.some((entry) => entry.kind === "hook-exec" && entry.status === 2),
+      "PreToolUse hook should hard-block with exit code 2"
+    );
+
+    // Async write turn surfaces checkpointId/rolledBack/hookBlocks/assistantTurns
+    // on both progress snapshots and the terminal result.
+    const asyncStart = readPayload(
+      await call("tools/call", {
+        name: "cc_run",
+        arguments: {
+          prompt: "CC_GUARD_VIOLATION",
+          cwd: worktreePath,
+          permissionPolicy: "allow_all",
+          allowedPaths: ["src/"],
+          model: "claude-guard-mock",
+          autoCheckpoint: true,
+          rollbackOnScopeViolation: true,
+          async: true,
+        },
+      })
+    );
+    let asyncJob = null;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      asyncJob = readPayload(
+        await call("tools/call", {
+          name: "job_status",
+          arguments: { jobId: asyncStart.jobId, waitSeconds: 10 },
+        })
+      );
+      if (asyncJob.status === "completed" || asyncJob.status === "failed") break;
+    }
+    assert.equal(asyncJob.status, "completed");
+    assert.match(asyncJob.result.checkpointId, /^cp-/);
+    assert.equal(asyncJob.result.rolledBack, true);
+    assert.equal(asyncJob.result.hookBlocks.length, 1);
+    assert.equal(asyncJob.result.assistantTurns, 1);
+    assert.equal(asyncJob.progress.checkpointId, asyncJob.result.checkpointId);
+    assert.equal(asyncJob.progress.rolledBack, true);
+    assert.equal(asyncJob.progress.hookBlocks.length, 1);
+    assert.equal(asyncJob.progress.assistantTurns, 1);
+    assert.equal(fs.existsSync(path.join(worktreePath, "unauthorized.txt")), false);
+
+    // DAG worker nodes forward CC caps + scope-hook controls to the backend.
+    const dagRes = await call(
+      "tools/call",
+      {
+        name: "dag_run",
+        arguments: {
+          cwd: repoDir,
+          async: false,
+          timeoutMs: 60_000,
+          nodes: [
+            {
+              id: "cc-capped",
+              kind: "worker",
+              backend: "cc",
+              permissionPolicy: "read_only",
+              prompt: "CC_DAG_CAPS",
+              maxBudgetUsd: 0.75,
+              maxTurns: 3,
+              maxConsecutiveToolErrors: 2,
+              enableScopeHook: true,
+            },
+          ],
+        },
+      },
+      60_000
+    );
+    const dag = readPayload(dagRes);
+    assert.equal(dag.status, "completed");
+    assert.equal(dag.nodes[0].status, "completed");
+    const dagRun = readLog(logFile)
+      .map((line) => JSON.parse(line))
+      .find((entry) => entry.kind === "run" && entry.prompt.includes("CC_DAG_CAPS"));
+    assert.ok(dagRun, "expected DAG cc worker to spawn the mock claude");
+    assert.ok(dagRun.args.includes("--max-budget-usd"));
+    assert.equal(dagRun.args[dagRun.args.indexOf("--max-budget-usd") + 1], "0.75");
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

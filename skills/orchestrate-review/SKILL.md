@@ -2,7 +2,7 @@
 name: orchestrate-review
 description: >-
   Universal, profile-driven multi-model orchestration playbook for Antigravity
-  (v1.10.0): reads live `profile.json` / `orchestrator_status` to route across
+  (v1.11.0): reads live `profile.json` / `orchestrator_status` to route across
   any configured combination of pooled Claude Code CLI (`cc_run`), DSH
   (`dsh_run`), ZCode (`zcode_run`), and Codex CLI role aliases
   (`model: "daily"` / `"heavy"` / `"image"`), with pre-flight complexity triage
@@ -15,7 +15,7 @@ description: >-
   verify-before-rework triage.
 ---
 
-# 主控自主路由、多模型协作与验收规范（Trihelm v1.10.0）
+# 主控自主路由、多模型协作与验收规范（Trihelm v1.11.0）
 
 Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派单、Worktree 隔离与串行合并、失败升级、确定性检查与独立复查）**，按本机实时配置统筹任意可用后端组合：**L1A 并发编码池**（`cc_run` / `dsh_run` / `zcode_run`，各自启用与可用状态以运行时为准）、**Codex CLI 角色别名**（`model: "daily"` 日常主力 / `"heavy"` 低频重型外脑 / `"image"` 生图）、以及 **Antigravity 本体模型**。不再假定任何个人模型名、禁用开关或固定主池。
 
@@ -32,6 +32,8 @@ Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派
 > **v1.9.0 更新**：新增零依赖 **Claude Code 3 路并发池（`cc_run` / `cc_close`，`server/lib/cc-pool.mjs`）**——写任务自动将 `forbiddenPaths` 注入临时 `permissions.deny` 做事前硬拦截，只读/复查模式强制 `--tools Read,Grep,Glob` + `--json-schema` 物理只读与结构化输出，精确 4 项 Token 账单写入遥测；新增对称的 `CC_DISABLED` / `DSH_DISABLED` / `ZCODE_DISABLED` 软停用开关（零子进程启动，自动退出路由与 DAG）。
 
 > **v1.10.0 通用化**：新增 **`profile.json` 实时配置**（默认路径 `~/.gemini/antigravity/plugin_data/codex-dsh-orchestrator/profile.json`，即 `profile.profilePath`），按需热加载、无需重启 MCP。零配置自动探测 `~/.claude/settings.json` 的模型与家族、`~/.codex/config.toml` 的默认模型；Codex 支持角色别名 `"daily"` / `"heavy"` / `"image"` 与自由档位 `reasoningEffort`；跨家族复查改为读取 `profile.effective.pools[pool].family` 自动判断，任何后端组合都能正确工作。
+
+> **v1.11.0 安全护栏与观测**：`cc_run` 写任务默认启用实时 `PreToolUse` 路径守卫（越界写操作当场拦截，返回 `hookBlocks`），并支持可选 `maxBudgetUsd` / `maxTurns` / `maxConsecutiveToolErrors` 上限（默认不限制；触发上限时保留部分改动与 `sessionId` 便于续跑）；新增 `worktree_checkpoint` / `worktree_rollback`（及 `autoCheckpoint` / `rollbackOnScopeViolation` 自动快照回滚）与原子串行合并 `worktree_merge`；多任务等待推荐 `wait-job.mjs --any <jobIds...>`；新增 `trihelm_monitor` / `trihelm_monitor_snapshot`（MCP App 实时监控面板）查看任务、池、冷却、遥测与工作树。
 
 ---
 
@@ -219,14 +221,14 @@ await codex_review({ cwd, model: "daily", reasoningEffort: "medium", uncommitted
      - 用后台 `run_command` 启动该命令（`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 600`）然后直接结束本轮挂起等待；
      - 任务落盘进入终态后 `wait-job.mjs` 在 **100ms 内退出**，Antigravity 自动收到完成唤醒通知，再调用 `job_status(jobId, waitSeconds: 0)` 取完整结果（自带 MCP 进程存活保护，不会死等）。
   2. **大输出自动瘦身与报错优先摘录**：超长响应（默认 >16,000 字符）会自动落盘到 `outputFile` 并附上总行数 `outputTotalLines`，同时从省略段落中优先摘出关键报错行；`codex_run` 冗长的成功命令轨迹也会自动合并统计（失败命令原样保留）。主控按需用自带 `read_file(outputFile, StartLine, EndLine)` 分段查看细节。
-  3. **运维与观测**：方向跑偏或用户喊停时调用 `job_cancel(jobId)` 精准中止；`job_list()` 查看任务；`orchestrator_status()` 查看实时 `profile`、连通性、并发池、**自适应路由建议 `routing`**、**跨窗口共享的 `telemetry.activeCooldowns`**、返工统计、活跃循环警告及当日各模型调用频次/token 统计。
+  3. **运维与观测**：方向跑偏或用户喊停时调用 `job_cancel(jobId)` 精准中止；`job_list()` 查看任务；`trihelm_monitor()` 打开 MCP App 实时侧栏/侧边面板（任务、池状态、冷却、模型遥测、路由统计与工作树）；`orchestrator_status()` 查看实时 `profile`、连通性、并发池、**自适应路由建议 `routing`**、**跨窗口共享的 `telemetry.activeCooldowns`**、返工统计、活跃循环警告及当日各模型调用频次/token 统计。
 
 ---
 
 ## 七、核心协作与验收流程
 
 ### 1. 单轨道开发 + 先跑本地检查 + 分级独立复查
-1. **带护栏派单**：写任务必传 `allowedPaths` / `forbiddenPaths`；未开 Worktree 时严禁两方同时写同一 `cwd`。
+1. **带护栏派单**：写任务必传 `allowedPaths` / `forbiddenPaths`；`cc_run` 写任务可用实时 `PreToolUse` 守卫（默认开启）与可选上限 `maxTurns` / `maxBudgetUsd` / `maxConsecutiveToolErrors`（默认不限；命中上限保留部分改动与 `sessionId`，提高上限后续跑）；未开 Worktree 时严禁两方同时写同一 `cwd`。
 2. **先跑本地检查 + 防止乱改原有测试**：
    - 主控先核对 `scopeAudit.violations`、`scopeAudit.diffStat`（各文件增删行数，及 DSH `deniedActions`）和 `git diff`；
    - **禁止偷懒改坏原有测试**：修 Bug 或重构时，不能让外派模型通过删减或放宽原有测试来勉强跑通；需要时把已有测试目录放进 `forbiddenPaths`，并在结束后检查 `scopeAudit.changedFiles`；
@@ -259,7 +261,7 @@ await codex_review({ cwd, model: "daily", reasoningEffort: "medium", uncommitted
 1. **建隔离区**：调用 `worktree_create(repoCwd, name, symlinkDirs: [...])` 获取独立 `worktreePath` 与 `orch/*` 分支（默认不复制 `.env*`，仅在用户明确需要时再传 `copyEnv: true`）。
 2. **真并行派发**：将各自 `worktreePath` 作为 `cwd`、各自模块路径作为 `allowedPaths`，并发派发多路 L1A worker（`cc_run` / `dsh_run` / `zcode_run`，`async: true`；需要时可辅以 `codex_run(..., async: true)`），互不抢同一个 `cwd`。多池可用时按池分散负载，单池可用时利用其并发槽。
 3. **独立验收**：各轨道在对应 `worktreePath` 内先跑确定性测试，再按上方模型家族对照表换另一个家族的后端做 `verdictMode: true` 只读复查。
-4. **冲突预检 + 主控串行合并与清理**：合并前先调用 `worktree_list(repoCwd)` 检查 `mergeWithMain` 和 `potentialConflicts`（已提交的干净分支走只读 `git merge-tree` 真冲突检查，有未提交改动时自动退回文件名重合检查，绝不重复报两套）；**绝不让子 Agent 自动解合并冲突**；由主控在主仓库逐一审 diff 并串行合并/cherry-pick，最后调用 `worktree_cleanup(repoCwd, worktreePath, deleteBranch: true)` 清理现场。
+4. **冲突预检 + 主控串行合并与清理**：合并前先调用 `worktree_list(repoCwd)` 检查 `mergeWithMain` 和 `potentialConflicts`（已提交的干净分支走只读 `git merge-tree` 真冲突检查，有未提交改动时自动退回文件名重合检查，绝不重复报两套）；需要快照/回退时用 `worktree_checkpoint` / `worktree_rollback`（或派单时传 `autoCheckpoint: true` / `rollbackOnScopeViolation: true`）；**绝不让子 Agent 自动解合并冲突**；由主控在主仓库逐一审 diff 后用 `worktree_merge(repoCwd, worktreePaths, verifyCommand?, verifyMode?, autoRollbackOnFailure?, cleanupAfterMerge?)` 原子串行合并（失败自动回滚），最后用 `worktree_cleanup(repoCwd, worktreePath, deleteBranch: true)` 清理现场。
 
 ### 3. 实时配置自调（`profile.json` 热加载）
 - `profile.json` 位于 `profile.profilePath`（默认 `~/.gemini/antigravity/plugin_data/codex-dsh-orchestrator/profile.json`），按需热加载，**改完下一次工具调用即生效，无需重启 MCP**。

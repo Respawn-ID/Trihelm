@@ -10,9 +10,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.10.0"><img src="https://img.shields.io/badge/version-v1.10.0-2563eb" alt="Version v1.10.0" /></a>
+  <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.11.0"><img src="https://img.shields.io/badge/version-v1.11.0-2563eb" alt="Version v1.11.0" /></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A518-339933" alt="Node.js >= 18" />
-  <img src="https://img.shields.io/badge/MCP%20%E5%B7%A5%E5%85%B7-17-7c3aed" alt="17 个 MCP 工具" />
+  <img src="https://img.shields.io/badge/MCP%20%E5%B7%A5%E5%85%B7-22-7c3aed" alt="22 个 MCP 工具" />
   <img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT 协议" />
 </p>
 
@@ -78,7 +78,7 @@ node install.mjs
 2. 在 `server/` 中安装唯一运行依赖 `@openai/codex-sdk`；
 3. 自动探测本机的 `node`、`claude`、`codex`、`dsh`、`zcode` 路径，将 `codex-dsh-orchestrator` 安全合并进 `~/.gemini/config/mcp_config.json`，完整保留你已有的其他 MCP 配置。
 
-> **为什么注册在全局 `mcp_config.json`？** 这样可以绕开 Antigravity 插件内置 MCP 加载器偶尔丢失工具参数定义的问题，保证全部 17 个工具稳定可用。
+> **为什么注册在全局 `mcp_config.json`？** 这样可以绕开 Antigravity 插件内置 MCP 加载器偶尔丢失工具参数定义的问题，保证全部 22 个工具稳定可用。
 
 重启 Antigravity（或重载 MCP Server）后，在对话里问一句 **“检查编排器状态”** 即可验活。
 
@@ -104,7 +104,7 @@ node install.mjs
 
 ## 个性化配置（`profile.json`）与实时热加载
 
-Trihelm v1.10.0 在任何机器上零配置即可工作：自动从 `~/.claude/settings.json` 推断 Claude Code 的模型家族（以及 DSH/ZCode 默认配置），当 profile 字段为 `null` 时继承 `~/.codex/config.toml` 的默认模型，并且只会路由到本机实际安装且启用的后端。
+Trihelm v1.11.0 在任何机器上零配置即可工作：自动从 `~/.claude/settings.json` 推断 Claude Code 的模型家族（以及 DSH/ZCode 默认配置），当 profile 字段为 `null` 时继承 `~/.codex/config.toml` 的默认模型，并且只会路由到本机实际安装且启用的后端。v1.11 还新增了 `cc_run` 实时 `PreToolUse` 路径守卫与可选上限、工作树快照/回滚/原子合并、`wait-job.mjs --any` 多任务唤醒，以及 `trihelm_monitor` MCP App 实时监控面板。
 
 如需自定义，直接编辑归用户所有的配置文件 **`profile.profilePath`**（`~/.gemini/antigravity/plugin_data/codex-dsh-orchestrator/profile.json`）。它**按需热加载**——改完下一次工具调用立即生效，**无需重启 MCP**——并且**在所有后续 `node install.mjs` 升级中都会保留**。
 
@@ -212,18 +212,19 @@ node install.mjs --uninstall --purge-data        # 卸载并清理本地任务�
 
 ---
 
-## 提供的 17 个 MCP 工具
+## 提供的 22 个 MCP 工具
 
 | 分类 | 工具 | 核心能力 |
 | :--- | :--- | :--- |
 | **状态与推荐** | `orchestrator_status` | 并行检查各后端（`cc`、`codex`、`dsh`、`zcode`）连通性、实时 `profile`（`effective`、`detected`、`activeCodingPools`、`availableBackends`、`profilePath`）、并发池负载、冷却状态，以及按 `taskType` / `preference` 给出的自适应多目标推荐。 |
+| **实时监控（MCP App）** | `trihelm_monitor`、`trihelm_monitor_snapshot` | 交互式实时监控面板（`ui://trihelm/monitor.html`，`text/html;profile=mcp-app`）与原始 JSON 快照，展示任务、池状态、冷却、模型遥测、路由统计、工作树和实时 profile。 |
 | **DAG 编排** | `dag_run`、`dag_resume` | 多阶段/并行的 `worker` + 零模型 `shell` + 只读 `review` 节点，自动隔离 Worktree，支持 `patchNodes` / `addNodes` / `rewireDependencies` / `skipNodes` 断点续跑。 |
-| **Claude Code 池** | `cc_run`、`cc_close` | 零依赖并发 CLI 池、`--resume` 续聊、事前 `forbiddenPaths` deny 拦截、物理只读 `--tools` + `--json-schema` 复查、精确 4 项 Token 账单与异步后台。 |
+| **Claude Code 池** | `cc_run`、`cc_close` | 零依赖并发 CLI 池、`--resume` 续聊、实时 `PreToolUse` 路径守卫（`hookBlocks`）、可选 `maxBudgetUsd`/`maxTurns`/`maxConsecutiveToolErrors` 上限、物理只读 `--tools` + `--json-schema` 复查、精确 4 项 Token 账单与异步后台。 |
 | **Codex / 复查 / 生图** | `codex_run`、`codex_review` | 角色别名 `model: "daily"` / `"heavy"` / `"image"`、自由 `reasoningEffort`、`verdictMode`、`taskType`、`images`、路径护栏、`taskId`/`acceptance` 与异步后台。 |
 | **DeepSeek Harness** | `dsh_run`、`dsh_close` | 可选 ACP 并发池、会话亲和、`verdictMode`、`taskType`、实时路径拦截与异步后台。 |
 | **ZCode** | `zcode_run`、`zcode_close` | 可选 `app-server` 并发池、大上下文支持、`verdictMode`、`taskType`、实时路径拦截与异步后台。 |
-| **Git 并行隔离** | `worktree_create`、`worktree_list`、`worktree_cleanup` | 独立并行分支、`copyEnv`、`symlinkDirs` 与无重复的合并冲突预检。 |
-| **异步后台任务** | `job_status`、`job_cancel`、`job_list` | 30 分钟长任务持久化管理，配合 `server/wait-job.mjs` 实现零轮询自动唤醒；`dag_run` / `dag_resume` 也走这套。 |
+| **Git 并行隔离** | `worktree_create`、`worktree_list`、`worktree_cleanup`、`worktree_checkpoint`、`worktree_rollback`、`worktree_merge` | 独立并行分支、`copyEnv`、`symlinkDirs`、无重复的合并冲突预检、完整工作树快照/回滚，以及带可选校验与失败自动回滚的原子串行合并。 |
+| **异步后台任务** | `job_status`、`job_cancel`、`job_list` | 30 分钟长任务持久化管理，配合 `server/wait-job.mjs`（支持 `--any <jobIds...>`）实现零轮询自动唤醒；`dag_run` / `dag_resume` 也走这套。 |
 
 ---
 

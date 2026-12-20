@@ -1,0 +1,339 @@
+// MCP Apps live monitor coverage: initialize capabilities, monitor resource
+// listing/reading (including TRIHELM_MONITOR_HTML override and fallback), tool
+// metadata, and structuredContent snapshots over real MCP stdio JSON-RPC.
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+
+import {
+  EXPECTED_VERSION,
+  baseEnv,
+  makeTempDir,
+  makeTempGitRepo,
+  readPayload,
+  startMcpServer,
+  writeMockCodex,
+} from "./helpers.mjs";
+
+const MONITOR_URI = "ui://trihelm/monitor.html";
+const MONITOR_MIME = "text/html;profile=mcp-app";
+
+function monitorEnv(tmpDir, extra = {}) {
+  return {
+    ...baseEnv(tmpDir, {
+      dshBin: path.join(tmpDir, "absent-dsh"),
+      zcodeBin: path.join(tmpDir, "absent-zcode"),
+      codexBin: path.join(tmpDir, "absent-codex"),
+    }),
+    CLAUDE_BIN: path.join(tmpDir, "absent-claude"),
+    ...extra,
+  };
+}
+
+function assertSnapshotShape(snapshot) {
+  assert.equal(typeof snapshot.generatedAt, "string");
+  assert.ok(Number.isFinite(Date.parse(snapshot.generatedAt)));
+  assert.equal(snapshot.version, EXPECTED_VERSION);
+
+  assert.deepEqual(
+    Object.keys(snapshot.summary).sort(),
+    [
+      "activeCooldownCount",
+      "cacheHitRatePct",
+      "cancelledJobs",
+      "completedJobs",
+      "failedJobs",
+      "reworkCallsToday",
+      "runningJobs",
+      "totalCachedTokensToday",
+      "totalCallsToday",
+      "totalCostUsdToday",
+      "totalInputTokensToday",
+      "totalJobs",
+      "totalOutputTokensToday",
+      "verdictRejectionsToday",
+    ].sort()
+  );
+
+  assert.ok(Array.isArray(snapshot.pools));
+  assert.deepEqual(
+    snapshot.pools.map((pool) => pool.id),
+    ["cc", "codex", "dsh", "zcode"]
+  );
+  for (const pool of snapshot.pools) {
+    assert.deepEqual(
+      Object.keys(pool).sort(),
+      [
+        "available",
+        "boundSessions",
+        "busyWorkers",
+        "enabled",
+        "family",
+        "id",
+        "label",
+        "maxConcurrency",
+        "queuedWaiters",
+        "todayCalls",
+        "version",
+      ].sort()
+    );
+  }
+
+  assert.ok(Array.isArray(snapshot.cooldowns));
+  assert.ok(Array.isArray(snapshot.jobs));
+  assert.ok(Array.isArray(snapshot.todayByModel));
+  assert.ok(Array.isArray(snapshot.routingStats));
+  assert.ok(Array.isArray(snapshot.worktrees));
+
+  assert.deepEqual(
+    Object.keys(snapshot.profile).sort(),
+    [
+      "activeCodingPools",
+      "availableBackends",
+      "codexDailyEffort",
+      "codexDailyModel",
+      "codexHeavyEffort",
+      "codexHeavyModel",
+      "codexImageModel",
+      "primaryCodingPool",
+      "profilePath",
+      "uiModel",
+    ].sort()
+  );
+  assert.ok(JSON.stringify(snapshot).length < 200_000);
+}
+
+test("MCP Apps: resources capability, monitor HTML fallback/override, tool metadata, and snapshot shapes", async () => {
+  const tmpDir = makeTempDir("trihelm-monitor-");
+  const server = startMcpServer(
+    monitorEnv(tmpDir, {
+      TRIHELM_MONITOR_HTML: "",
+    })
+  );
+  const call = server.call;
+
+  try {
+    const init = await call("initialize", { protocolVersion: "2025-03-26" });
+    assert.equal(init.result.serverInfo.version, EXPECTED_VERSION);
+    assert.equal(typeof init.result.capabilities.tools, "object");
+    assert.equal(typeof init.result.capabilities.resources, "object");
+
+    // Resource listing advertises the MCP App HTML with the MCP App MIME.
+    const listedResources = await call("resources/list", {});
+    assert.ok(Array.isArray(listedResources.result.resources));
+    const resource = listedResources.result.resources.find((r) => r.uri === MONITOR_URI);
+    assert.ok(resource, "monitor resource must be listed");
+    assert.equal(resource.mimeType, MONITOR_MIME);
+    assert.equal(resource.name, "Trihelm Monitor");
+    assert.equal(typeof resource.description, "string");
+    assert.equal(resource._meta?.ui?.prefersBorder, false);
+
+    // With no bundled UI and no override, resources/read serves the fallback HTML.
+    const readFallback = await call("resources/read", { uri: MONITOR_URI });
+    assert.equal(readFallback.error, undefined);
+    const fallbackContent = readFallback.result.contents[0];
+    assert.equal(fallbackContent.uri, MONITOR_URI);
+    assert.equal(fallbackContent.mimeType, MONITOR_MIME);
+    assert.match(fallbackContent.text, /<!doctype html>/i);
+    assert.match(fallbackContent.text, /Trihelm Monitor UI bundle not found/);
+    assert.equal(fallbackContent._meta?.ui?.prefersBorder, false);
+
+    // Unknown resources are rejected with JSON-RPC -32602.
+    const badResource = await call("resources/read", { uri: "ui://trihelm/unknown.html" });
+    assert.equal(badResource.error?.code, -32602);
+    assert.match(badResource.error?.message || "", /Resource not found/);
+
+    // tools/list advertises all 22 tools with MCP App metadata for the monitor.
+    const listedTools = await call("tools/list", {});
+    const tools = listedTools.result.tools;
+    assert.equal(tools.length, 22);
+    const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+
+    for (const name of [
+      "worktree_checkpoint",
+      "worktree_rollback",
+      "worktree_merge",
+      "trihelm_monitor",
+      "trihelm_monitor_snapshot",
+    ]) {
+      assert.ok(byName[name], `missing tool ${name}`);
+    }
+
+    assert.equal(byName.trihelm_monitor._meta?.ui?.resourceUri, MONITOR_URI);
+    const entrypoints = byName.trihelm_monitor._meta?.["com.google.antigravity/ui"]?.entrypoints;
+    assert.ok(Array.isArray(entrypoints));
+    assert.deepEqual(
+      entrypoints.map((entry) => entry.type),
+      ["aux_pane", "global"]
+    );
+    assert.ok(entrypoints.every((entry) => entry.title === "Trihelm Monitor"));
+    assert.deepEqual(byName.trihelm_monitor_snapshot._meta?.ui?.visibility, ["app"]);
+
+    // cc_run schema exposes opt-in caps and checkpoint/rollback controls.
+    const ccProps = byName.cc_run.inputSchema.properties;
+    assert.equal(ccProps.maxBudgetUsd.type, "number");
+    assert.equal(ccProps.maxTurns.type, "integer");
+    assert.equal(ccProps.maxConsecutiveToolErrors.type, "integer");
+    assert.equal(ccProps.enableScopeHook.type, "boolean");
+    assert.equal(ccProps.autoCheckpoint.type, "boolean");
+    assert.equal(ccProps.rollbackOnScopeViolation.type, "boolean");
+    for (const workerTool of ["codex_run", "dsh_run", "zcode_run", "cc_run"]) {
+      const props = byName[workerTool].inputSchema.properties;
+      assert.equal(props.autoCheckpoint.type, "boolean", `${workerTool} autoCheckpoint`);
+      assert.equal(
+        props.rollbackOnScopeViolation.type,
+        "boolean",
+        `${workerTool} rollbackOnScopeViolation`
+      );
+    }
+    const dagNodeProps = byName.dag_run.inputSchema.properties.nodes.items.properties;
+    for (const field of [
+      "maxBudgetUsd",
+      "maxTurns",
+      "maxConsecutiveToolErrors",
+      "enableScopeHook",
+      "autoCheckpoint",
+      "rollbackOnScopeViolation",
+    ]) {
+      assert.ok(dagNodeProps[field], `dag node schema missing ${field}`);
+    }
+
+    // trihelm_monitor emits summary text + full structuredContent snapshot.
+    const monitorRes = await call("tools/call", {
+      name: "trihelm_monitor",
+      arguments: {},
+    });
+    assert.notEqual(monitorRes.result.isError, true);
+    assert.equal(monitorRes.result.content[0].type, "text");
+    assert.match(monitorRes.result.content[0].text, /Trihelm Monitor v1\.11\.0/);
+    assert.match(monitorRes.result.content[0].text, /Pools: cc=/);
+    const snapshot = monitorRes.result.structuredContent;
+    assert.ok(snapshot && typeof snapshot === "object");
+    assertSnapshotShape(snapshot);
+
+    // trihelm_monitor_snapshot returns the same structuredContent with JSON text.
+    const snapshotRes = await call("tools/call", {
+      name: "trihelm_monitor_snapshot",
+      arguments: { jobLimit: 10 },
+    });
+    assert.notEqual(snapshotRes.result.isError, true);
+    const fromText = JSON.parse(snapshotRes.result.content[0].text);
+    assert.deepEqual(fromText, snapshotRes.result.structuredContent);
+    assertSnapshotShape(snapshotRes.result.structuredContent);
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP Apps: TRIHELM_MONITOR_HTML override, live job snapshot, and worktree monitoring", async () => {
+  const { root, repoDir } = makeTempGitRepo({
+    prefix: "trihelm-monitor-live-",
+    files: { "README.md": "# Monitor\n", "src/app.js": "export const v = 1;\n" },
+  });
+  const mockCodex = writeMockCodex(root);
+  const customHtml = "<!doctype html><html><body>Custom Trihelm Monitor Override</body></html>";
+  const server = startMcpServer({
+    ...baseEnv(root, {
+      dshBin: path.join(root, "absent-dsh"),
+      zcodeBin: path.join(root, "absent-zcode"),
+      codexBin: mockCodex,
+    }),
+    CLAUDE_BIN: path.join(root, "absent-claude"),
+    TRIHELM_MONITOR_HTML: customHtml,
+  });
+  const call = server.call;
+
+  try {
+    await call("initialize", { protocolVersion: "2025-03-26" });
+
+    const read = await call("resources/read", { uri: MONITOR_URI });
+    assert.equal(read.result.contents[0].text, customHtml);
+
+    // Create a linked worktree + checkpoint, then dirty it so the monitor can
+    // report its branch, checkpoint count, dirty count, and conflict status.
+    const created = readPayload(
+      await call("tools/call", {
+        name: "worktree_create",
+        arguments: { repoCwd: repoDir, name: "monitor-track" },
+      })
+    );
+    const worktreePath = fs.realpathSync(created.worktreePath);
+    const checkpoint = readPayload(
+      await call("tools/call", {
+        name: "worktree_checkpoint",
+        arguments: { repoCwd: repoDir, worktreePath, label: "monitor-cp" },
+      })
+    );
+    assert.match(checkpoint.checkpointId, /^cp-/);
+    fs.writeFileSync(path.join(worktreePath, "monitor-dirty.txt"), "dirty\n", "utf8");
+
+    // Run a real async mocked Codex turn to produce a durable job record.
+    const startJob = readPayload(
+      await call("tools/call", {
+        name: "codex_run",
+        arguments: {
+          prompt: "MONITOR_JOB",
+          cwd: repoDir,
+          sandboxMode: "read-only",
+          async: true,
+        },
+      })
+    );
+    assert.match(startJob.jobId, /^job-/);
+    let jobView = null;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      jobView = readPayload(
+        await call("tools/call", {
+          name: "job_status",
+          arguments: { jobId: startJob.jobId, waitSeconds: 5 },
+        })
+      );
+      if (jobView.status === "completed" || jobView.status === "failed") break;
+    }
+    assert.equal(jobView.status, "completed");
+
+    const snapRes = await call("tools/call", {
+      name: "trihelm_monitor_snapshot",
+      arguments: { repoCwd: repoDir, jobLimit: 10 },
+    });
+    const snapshot = snapRes.result.structuredContent;
+    assertSnapshotShape(snapshot);
+
+    assert.ok(snapshot.summary.completedJobs >= 1);
+    assert.ok(snapshot.summary.totalJobs >= 1);
+    assert.ok(snapshot.summary.totalCallsToday >= 1);
+
+    const job = snapshot.jobs.find((entry) => entry.jobId === startJob.jobId);
+    assert.ok(job, "expected monitor jobs to include the codex job");
+    assert.equal(job.tool, "codex_run");
+    assert.equal(job.status, "completed");
+    assert.equal(typeof job.responsePreview, "string");
+    assert.equal(job.response, undefined, "raw response must be stripped to responsePreview");
+    assert.ok(job.responsePreview.length <= 800);
+    assert.ok(Array.isArray(job.hookBlocks));
+    assert.equal(typeof job.rolledBack, "boolean");
+    assert.ok("checkpointId" in job);
+
+    const wt = snapshot.worktrees.find((entry) => entry.path === worktreePath);
+    assert.ok(wt, "expected monitor worktrees to include the created worktree");
+    assert.ok(wt.branch && wt.branch.startsWith("orch/"));
+    assert.equal(wt.checkpointsCount, 1);
+    assert.equal(wt.latestCheckpointId, checkpoint.checkpointId);
+    assert.equal(wt.dirtyFiles, 1);
+    assert.equal(wt.conflictStatus, "dirty");
+
+    const monitorToolRes = await call("tools/call", {
+      name: "trihelm_monitor",
+      arguments: { repoCwd: repoDir, jobLimit: 10 },
+    });
+    assert.notEqual(monitorToolRes.result.isError, true);
+    assert.match(monitorToolRes.result.content[0].text, /Worktrees: 1/);
+    assert.equal(monitorToolRes.result.structuredContent.worktrees.length, 1);
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -184,6 +184,12 @@ const RESUME_PATCH_FIELDS = [
   "retries",
   "permissionPolicy",
   "timeoutMs",
+  "maxBudgetUsd",
+  "maxTurns",
+  "maxConsecutiveToolErrors",
+  "enableScopeHook",
+  "autoCheckpoint",
+  "rollbackOnScopeViolation",
   "symlinkDirs",
   "copyEnv",
   "readOnly",
@@ -548,6 +554,45 @@ function validateOptionalStringArray(value, fieldLabel, id) {
   return [...value];
 }
 
+function normalizeOptionalPositiveNumber(node, field, id) {
+  if (!Object.prototype.hasOwnProperty.call(node, field) || node[field] === undefined) {
+    return undefined;
+  }
+  const raw = node[field];
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+    throw validationError(
+      `Node "${id}" has invalid \`${field}\` ${JSON.stringify(raw)}; expected a positive number.`
+    );
+  }
+  return raw;
+}
+
+function normalizeOptionalPositiveInteger(node, field, id) {
+  if (!Object.prototype.hasOwnProperty.call(node, field) || node[field] === undefined) {
+    return undefined;
+  }
+  const raw = node[field];
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
+    throw validationError(
+      `Node "${id}" has invalid \`${field}\` ${JSON.stringify(raw)}; expected a positive integer.`
+    );
+  }
+  return raw;
+}
+
+function normalizeOptionalBoolean(node, field, id) {
+  if (!Object.prototype.hasOwnProperty.call(node, field) || node[field] === undefined) {
+    return undefined;
+  }
+  const raw = node[field];
+  if (typeof raw !== "boolean") {
+    throw validationError(
+      `Node "${id}" has invalid \`${field}\` ${JSON.stringify(raw)}; expected a boolean.`
+    );
+  }
+  return raw;
+}
+
 function normalizeNode(rawNode, index, baseCwd) {
   if (!rawNode || typeof rawNode !== "object" || Array.isArray(rawNode)) {
     throw validationError(`nodes[${index}] must be an object.`);
@@ -651,6 +696,39 @@ function normalizeNode(rawNode, index, baseCwd) {
     const reasoningEffort = normalizeNodeReasoningEffort(rawNode, id);
     if (reasoningEffort !== undefined) normalized.reasoningEffort = reasoningEffort;
     else delete normalized.reasoningEffort;
+
+    const maxBudgetUsd = normalizeOptionalPositiveNumber(rawNode, "maxBudgetUsd", id);
+    if (maxBudgetUsd !== undefined) normalized.maxBudgetUsd = maxBudgetUsd;
+    else delete normalized.maxBudgetUsd;
+    const maxTurns = normalizeOptionalPositiveInteger(rawNode, "maxTurns", id);
+    if (maxTurns !== undefined) normalized.maxTurns = maxTurns;
+    else delete normalized.maxTurns;
+    const maxConsecutiveToolErrors = normalizeOptionalPositiveInteger(
+      rawNode,
+      "maxConsecutiveToolErrors",
+      id
+    );
+    if (maxConsecutiveToolErrors !== undefined) {
+      normalized.maxConsecutiveToolErrors = maxConsecutiveToolErrors;
+    } else {
+      delete normalized.maxConsecutiveToolErrors;
+    }
+    const enableScopeHook = normalizeOptionalBoolean(rawNode, "enableScopeHook", id);
+    if (enableScopeHook !== undefined) normalized.enableScopeHook = enableScopeHook;
+    else delete normalized.enableScopeHook;
+    const autoCheckpoint = normalizeOptionalBoolean(rawNode, "autoCheckpoint", id);
+    if (autoCheckpoint !== undefined) normalized.autoCheckpoint = autoCheckpoint;
+    else delete normalized.autoCheckpoint;
+    const rollbackOnScopeViolation = normalizeOptionalBoolean(
+      rawNode,
+      "rollbackOnScopeViolation",
+      id
+    );
+    if (rollbackOnScopeViolation !== undefined) {
+      normalized.rollbackOnScopeViolation = rollbackOnScopeViolation;
+    } else {
+      delete normalized.rollbackOnScopeViolation;
+    }
   } else if (kind === "shell") {
     const hasCommand =
       typeof rawNode.command === "string" && rawNode.command.trim().length > 0;
