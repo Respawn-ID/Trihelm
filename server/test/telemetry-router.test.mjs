@@ -3693,6 +3693,7 @@ test("TelemetryStore reclaims stale lockfiles only for dead owners or aged corru
     storeDead.recordCall({ tool: "dsh_run", args: { model: "stale-dead" }, ok: true });
     assert.equal(storeDead.getLockStats().staleRemoved, 1);
     assert.equal(fs.existsSync(lockFile), false);
+    assert.equal(fs.existsSync(`${lockFile}.reclaim`), false, "reclaim mutex must be cleaned up");
     assert.equal(
       JSON.parse(fs.readFileSync(metricsFile, "utf8")).daily[localDateKey()]["dsh:stale-dead"].calls,
       1
@@ -3705,6 +3706,7 @@ test("TelemetryStore reclaims stale lockfiles only for dead owners or aged corru
       "utf8"
     );
     const beforeMtime = fs.statSync(lockFile).mtimeMs;
+    const metricsBeforeLive = fs.readFileSync(metricsFile, "utf8");
     const storeLive = new TelemetryStore(metricsFile, {
       lockTimeoutMs: 100,
       staleLockMs: 20,
@@ -3715,10 +3717,13 @@ test("TelemetryStore reclaims stale lockfiles only for dead owners or aged corru
     assert.equal(fs.existsSync(lockFile), true, "live owner lock preserved");
     assert.equal(JSON.parse(fs.readFileSync(lockFile, "utf8")).token, "live-old");
     assert.equal(fs.statSync(lockFile).mtimeMs, beforeMtime, "live lock file untouched");
-    // Fail-safe: the write still succeeds unlocked after timeout.
+    // Never persist an unlocked write while a live process holds the lock.
+    assert.equal(fs.readFileSync(metricsFile, "utf8"), metricsBeforeLive);
     assert.equal(
-      JSON.parse(fs.readFileSync(metricsFile, "utf8")).daily[localDateKey()]["dsh:live-old-owner"].calls,
-      1
+      JSON.parse(metricsFile ? fs.readFileSync(metricsFile, "utf8") : "{}").daily[
+        localDateKey()
+      ]["dsh:live-old-owner"],
+      undefined
     );
     fs.unlinkSync(lockFile);
 
@@ -3766,9 +3771,45 @@ test("TelemetryStore reclaims stale lockfiles only for dead owners or aged corru
     assert.equal(fs.existsSync(lockFile), true, "foreign active lock must be preserved");
     assert.equal(JSON.parse(fs.readFileSync(lockFile, "utf8")).token, "active-foreign");
     assert.equal(
-      JSON.parse(fs.readFileSync(metricsFile, "utf8")).daily[localDateKey()]["dsh:active-lock"].calls,
-      1
+      JSON.parse(fs.readFileSync(metricsFile, "utf8")).daily[localDateKey()]["dsh:active-lock"],
+      undefined,
+      "timed-out live lock must never result in an unlocked metrics write"
     );
+    fs.unlinkSync(lockFile);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("TelemetryStore withStateLock skips writeState entirely when an active lock times out", () => {
+  const tmpDir = makeTempDir("trihelm-telemetry-lock-busy-");
+  try {
+    const metricsFile = path.join(tmpDir, "metrics.json");
+    const lockFile = `${metricsFile}.lock`;
+    fs.writeFileSync(
+      lockFile,
+      JSON.stringify({ pid: process.pid, acquiredAt: Date.now(), token: "busy-holder" }),
+      "utf8"
+    );
+    const store = new TelemetryStore(metricsFile, {
+      lockTimeoutMs: 25,
+      staleLockMs: 60_000,
+    });
+    let writeCalls = 0;
+    store.writeState = () => {
+      writeCalls += 1;
+    };
+    const result = store.recordCall({
+      tool: "dsh_run",
+      args: { model: "must-not-persist" },
+      ok: true,
+    });
+    assert.equal(writeCalls, 0, "writeState must not be invoked without the lock");
+    assert.equal(fs.existsSync(metricsFile), false, "metrics.json must not be created unlocked");
+    assert.equal(fs.existsSync(lockFile), true, "active lock preserved");
+    assert.equal(JSON.parse(fs.readFileSync(lockFile, "utf8")).token, "busy-holder");
+    assert.equal(store.getLockStats().timedOut, 1);
+    assert.equal(typeof result?.key, "string");
     fs.unlinkSync(lockFile);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

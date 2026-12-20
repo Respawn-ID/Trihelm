@@ -194,9 +194,11 @@ test("extractBashWriteTargets tracks cd/pushd effective cwd across shell segment
     assert.deepEqual(extractBashWriteTargets("cd test && rm lib/x", cwd), ["test/lib/x"]);
     assert.deepEqual(extractBashWriteTargets("cd test; echo ok > a.txt", cwd), [
       "test/a.txt",
+      "a.txt",
     ]);
     assert.deepEqual(extractBashWriteTargets("cd test\necho ok > a.txt", cwd), [
       "test/a.txt",
+      "a.txt",
     ]);
     assert.deepEqual(
       extractBashWriteTargets("cd test && cd sub && echo ok > a.txt", cwd),
@@ -262,6 +264,76 @@ test("evaluatePreToolUse Bash denies writes whose cd-resolved cwd escapes allowe
 
     // Read-only/pathless commands after dynamic cd are not flagged as writes.
     assert.equal(evalBash('cd "$DIR" && npm test').allow, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("evaluatePreToolUse Bash denies writes after conditional or failed cd that keeps prior cwd possible", () => {
+  const { root, cwd } = makeProject();
+  try {
+    fs.mkdirSync(path.join(cwd, "lib"), { recursive: true });
+    const policy = { cwd, allowedPaths: ["lib/**"], forbiddenPaths: [] };
+    const evalBash = (command) =>
+      evaluatePreToolUse(
+        { tool_name: "Bash", tool_input: { command }, cwd },
+        { ...policy, allowSensitiveFiles: false }
+      );
+
+    for (const command of ["false && cd lib; touch x", "cd lib/missing; touch x"]) {
+      const denied = evalBash(command);
+      assert.equal(denied.allow, false, `expected deny for: ${command}`);
+      assert.equal(denied.violation.reason, "outside_allowed_paths", command);
+      assert.ok(
+        denied.paths.some((p) => p === "x" || p === "lib/missing/x"),
+        `expected failed-cd fallback candidate for: ${command} (got ${denied.paths})`
+      );
+    }
+
+    const allowed = evalBash("cd lib && touch x");
+    assert.equal(allowed.allow, true);
+    assert.deepEqual(allowed.paths, ["lib/x"]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("evaluatePreToolUse Bash treats install -d combined short options as directory writes", () => {
+  const { root, cwd } = makeProject();
+  try {
+    fs.mkdirSync(path.join(cwd, "lib"), { recursive: true });
+    const policy = { cwd, allowedPaths: ["lib/**"], forbiddenPaths: [] };
+    const evalBash = (command) =>
+      evaluatePreToolUse(
+        { tool_name: "Bash", tool_input: { command }, cwd },
+        policy
+      );
+
+    for (const command of [
+      "install -dm755 x lib/y",
+      "install -d -m 755 x lib/y",
+      "install -vd x lib/y",
+      "install -dv x lib/y",
+      "install --directory x lib/y",
+      "install -d --mode=755 x lib/y",
+    ]) {
+      const denied = evalBash(command);
+      assert.equal(denied.allow, false, `expected deny for: ${command}`);
+      assert.equal(denied.violation.reason, "outside_allowed_paths", command);
+      assert.ok(denied.paths.includes("x"), command);
+      assert.ok(denied.paths.includes("lib/y"), command);
+    }
+
+    const allowed = evaluatePreToolUse(
+      {
+        tool_name: "Bash",
+        tool_input: { command: "install -dm755 x lib/y" },
+        cwd,
+      },
+      { ...policy, allowedPaths: ["lib/**", "x"] }
+    );
+    assert.equal(allowed.allow, true);
+    assert.deepEqual(allowed.paths, ["x", "lib/y"]);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -721,6 +793,34 @@ test("cc-hook CLI exits 2 with stderr and NDJSON audit on deny, exit 0 on allow"
     const invalidPolicy = await runHookCli(invalidPolicyPath, denyPayload);
     assert.equal(invalidPolicy.code, 2);
     assert.match(invalidPolicy.stderr, /fail-closed/);
+    // Structurally invalid policy JSON (wrong shape like manifest data, blank
+    // cwd, non-array path lists, non-boolean allowSensitiveFiles) is rejected
+    // with exit code 2 and a schema diagnostic.
+    for (const [name, body] of [
+      ["array-policy.json", JSON.stringify([{ name: "plugin", version: "1.11.0" }])],
+      [
+        "blank-cwd.json",
+        JSON.stringify({ cwd: "   ", allowedPaths: [], forbiddenPaths: [], allowSensitiveFiles: false }),
+      ],
+      [
+        "bad-allowed.json",
+        JSON.stringify({ cwd, allowedPaths: "src/**", forbiddenPaths: [], allowSensitiveFiles: false }),
+      ],
+      [
+        "bad-forbidden.json",
+        JSON.stringify({ cwd, allowedPaths: [], forbiddenPaths: {}, allowSensitiveFiles: false }),
+      ],
+      [
+        "bad-sensitive.json",
+        JSON.stringify({ cwd, allowedPaths: [], forbiddenPaths: [], allowSensitiveFiles: "no" }),
+      ],
+    ]) {
+      const schemaPath = path.join(policyDir, name);
+      fs.writeFileSync(schemaPath, body, "utf8");
+      const schemaRes = await runHookCli(schemaPath, denyPayload);
+      assert.equal(schemaRes.code, 2, `${name} must exit 2`);
+      assert.match(schemaRes.stderr, /malformed policy/, `${name} must report schema error`);
+    }
     // Invalid stdin JSON fails closed.
     const invalidStdin = await runHookCli(policyPath, "{not json");
     assert.equal(invalidStdin.code, 2);

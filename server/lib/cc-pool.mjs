@@ -17,6 +17,22 @@ const CC_HOOK_SCRIPT = fileURLToPath(new URL("./cc-hook.mjs", import.meta.url));
 const PRE_TOOL_USE_MATCHER = "Edit|Write|MultiEdit|NotebookEdit|Bash|Read|Grep|Glob";
 const CLAUDE_BUDGET_MESSAGE_RE =
   /error_max_budget_usd|max[_\s-]*budget[_\s-]*usd|(?:max(?:imum)?[_\s-]+)?budget[_\s-]*(?:limit[_\s-]*|cap[_\s-]*)?(?:exceeded|reached)|(?:exceeded|reached)[_\s-]+(?:the[_\s-]+)?(?:max(?:imum)?[_\s-]+)?(?:usd[_\s-]+)?budget/i;
+// Account-wide quota / billing / rate-limit / auth messages take strict
+// precedence over generic free-text budget matching, even when a per-run
+// `maxBudgetUsd` cap is configured on the turn.
+const CLAUDE_ACCOUNT_QUOTA_RE =
+  /account|monthly|organization|\borg\b|billing|subscription|\bplan\b|insufficient[_\s-]*quota|\bquota\b|rate[_\s-]*limit|too\s+many\s+requests|\b429\b|\b401\b|\b403\b|unauthorized|invalid[_\s-]*api[_\s-]*key|authentication|not\s+logged\s+in|login\s+required|credits?\b|spending\s+limit|usage[_\s-]*limit|\bhard\s+limit\b|overloaded|额度|配额|余额不足/i;
+const CLAUDE_LOCAL_BUDGET_HINT_RE =
+  /--max-budget-usd|max[_\s-]*budget[_\s-]*usd|maxBudgetUsd|per-run\s+(?:usd\s+)?(?:budget\s+)?cap/i;
+const isClaudeAccountQuotaMessage = (detail) =>
+  CLAUDE_ACCOUNT_QUOTA_RE.test(typeof detail === "string" ? detail : "");
+const isClaudeLocalBudgetCap = ({ budgetCap, usageCostUsd, detail }) => {
+  if (budgetCap === null || budgetCap === undefined) return false;
+  if (isClaudeAccountQuotaMessage(detail)) return false;
+  if (Number.isFinite(usageCostUsd) && usageCostUsd >= budgetCap) return true;
+  const text = typeof detail === "string" ? detail : "";
+  return CLAUDE_BUDGET_MESSAGE_RE.test(text) || CLAUDE_LOCAL_BUDGET_HINT_RE.test(text);
+};
 
 const normalizePathList = (value) => {
   if (Array.isArray(value)) {
@@ -335,7 +351,10 @@ export class ClaudeCodePool {
               policyPath,
               JSON.stringify(
                 {
-                  cwd: opts.cwd ?? null,
+                  cwd:
+                    typeof opts.cwd === "string" && opts.cwd.trim()
+                      ? opts.cwd
+                      : process.cwd(),
                   allowedPaths,
                   forbiddenPaths,
                   allowSensitiveFiles,
@@ -395,7 +414,7 @@ export class ClaudeCodePool {
       if (typeof event.result === "string" && event.result.length > 0) turn.response = event.result;
       if (turn.maxBudgetUsd !== null) {
         const usage = extractClaudeUsage(event);
-        if (usage.costUsd !== null && usage.costUsd > turn.maxBudgetUsd) {
+        if (usage.costUsd !== null && usage.costUsd >= turn.maxBudgetUsd) {
           turn.signalCap?.("max_budget_usd_exceeded");
         }
       }
@@ -665,9 +684,17 @@ export class ClaudeCodePool {
           if (turn.result?.is_error === true) {
             const detail = collectResultDetail(turn.result, trimmedStderr) || "unknown error";
             // Free-text budget-looking CLI errors are only local cap stops
-            // when an explicit maxBudgetUsd cap was configured on this turn;
-            // otherwise they may be account-level quota errors.
-            if (hasConfiguredBudgetCap && CLAUDE_BUDGET_MESSAGE_RE.test(detail)) {
+            // when an explicit maxBudgetUsd cap was configured on this turn
+            // AND the message is not an account-wide quota/billing/rate-limit
+            // error (which must classify as quota_exhausted downstream).
+            const usageForError = extractClaudeUsage(turn.result);
+            if (
+              isClaudeLocalBudgetCap({
+                budgetCap: hasConfiguredBudgetCap ? budgetCap : null,
+                usageCostUsd: usageForError.costUsd,
+                detail,
+              })
+            ) {
               return fail(buildCapError("max_budget_usd_exceeded", detail), {
                 result: detail,
                 exitCode: code ?? null,
@@ -677,9 +704,14 @@ export class ClaudeCodePool {
           }
           if (code !== 0) {
             const detail = trimmedStderr || str(turn.result?.result) || str(turn.result?.error) || "";
+            const usageForExit = extractClaudeUsage(turn.result);
             if (
               isClaudeBudgetResult(turn.result) ||
-              (hasConfiguredBudgetCap && CLAUDE_BUDGET_MESSAGE_RE.test(detail))
+              isClaudeLocalBudgetCap({
+                budgetCap: hasConfiguredBudgetCap ? budgetCap : null,
+                usageCostUsd: usageForExit.costUsd,
+                detail,
+              })
             ) {
               return fail(buildCapError("max_budget_usd_exceeded", detail), {
                 result: detail,

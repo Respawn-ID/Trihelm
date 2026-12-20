@@ -1517,6 +1517,166 @@ test("worktreeMerge detects concurrent mutation before rollback and preserves th
   }
 });
 
+test("worktreeCheckpoint aborts instead of substituting HEAD tree when git write-tree fails on unmerged index", () => {
+  const { root, repoDir } = makeApiRepo();
+  try {
+    const wt = worktreeCreate({ repoCwd: repoDir, name: "unmerged-index" });
+    const hashBlob = (content) =>
+      execFileSync("git", ["hash-object", "-w", "--stdin"], {
+        cwd: wt.worktreePath,
+        input: content,
+        encoding: "utf8",
+      }).trim();
+    const b1 = hashBlob("one\n");
+    const b2 = hashBlob("two\n");
+    const b3 = hashBlob("three\n");
+    execFileSync("git", ["update-index", "--index-info"], {
+      cwd: wt.worktreePath,
+      input: `100644 ${b1} 1\tsrc/a.js\n100644 ${b2} 2\tsrc/a.js\n100644 ${b3} 3\tsrc/a.js\n`,
+      encoding: "utf8",
+    });
+    assert.match(
+      execFileSync("git", ["ls-files", "-u"], { cwd: wt.worktreePath, encoding: "utf8" }),
+      /src\/a\.js/
+    );
+    assert.throws(
+      () =>
+        worktreeCheckpoint({
+          repoCwd: repoDir,
+          worktreePath: wt.worktreePath,
+          label: "unmerged",
+        }),
+      /Unable to capture staged index tree|git write-tree failed/
+    );
+    assert.equal(
+      execFileSync("git", ["for-each-ref", "refs/trihelm/checkpoints"], {
+        cwd: repoDir,
+        encoding: "utf8",
+      }).trim(),
+      "",
+      "no checkpoint ref may be created on write-tree failure"
+    );
+    worktreeCleanup({
+      repoCwd: repoDir,
+      worktreePath: wt.worktreePath,
+      deleteBranch: true,
+      force: true,
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worktreeMerge success path refuses cleanup and reports concurrent_mutation when verify dirties the tree", () => {
+  const { root, repoDir } = makeSharedRepo();
+  try {
+    const wt = worktreeCreate({ repoCwd: repoDir, name: "concurrent-success" });
+    fs.writeFileSync(path.join(wt.worktreePath, "src/a.js"), "export const a = 31;\n", "utf8");
+    runGit(wt.worktreePath, ["add", "-A"]);
+    runGit(wt.worktreePath, ["commit", "-q", "-m", "edit a concurrent success"]);
+
+    const mutatingVerify = makeVerifyCommand(
+      `require("node:fs").writeFileSync("concurrent-note.txt", "dirty", "utf8"); process.exit(0)`
+    );
+    const res = worktreeMerge({
+      repoCwd: repoDir,
+      worktreePaths: [wt.worktreePath],
+      verifyCommand: mutatingVerify,
+      verifyMode: "each",
+      cleanupAfterMerge: true,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "concurrent_mutation");
+    assert.equal(res.concurrentMutationDetected, true);
+    assert.equal(res.rolledBack, false);
+    assert.equal(res.merged.length, 1);
+    assert.equal(fs.existsSync(wt.worktreePath), true, "cleanup must be refused");
+    assert.equal(
+      fs.readFileSync(path.join(repoDir, "concurrent-note.txt"), "utf8"),
+      "dirty",
+      "concurrent untracked artifact must be preserved"
+    );
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wt.worktreePath, deleteBranch: true, force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worktreeMerge verify failure with untracked concurrent edits refuses destructive rollback", () => {
+  const { root, repoDir } = makeSharedRepo();
+  try {
+    const wt = worktreeCreate({ repoCwd: repoDir, name: "concurrent-fail-dirty" });
+    fs.writeFileSync(path.join(wt.worktreePath, "src/b.js"), "export const b = 44;\n", "utf8");
+    runGit(wt.worktreePath, ["add", "-A"]);
+    runGit(wt.worktreePath, ["commit", "-q", "-m", "edit b concurrent fail"]);
+
+    const mutatingFail = makeVerifyCommand(
+      `require("node:fs").writeFileSync("concurrent-fail-note.txt", "keep", "utf8"); process.exit(1)`
+    );
+    const res = worktreeMerge({
+      repoCwd: repoDir,
+      worktreePaths: [wt.worktreePath],
+      verifyCommand: mutatingFail,
+      verifyMode: "each",
+      autoRollbackOnFailure: true,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "verify_failed");
+    assert.equal(res.rolledBack, false);
+    assert.equal(res.concurrentMutationDetected, true);
+    assert.match(res.rollbackError, /unexpected|untracked/);
+    assert.notEqual(runGit(repoDir, ["rev-parse", "HEAD"]).trim(), res.baseHead);
+    assert.equal(
+      fs.readFileSync(path.join(repoDir, "concurrent-fail-note.txt"), "utf8"),
+      "keep",
+      "destructive clean must be refused to preserve concurrent edits"
+    );
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wt.worktreePath, deleteBranch: true, force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worktreeMerge detects source worktree mutation before a later merge step", () => {
+  const { root, repoDir } = makeSharedRepo();
+  try {
+    const wt1 = worktreeCreate({ repoCwd: repoDir, name: "src-mut-1" });
+    const wt2 = worktreeCreate({ repoCwd: repoDir, name: "src-mut-2" });
+    fs.writeFileSync(path.join(wt1.worktreePath, "src/a.js"), "export const a = 51;\n", "utf8");
+    runGit(wt1.worktreePath, ["add", "-A"]);
+    runGit(wt1.worktreePath, ["commit", "-q", "-m", "wt1 commit"]);
+    fs.writeFileSync(path.join(wt2.worktreePath, "src/b.js"), "export const b = 52;\n", "utf8");
+    runGit(wt2.worktreePath, ["add", "-A"]);
+    runGit(wt2.worktreePath, ["commit", "-q", "-m", "wt2 commit"]);
+
+    const mutateSource = makeVerifyCommand(
+      `require("node:child_process").execFileSync("git", ["commit", "--allow-empty", "-m", "source-mutated"], { cwd: ${JSON.stringify(wt2.worktreePath)} }); process.exit(0)`
+    );
+    const res = worktreeMerge({
+      repoCwd: repoDir,
+      worktreePaths: [wt1.worktreePath, wt2.worktreePath],
+      verifyCommand: mutateSource,
+      verifyMode: "each",
+      cleanupAfterMerge: true,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.reason, "concurrent_mutation");
+    assert.equal(res.concurrentMutationDetected, true);
+    assert.equal(res.rolledBack, false);
+    assert.equal(res.merged.length, 1);
+    assert.equal(fs.existsSync(wt2.worktreePath), true, "cleanup skipped after source mutation");
+    assert.equal(
+      runGit(wt2.worktreePath, ["log", "-1", "--format=%s"]).trim(),
+      "source-mutated",
+      "concurrent source commit must be preserved"
+    );
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wt1.worktreePath, deleteBranch: true, force: true });
+    worktreeCleanup({ repoCwd: repoDir, worktreePath: wt2.worktreePath, deleteBranch: true, force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("worktreeCheckpoint reclaims stale dead-PID manifest locks", () => {
   const { root, repoDir } = makeApiRepo();
   try {
@@ -1538,6 +1698,7 @@ test("worktreeCheckpoint reclaims stale dead-PID manifest locks", () => {
     });
     assert.match(cp.checkpointId, /^cp-/);
     assert.equal(fs.existsSync(lockPath), false);
+    assert.equal(fs.existsSync(`${lockPath}.reclaim`), false);
     worktreeCleanup({ repoCwd: repoDir, worktreePath: wt.worktreePath, deleteBranch: true, force: true });
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

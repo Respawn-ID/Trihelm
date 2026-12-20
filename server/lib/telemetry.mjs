@@ -41,6 +41,125 @@ function isProcessProvablyDead(pid) {
   }
 }
 
+const RECLAIM_MUTEX_STALE_MS = 30_000;
+
+/**
+ * Companion exclusive mutex (`<lock>.reclaim`) that serializes stale-lock
+ * reclamation and owner-safe release. It is itself auto-reclaimed only when
+ * the owner PID is provably dead (`ESRCH`) or it is older than 30s, and the
+ * acquirer always unlinks its own instance in `finally` after verifying
+ * dev/ino + token.
+ */
+function acquireReclaimMutex(lockPath, { timeoutMs = 250, pollMs = 10 } = {}) {
+  const reclaimPath = `${lockPath}.reclaim`;
+  const token = `${process.pid}-${crypto.randomUUID()}`;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let fd = null;
+    try {
+      fd = fs.openSync(reclaimPath, "wx", 0o600);
+      try {
+        fs.writeSync(
+          fd,
+          JSON.stringify({ pid: process.pid, token, createdAt: Date.now() })
+        );
+      } catch (err) {
+        try {
+          fs.unlinkSync(reclaimPath);
+        } catch {}
+        throw err;
+      } finally {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
+      fd = null;
+      let stat = null;
+      try {
+        stat = fs.statSync(reclaimPath);
+      } catch {}
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        try {
+          if (stat) {
+            const cur = fs.statSync(reclaimPath);
+            if (cur.dev !== stat.dev || cur.ino !== stat.ino) return;
+          }
+          let parsed = null;
+          try {
+            parsed = JSON.parse(fs.readFileSync(reclaimPath, "utf8"));
+          } catch {}
+          if (parsed && typeof parsed === "object" && parsed.token !== token) return;
+          fs.unlinkSync(reclaimPath);
+        } catch {}
+      };
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
+      if (err?.code !== "EEXIST") return null;
+      let reclaimable = false;
+      try {
+        const st = fs.statSync(reclaimPath);
+        let parsed = null;
+        try {
+          parsed = JSON.parse(fs.readFileSync(reclaimPath, "utf8"));
+        } catch {}
+        if (parsed && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+          reclaimable =
+            isProcessProvablyDead(parsed.pid) ||
+            Date.now() - st.mtimeMs > RECLAIM_MUTEX_STALE_MS;
+        } else {
+          reclaimable = Date.now() - st.mtimeMs > RECLAIM_MUTEX_STALE_MS;
+        }
+      } catch (e) {
+        if (e?.code === "ENOENT") continue;
+      }
+      if (reclaimable) {
+        try {
+          fs.unlinkSync(reclaimPath);
+        } catch {}
+        continue;
+      }
+      if (Date.now() >= deadline) return null;
+      sleepSyncMs(pollMs);
+    }
+  }
+}
+
+function inspectTelemetryLock(lockPath, staleLockMs) {
+  let stat;
+  try {
+    stat = fs.statSync(lockPath);
+  } catch (err) {
+    return { status: err?.code === "ENOENT" ? "gone" : "active" };
+  }
+  let raw;
+  try {
+    raw = fs.readFileSync(lockPath, "utf8");
+  } catch (err) {
+    return { status: err?.code === "ENOENT" ? "gone" : "active" };
+  }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {}
+  const hasPid =
+    parsed &&
+    typeof parsed === "object" &&
+    !Array.isArray(parsed) &&
+    Number.isInteger(parsed.pid) &&
+    parsed.pid > 0;
+  const stale = hasPid
+    ? isProcessProvablyDead(parsed.pid)
+    : Date.now() - stat.mtimeMs > staleLockMs;
+  return { status: stale ? "stale" : "active", dev: stat.dev, ino: stat.ino };
+}
+
 export const ROUTING_HALF_LIFE_MS = 14 * 24 * 60 * 60 * 1000;
 export const ROUTING_EMA_ALPHA = 0.3;
 
@@ -705,9 +824,10 @@ export class TelemetryStore {
    * exclusive-create lock file (`<metricsPath>.lock`) containing
    * `{ pid, acquiredAt, token }`, reclaims locks only from provably dead
    * owner PIDs (`ESRCH`) or unreadable/corrupt lock payloads older than
-   * `staleLockMs`, and fails safe (returns null, proceeds unlocked) after
-   * `lockTimeoutMs` rather than crashing the server. Live owners are never
-   * reclaimed merely because the lock is old.
+   * `staleLockMs`, and returns null after `lockTimeoutMs`. Callers must skip
+   * persisting to disk when this returns null so a live lock holder's
+   * `metrics.json` is never clobbered by an unlocked write. Live owners are
+   * never reclaimed merely because the lock is old.
    */
   acquireStateLock() {
     if (!this.metricsPath) return null;
@@ -777,97 +897,32 @@ export class TelemetryStore {
   }
 
   tryRemoveStaleLock(lockPath) {
-    let stat;
+    const quick = inspectTelemetryLock(lockPath, this.staleLockMs);
+    if (quick.status === "gone") return "gone";
+    if (quick.status !== "stale") return "active";
+    const releaseMutex = acquireReclaimMutex(lockPath);
+    if (!releaseMutex) return "active";
     try {
-      stat = fs.statSync(lockPath);
-    } catch (err) {
-      return err?.code === "ENOENT" ? "gone" : "active";
-    }
-    let raw;
-    try {
-      raw = fs.readFileSync(lockPath, "utf8");
-    } catch (err) {
-      return err?.code === "ENOENT" ? "gone" : "active";
-    }
-    const now = Date.now();
-    let parsed = null;
-    try {
-      parsed = JSON.parse(raw);
-    } catch {}
-    const hasPid =
-      parsed &&
-      typeof parsed === "object" &&
-      !Array.isArray(parsed) &&
-      Number.isInteger(parsed.pid) &&
-      parsed.pid > 0;
-    let stale = false;
-    if (hasPid) {
-      // Never reclaim a lock whose owner PID is still alive, no matter how
-      // old the timestamp is: only a provably dead owner (`ESRCH`) qualifies.
-      stale = isProcessProvablyDead(parsed.pid);
-    } else {
-      // Unreadable/corrupt payload (including missing/invalid PID): reclaim
-      // only once the lock file itself is older than staleLockMs.
-      stale = now - stat.mtimeMs > this.staleLockMs;
-    }
-    if (!stale) return "active";
-    // Atomically move the candidate out of the way, then verify both the
-    // inode we inspected and the stale payload before deleting it. This
-    // prevents a reclaimer from unlinking a lock a new writer just acquired.
-    const tombstone = `${lockPath}.reclaim-${process.pid}-${crypto.randomUUID()}`;
-    let claimed = null;
-    try {
-      const before = fs.statSync(lockPath);
-      if (before.dev !== stat.dev || before.ino !== stat.ino) return "active";
-      fs.renameSync(lockPath, tombstone);
-      claimed = fs.statSync(tombstone);
-    } catch (err) {
-      return err?.code === "ENOENT" ? "gone" : "active";
-    }
-    if (!claimed || claimed.dev !== stat.dev || claimed.ino !== stat.ino) {
-      // We moved a replacement lock; restore it and leave it alone.
+      const current = inspectTelemetryLock(lockPath, this.staleLockMs);
+      if (current.status === "gone") return "gone";
+      if (current.status !== "stale") return "active";
+      if (current.dev !== quick.dev || current.ino !== quick.ino) return "active";
       try {
-        fs.linkSync(tombstone, lockPath);
-      } catch {}
-      try {
-        fs.unlinkSync(tombstone);
-      } catch {}
-      return "active";
+        const latest = fs.statSync(lockPath);
+        if (latest.dev !== current.dev || latest.ino !== current.ino) return "active";
+        fs.unlinkSync(lockPath);
+        return "removed";
+      } catch (err) {
+        return err?.code === "ENOENT" ? "gone" : "active";
+      }
+    } finally {
+      releaseMutex();
     }
-    let tombRaw = "";
-    try {
-      tombRaw = fs.readFileSync(tombstone, "utf8");
-    } catch {}
-    let tombParsed = null;
-    try {
-      tombParsed = JSON.parse(tombRaw);
-    } catch {}
-    const tombHasPid =
-      tombParsed &&
-      typeof tombParsed === "object" &&
-      !Array.isArray(tombParsed) &&
-      Number.isInteger(tombParsed.pid) &&
-      tombParsed.pid > 0;
-    const stillStale = tombHasPid
-      ? isProcessProvablyDead(tombParsed.pid)
-      : now - claimed.mtimeMs > this.staleLockMs;
-    if (!stillStale) {
-      try {
-        fs.linkSync(tombstone, lockPath);
-      } catch {}
-      try {
-        fs.unlinkSync(tombstone);
-      } catch {}
-      return "active";
-    }
-    try {
-      fs.unlinkSync(tombstone);
-    } catch {}
-    return "removed";
   }
 
   releaseStateLock(lock) {
     if (!lock || !lock.lockPath) return;
+    const releaseMutex = acquireReclaimMutex(lock.lockPath);
     try {
       let before;
       try {
@@ -895,57 +950,30 @@ export class TelemetryStore {
         parsed = JSON.parse(raw);
       } catch {}
       if (!parsed || typeof parsed !== "object" || parsed.token !== lock.token) return;
-      // Atomically claim our lock via rename, then verify it is still the
-      // exact inode/token we acquired before unlinking. Never delete a lock
-      // replaced between the stat/read checks and the unlink.
-      const tombstone = `${lock.lockPath}.release-${process.pid}-${crypto.randomUUID()}`;
-      let claimed = null;
       try {
         const current = fs.statSync(lock.lockPath);
         if (current.dev !== before.dev || current.ino !== before.ino) return;
-        fs.renameSync(lock.lockPath, tombstone);
-        claimed = fs.statSync(tombstone);
-      } catch {
-        return;
-      }
-      let tombRaw = "";
-      try {
-        tombRaw = fs.readFileSync(tombstone, "utf8");
+        if (
+          lock.dev !== undefined &&
+          lock.dev !== null &&
+          lock.ino !== undefined &&
+          lock.ino !== null &&
+          (current.dev !== lock.dev || current.ino !== lock.ino)
+        ) {
+          return;
+        }
+        fs.unlinkSync(lock.lockPath);
       } catch {}
-      let tombParsed = null;
-      try {
-        tombParsed = JSON.parse(tombRaw);
-      } catch {}
-      const stillOurs =
-        Boolean(claimed) &&
-        claimed.dev === before.dev &&
-        claimed.ino === before.ino &&
-        (lock.dev === undefined || lock.dev === null || claimed.dev === lock.dev) &&
-        (lock.ino === undefined || lock.ino === null || claimed.ino === lock.ino) &&
-        Boolean(tombParsed) &&
-        typeof tombParsed === "object" &&
-        tombParsed.token === lock.token;
-      if (stillOurs) {
-        try {
-          fs.unlinkSync(tombstone);
-        } catch {}
-        return;
-      }
-      // We moved something that was not ours: restore it if possible, then
-      // drop only our tombstone link.
-      try {
-        fs.linkSync(tombstone, lock.lockPath);
-      } catch {}
-      try {
-        fs.unlinkSync(tombstone);
-      } catch {}
-    } catch {}
+    } finally {
+      if (releaseMutex) releaseMutex();
+    }
   }
 
   withStateLock(fn) {
     const lock = this.acquireStateLock();
+    const persist = !this.metricsPath || Boolean(lock);
     try {
-      return fn();
+      return fn({ lock, persist });
     } finally {
       this.releaseStateLock(lock);
     }
@@ -1075,19 +1103,24 @@ export class TelemetryStore {
   }
 
   recordCall(callArgs) {
-    return this.withStateLock(() => this.recordCallLocked(callArgs));
+    return this.withStateLock(({ persist }) =>
+      this.recordCallLocked(callArgs, { persist })
+    );
   }
 
-  recordCallLocked({
-    tool,
-    args = {},
-    ok = true,
-    durationMs = undefined,
-    usage = null,
-    errorInfo = null,
-    result = null,
-    now = Date.now(),
-  }) {
+  recordCallLocked(
+    {
+      tool,
+      args = {},
+      ok = true,
+      durationMs = undefined,
+      usage = null,
+      errorInfo = null,
+      result = null,
+      now = Date.now(),
+    },
+    { persist = true } = {}
+  ) {
     const day = localDateKey(now);
     // Dispatch routing is based only on what the caller asked for. A successful
     // response can legitimately report a different concrete model (for example
@@ -1547,7 +1580,7 @@ export class TelemetryStore {
 
     state.daily[day][key] = bucket;
     this.prune(state, now);
-    this.writeState(state);
+    if (persist) this.writeState(state);
 
     return { key, taskSummary, loopStatus };
   }

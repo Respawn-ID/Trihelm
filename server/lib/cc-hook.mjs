@@ -228,6 +228,86 @@ function isIgnoreableOutputTarget(target) {
   return false;
 }
 
+function isExistingDirectory(candidate) {
+  if (typeof candidate !== "string" || !candidate) return false;
+  try {
+    return fs.statSync(candidate).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+const INSTALL_VALUE_SHORT_FLAGS = new Set(["m", "o", "g", "S", "t"]);
+const INSTALL_VALUE_LONG_FLAGS = new Set([
+  "--mode",
+  "--owner",
+  "--group",
+  "--suffix",
+  "--target-directory",
+]);
+
+function installHasDirectoryMode(args) {
+  let endOfFlags = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (endOfFlags) continue;
+    if (arg === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (arg === "--directory") return true;
+    if (typeof arg !== "string") continue;
+    if (arg.startsWith("--")) {
+      if (INSTALL_VALUE_LONG_FLAGS.has(arg)) i += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg !== "-") {
+      for (let j = 1; j < arg.length; j += 1) {
+        const ch = arg[j];
+        if (ch === "d") return true;
+        if (INSTALL_VALUE_SHORT_FLAGS.has(ch)) {
+          if (j === arg.length - 1) i += 1;
+          break;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function extractInstallDirectoryOperands(args) {
+  const out = [];
+  let endOfFlags = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (!endOfFlags && arg === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (endOfFlags) {
+      out.push(arg);
+      continue;
+    }
+    if (typeof arg !== "string") continue;
+    if (arg.startsWith("--")) {
+      if (!arg.includes("=") && INSTALL_VALUE_LONG_FLAGS.has(arg)) i += 1;
+      continue;
+    }
+    if (arg.startsWith("-") && arg !== "-") {
+      for (let j = 1; j < arg.length; j += 1) {
+        const ch = arg[j];
+        if (INSTALL_VALUE_SHORT_FLAGS.has(ch)) {
+          if (j === arg.length - 1) i += 1;
+          break;
+        }
+      }
+      continue;
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
 function isFlagToken(value) {
   return typeof value === "string" && value.startsWith("-") && value !== "-";
 }
@@ -635,13 +715,13 @@ function isDynamicDirectoryTarget(target) {
   return false;
 }
 
-function analyzeBashCommandInternal(command, baseCwd, startCwd, startUnresolved, depth) {
+function analyzeBashCommandInternal(command, baseCwd, startCwds, startUnresolved, depth) {
   const result = {
     targets: [],
     readTargets: [],
     unresolvedWrite: false,
     unresolvedWritePath: null,
-    endCwd: startCwd,
+    endCwd: null,
     endUnresolved: startUnresolved,
   };
   if (typeof command !== "string" || !command.trim()) return result;
@@ -650,25 +730,81 @@ function analyzeBashCommandInternal(command, baseCwd, startCwd, startUnresolved,
   const units = splitShellUnits(tokens);
   const seenWrites = new Set();
   const seenReads = new Set();
-
-  let effectiveCwd = startCwd;
-  let cwdUnresolved = startUnresolved;
   const dirStack = [];
   const subshellStack = [];
 
-  const normalizeTarget = (raw) => {
+  const cloneState = (state) => ({
+    cwds: new Set(state.cwds),
+    unresolved: state.unresolved,
+  });
+  const emptyState = () => ({ cwds: new Set(), unresolved: false });
+  const mergeStates = (...states) => {
+    const cwds = new Set();
+    let unresolved = false;
+    for (const state of states) {
+      if (!state) continue;
+      if (state.unresolved) unresolved = true;
+      for (const dir of state.cwds) cwds.add(dir);
+    }
+    return { cwds, unresolved };
+  };
+  const initialState = {
+    cwds: new Set(startCwds),
+    unresolved: startUnresolved,
+  };
+  // Shell `&&`/`||` chains carry two abstract states: paths where the chain
+  // so far succeeded (`chainOk`) and paths where it failed (`chainFail`).
+  // `pendingOp` is the operator that connects the previous command to the
+  // next one.
+  let chainOk = initialState;
+  let chainFail = emptyState();
+  let pendingOp = null;
+
+  const inputForPendingOp = () => {
+    if (pendingOp === "&&") return chainOk;
+    if (pendingOp === "||") return chainFail;
+    return mergeStates(chainOk, chainFail);
+  };
+  const combineChain = (ok, fail, op, success, failure) => {
+    if (op === "&&") {
+      return { ok: success, fail: mergeStates(fail, failure) };
+    }
+    if (op === "||") {
+      return { ok: mergeStates(ok, success), fail: failure };
+    }
+    return { ok: success, fail: failure };
+  };
+
+  const normalizeTargets = (raw, state) => {
     const value = typeof raw === "string" ? raw.trim() : "";
-    if (!value) return null;
+    if (!value) return [];
     const isAbs = path.isAbsolute(value);
-    if (cwdUnresolved && !isAbs) {
-      return { value: toPosixPath(value) || value, unresolved: true };
+    if (state.unresolved && !isAbs) {
+      return [{ value: toPosixPath(value) || value, unresolved: true }];
     }
-    if (baseCwd) {
-      const anchor = effectiveCwd || baseCwd;
-      const resolved = isAbs ? value : path.resolve(anchor, value);
-      return { value: normalizeRelPath(resolved, baseCwd) || value, unresolved: false };
+    if (!baseCwd) {
+      return [{ value: toPosixPath(value) || value, unresolved: false }];
     }
-    return { value: toPosixPath(value) || value, unresolved: false };
+    if (isAbs) {
+      return [{ value: normalizeRelPath(value, baseCwd) || value, unresolved: false }];
+    }
+    const out = [];
+    for (const dir of state.cwds) {
+      const anchor = dir || baseCwd;
+      const resolved = path.resolve(anchor, value);
+      out.push({
+        value: normalizeRelPath(resolved, baseCwd) || value,
+        unresolved: false,
+      });
+    }
+    if (out.length === 0) {
+      const resolved = path.resolve(baseCwd, value);
+      out.push({
+        value: normalizeRelPath(resolved, baseCwd) || value,
+        unresolved: false,
+      });
+    }
+    return out;
   };
 
   const addWriteValue = (value) => {
@@ -682,77 +818,136 @@ function analyzeBashCommandInternal(command, baseCwd, startCwd, startUnresolved,
     result.readTargets.push(value);
   };
 
-  const recordWrite = (raw) => {
+  const recordWrite = (raw, state) => {
     if (typeof raw !== "string" || isIgnoreableOutputTarget(raw)) return;
-    const normalized = normalizeTarget(raw);
-    if (!normalized || !normalized.value) return;
-    if (normalized.unresolved && !result.unresolvedWrite) {
-      result.unresolvedWrite = true;
-      result.unresolvedWritePath = normalized.value;
+    for (const normalized of normalizeTargets(raw, state)) {
+      if (!normalized || !normalized.value) continue;
+      if (normalized.unresolved && !result.unresolvedWrite) {
+        result.unresolvedWrite = true;
+        result.unresolvedWritePath = normalized.value;
+      }
+      addWriteValue(normalized.value);
     }
-    addWriteValue(normalized.value);
   };
 
-  const recordRead = (raw) => {
+  const recordRead = (raw, state) => {
     if (typeof raw !== "string" || isIgnoreableOutputTarget(raw)) return;
-    const normalized = normalizeTarget(raw);
-    if (!normalized || !normalized.value) return;
-    addReadValue(normalized.value);
+    for (const normalized of normalizeTargets(raw, state)) {
+      if (!normalized || !normalized.value) continue;
+      addReadValue(normalized.value);
+    }
   };
 
-  const applyDirectoryChange = (commandName, args) => {
+  const transitionDirectoryChange = (commandName, args, input) => {
+    const failure = input;
     if (commandName === "popd") {
       if (dirStack.length > 0) {
         const frame = dirStack.pop();
-        effectiveCwd = frame.effectiveCwd;
-        cwdUnresolved = frame.cwdUnresolved;
-      } else {
-        cwdUnresolved = true;
+        return { success: frame, failure };
       }
-      return;
+      return {
+        success: { cwds: new Set(input.cwds), unresolved: true },
+        failure,
+      };
     }
     if (commandName === "pushd") {
-      dirStack.push({ effectiveCwd, cwdUnresolved });
+      dirStack.push(cloneState(input));
     }
     const parsedTarget = parseCdTarget(args);
     const target = parsedTarget.target;
     if (parsedTarget.dynamic || target === null || isDynamicDirectoryTarget(target)) {
-      cwdUnresolved = true;
-      return;
+      return {
+        success: { cwds: new Set(input.cwds), unresolved: true },
+        failure,
+      };
     }
+    let resolvedCwds = new Set();
+    let unresolved = false;
     if (path.isAbsolute(target)) {
-      effectiveCwd = path.normalize(target);
-      cwdUnresolved = false;
-      return;
+      resolvedCwds.add(path.normalize(target));
+    } else if (input.unresolved) {
+      unresolved = true;
+      for (const dir of input.cwds) resolvedCwds.add(dir);
+    } else if (!baseCwd) {
+      unresolved = true;
+    } else {
+      for (const dir of input.cwds) {
+        if (typeof dir !== "string" || !dir) {
+          unresolved = true;
+          continue;
+        }
+        resolvedCwds.add(path.resolve(dir, target));
+      }
+      if (resolvedCwds.size === 0) unresolved = true;
     }
-    if (!cwdUnresolved && effectiveCwd) {
-      effectiveCwd = path.resolve(effectiveCwd, target);
-      cwdUnresolved = false;
-      return;
+    let success;
+    if (unresolved) {
+      success = {
+        cwds: new Set([...input.cwds, ...resolvedCwds]),
+        unresolved: true,
+      };
+    } else {
+      const allExist =
+        resolvedCwds.size > 0 &&
+        Array.from(resolvedCwds).every((dir) => isExistingDirectory(dir));
+      if (allExist) {
+        success = { cwds: resolvedCwds, unresolved: false };
+      } else {
+        // If any resolved directory is missing, `cd` may fail and leave the
+        // prior working directories in effect; keep both possibilities.
+        success = {
+          cwds: new Set([...input.cwds, ...resolvedCwds]),
+          unresolved: false,
+        };
+      }
     }
-    if (!cwdUnresolved && baseCwd) {
-      effectiveCwd = path.resolve(baseCwd, target);
-      cwdUnresolved = false;
-      return;
-    }
-    cwdUnresolved = true;
+    return { success, failure };
   };
 
   for (const unit of units) {
     if (unit.type === "op") {
-      // Subshells `( ... )` run in a copied working directory.
-      if (unit.value === "(") {
-        subshellStack.push({ effectiveCwd, cwdUnresolved });
-      } else if (unit.value === ")") {
+      const op = unit.value;
+      if (op === "(") {
+        const subshellInput = inputForPendingOp();
+        subshellStack.push({
+          chainOk,
+          chainFail,
+          pendingOp,
+          subshellInput,
+        });
+        chainOk = cloneState(subshellInput);
+        chainFail = emptyState();
+        pendingOp = null;
+        continue;
+      }
+      if (op === ")") {
         const frame = subshellStack.pop();
         if (frame) {
-          effectiveCwd = frame.effectiveCwd;
-          cwdUnresolved = frame.cwdUnresolved;
+          const combined = combineChain(
+            frame.chainOk,
+            frame.chainFail,
+            frame.pendingOp,
+            frame.subshellInput,
+            frame.subshellInput
+          );
+          chainOk = combined.ok;
+          chainFail = combined.fail;
         } else {
-          effectiveCwd = baseCwd;
-          cwdUnresolved = false;
+          chainOk = { cwds: new Set([baseCwd]), unresolved: false };
+          chainFail = emptyState();
         }
+        pendingOp = null;
+        continue;
       }
+      if (op === "&&" || op === "||") {
+        pendingOp = op;
+        continue;
+      }
+      // `;`, newline, `&`, and pipeline boundaries resume a fresh list with
+      // every path that reached this point.
+      chainOk = mergeStates(chainOk, chainFail);
+      chainFail = emptyState();
+      pendingOp = ";";
       continue;
     }
     const segment = unit.tokens;
@@ -780,16 +975,33 @@ function analyzeBashCommandInternal(command, baseCwd, startCwd, startUnresolved,
       if (token.type === "word") words.push(token.value);
     }
 
+    const input = inputForPendingOp();
     // Redirections on a simple command run in the directory in effect before
     // `cd`/`pushd` executes.
-    for (const target of redirectTargets) recordWrite(target);
+    for (const target of redirectTargets) recordWrite(target, input);
 
     const parsed = stripCommandPrefixes(words);
-    if (!parsed) continue;
+    if (!parsed) {
+      const combined = combineChain(chainOk, chainFail, pendingOp, input, input);
+      chainOk = combined.ok;
+      chainFail = combined.fail;
+      pendingOp = null;
+      continue;
+    }
     const { commandName, args } = parsed;
 
     if (commandName === "cd" || commandName === "pushd" || commandName === "popd") {
-      applyDirectoryChange(commandName, args);
+      const transition = transitionDirectoryChange(commandName, args, input);
+      const combined = combineChain(
+        chainOk,
+        chainFail,
+        pendingOp,
+        transition.success,
+        transition.failure
+      );
+      chainOk = combined.ok;
+      chainFail = combined.fail;
+      pendingOp = null;
       continue;
     }
 
@@ -810,10 +1022,13 @@ function analyzeBashCommandInternal(command, baseCwd, startCwd, startUnresolved,
         );
         if (!hasReference && operands.length > 0) operands = operands.slice(1);
       }
-      if (commandName === "install" && args.includes("-d")) {
-        operands = extractOperands(args, new Set(["-m", "-o", "-g"]));
-        writeRaw.push(...operands);
-        for (const raw of writeRaw) recordWrite(raw);
+      if (commandName === "install" && installHasDirectoryMode(args)) {
+        writeRaw.push(...extractInstallDirectoryOperands(args));
+        for (const raw of writeRaw) recordWrite(raw, input);
+        const combined = combineChain(chainOk, chainFail, pendingOp, input, input);
+        chainOk = combined.ok;
+        chainFail = combined.fail;
+        pendingOp = null;
         continue;
       }
       if (isCopyLike) {
@@ -832,8 +1047,12 @@ function analyzeBashCommandInternal(command, baseCwd, startCwd, startUnresolved,
       } else {
         writeRaw.push(...operands);
       }
-      for (const raw of writeRaw) recordWrite(raw);
-      for (const raw of readRaw) recordRead(raw);
+      for (const raw of writeRaw) recordWrite(raw, input);
+      for (const raw of readRaw) recordRead(raw, input);
+      const combined = combineChain(chainOk, chainFail, pendingOp, input, input);
+      chainOk = combined.ok;
+      chainFail = combined.fail;
+      pendingOp = null;
       continue;
     }
 
@@ -859,8 +1078,8 @@ function analyzeBashCommandInternal(command, baseCwd, startCwd, startUnresolved,
           const nested = analyzeBashCommandInternal(
             args[cIdx + 1],
             baseCwd,
-            effectiveCwd,
-            cwdUnresolved,
+            new Set(input.cwds),
+            input.unresolved,
             depth + 1
           );
           for (const target of nested.targets) addWriteValue(target);
@@ -880,18 +1099,29 @@ function analyzeBashCommandInternal(command, baseCwd, startCwd, startUnresolved,
       if (code) writeRaw.push(...extractInlineScriptTargets(code));
     }
 
-    for (const raw of writeRaw) recordWrite(raw);
-    for (const raw of readRaw) recordRead(raw);
+    for (const raw of writeRaw) recordWrite(raw, input);
+    for (const raw of readRaw) recordRead(raw, input);
+    const combined = combineChain(chainOk, chainFail, pendingOp, input, input);
+    chainOk = combined.ok;
+    chainFail = combined.fail;
+    pendingOp = null;
   }
 
-  result.endCwd = effectiveCwd;
-  result.endUnresolved = cwdUnresolved;
+  const endState = mergeStates(chainOk, chainFail);
+  result.endUnresolved = endState.unresolved;
+  result.endCwd = null;
+  for (const dir of endState.cwds) {
+    if (typeof dir === "string" && dir) {
+      result.endCwd = dir;
+      break;
+    }
+  }
   return result;
 }
 
 function analyzeBashWriteTargets(command, cwd = null) {
   const baseCwd = cwd || null;
-  return analyzeBashCommandInternal(command, baseCwd, baseCwd, false, 0);
+  return analyzeBashCommandInternal(command, baseCwd, new Set([baseCwd]), false, 0);
 }
 
 /**
@@ -1170,6 +1400,20 @@ function runCli() {
   }
   if (!policy || typeof policy !== "object" || Array.isArray(policy)) {
     failClosed(`malformed policy "${policyPath}": expected a JSON object`);
+  }
+  if (typeof policy.cwd !== "string" || policy.cwd.trim().length === 0) {
+    failClosed(`malformed policy "${policyPath}": "cwd" must be a non-empty string`);
+  }
+  if (!Array.isArray(policy.allowedPaths)) {
+    failClosed(`malformed policy "${policyPath}": "allowedPaths" must be an array`);
+  }
+  if (!Array.isArray(policy.forbiddenPaths)) {
+    failClosed(`malformed policy "${policyPath}": "forbiddenPaths" must be an array`);
+  }
+  if (typeof policy.allowSensitiveFiles !== "boolean") {
+    failClosed(
+      `malformed policy "${policyPath}": "allowSensitiveFiles" must be a boolean`
+    );
   }
 
   let rawInput = "";

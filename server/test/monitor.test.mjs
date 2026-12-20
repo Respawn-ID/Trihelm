@@ -455,3 +455,118 @@ test("MCP Apps: monitor snapshot compacts job fields and enforces the 256 KiB by
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("MCP Apps: monitor snapshot bounds a single running job with a 300 KB taskId within 256 KiB", async () => {
+  const tmpDir = makeTempDir("trihelm-monitor-huge-taskid-");
+  const jobsDir = path.join(tmpDir, "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const ts = new Date().toISOString();
+  fs.writeFileSync(
+    path.join(jobsDir, "job-huge-task.json"),
+    JSON.stringify({
+      jobId: "job-huge-task",
+      tool: "codex_run",
+      status: "running",
+      startedAt: ts,
+      updatedAt: ts,
+      meta: {
+        cwd: tmpDir,
+        model: "m".repeat(5000),
+        acceptance: "a".repeat(5000),
+        taskId: "T".repeat(300 * 1024),
+      },
+    }),
+    "utf8"
+  );
+  const server = startMcpServer(monitorEnv(tmpDir));
+  const call = server.call;
+  try {
+    await call("initialize", { protocolVersion: "2025-03-26" });
+    const res = await call("tools/call", {
+      name: "trihelm_monitor_snapshot",
+      arguments: { jobLimit: 10 },
+    });
+    assert.notEqual(res.result.isError, true, res.result.content?.[0]?.text);
+    const snapshot = res.result.structuredContent;
+    assert.equal(snapshot.jobs.length, 1);
+    assert.ok(snapshot.jobs[0].taskId.length <= 160);
+    assert.ok(snapshot.jobs[0].model.length <= 120);
+    assert.ok(snapshot.jobs[0].acceptance.length <= 300);
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(snapshot), "utf8") <= 256 * 1024,
+      "single running job snapshot must stay within 256 KiB"
+    );
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP Apps: monitor snapshot byte-budget fallback compacts oversized active jobs", async () => {
+  const tmpDir = makeTempDir("trihelm-monitor-active-budget-");
+  const jobsDir = path.join(tmpDir, "jobs");
+  fs.mkdirSync(jobsDir, { recursive: true });
+  const now = Date.now();
+  for (let i = 0; i < 30; i += 1) {
+    const id = `job-running-${String(i).padStart(3, "0")}`;
+    const ts = new Date(now - i * 1000).toISOString();
+    fs.writeFileSync(
+      path.join(jobsDir, `${id}.json`),
+      JSON.stringify({
+        jobId: id,
+        tool: "codex_run",
+        status: "running",
+        startedAt: ts,
+        updatedAt: ts,
+        meta: { cwd: tmpDir, model: "m" },
+        result: {
+          hookBlocks: Array.from({ length: 40 }, (_, j) => ({
+            toolName: "Write",
+            paths: Array.from({ length: 8 }, (_, k) => `deep/${i}/${j}/file-${k}-${"x".repeat(250)}.txt`),
+            reason: "R".repeat(500),
+            matchedRule: "src/",
+            ts,
+          })),
+          scopeAudit: {
+            enforced: true,
+            changedFiles: Array.from({ length: 60 }, (_, j) => `src/${i}/${j}-${"y".repeat(300)}.js`),
+            violations: Array.from({ length: 30 }, (_, j) => ({
+              path: `bad/${i}/${j}-${"z".repeat(300)}.js`,
+              reason: "forbidden_path",
+              matchedRule: "**/secret/**",
+            })),
+            diffStat: { totalAdded: 1, totalDeleted: 0, files: [] },
+          },
+        },
+      }),
+      "utf8"
+    );
+  }
+  const server = startMcpServer(monitorEnv(tmpDir));
+  const call = server.call;
+  try {
+    await call("initialize", { protocolVersion: "2025-03-26" });
+    const res = await call("tools/call", {
+      name: "trihelm_monitor_snapshot",
+      arguments: { jobLimit: 60 },
+    });
+    assert.notEqual(res.result.isError, true, res.result.content?.[0]?.text);
+    const snapshot = res.result.structuredContent;
+    assert.equal(snapshot.truncated, true, "oversized active-job snapshot must be marked truncated");
+    assert.ok(snapshot.jobs.length >= 1);
+    assert.ok(
+      Buffer.byteLength(JSON.stringify(snapshot), "utf8") <= 256 * 1024,
+      "compacted active jobs must fit strictly within 256 KiB"
+    );
+    for (const job of snapshot.jobs) {
+      assert.equal(typeof job.jobId, "string");
+      assert.equal(typeof job.tool, "string");
+      assert.equal(typeof job.status, "string");
+      assert.ok(job.taskId === null || job.taskId.length <= 64);
+      assert.ok(job.model === null || job.model.length <= 64);
+    }
+  } finally {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

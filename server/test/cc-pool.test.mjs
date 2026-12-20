@@ -185,6 +185,22 @@ if (prompt.includes("UTF8_SPLIT")) {
   );
   log({ kind: "grandchild", pid: gc.pid });
   process.exit(0);
+} else if (prompt.includes("_QUOTA_ERROR")) {
+  const sessionId = "sess-account-quota";
+  const message = prompt.includes("BILLING_QUOTA_ERROR")
+    ? "billing hard limit reached"
+    : prompt.includes("INSUFFICIENT_QUOTA_ERROR")
+      ? "insufficient_quota"
+      : "Account monthly budget exceeded";
+  emit({ type: "system", subtype: "init", session_id: sessionId, model: "claude-test-model" });
+  emit({
+    type: "result",
+    subtype: "error_during_execution",
+    is_error: true,
+    session_id: sessionId,
+    result: message,
+  });
+  process.exit(0);
 } else if (prompt.includes("BUDGET_TEXT_ERROR")) {
   const sessionId = "sess-budget-text";
   emit({ type: "system", subtype: "init", session_id: sessionId, model: "claude-test-model" });
@@ -1718,6 +1734,35 @@ test("ClaudeCodePool only treats CLI budget stops as local caps when subtype mat
         return true;
       }
     );
+    assert.equal(pool.getPoolStats().busyWorkers, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ClaudeCodePool account quota messages take strict precedence over configured maxBudgetUsd", async () => {
+  const tmp = makeTempDir("trihelm-cc-account-quota-");
+  try {
+    const logFile = path.join(tmp, "account-quota.log");
+    const script = writeFakeClaude(tmp, logFile);
+    const pool = makePool(tmp, script);
+
+    for (const [prompt, label] of [
+      ["TAG:ACCOUNT_QUOTA_ERROR", "Account monthly budget exceeded"],
+      ["TAG:BILLING_QUOTA_ERROR", "billing hard limit reached"],
+      ["TAG:INSUFFICIENT_QUOTA_ERROR", "insufficient_quota"],
+    ]) {
+      await assert.rejects(
+        () => pool.runTurn({ prompt, maxBudgetUsd: 5 }),
+        (err) => {
+          assert.notEqual(err.code, "CC_CAP_EXCEEDED", `${label} must not be classified as a local cap stop`);
+          const info = classifyBackendError(err, "cc_run");
+          assert.equal(info.errorKind, "quota_exhausted", label);
+          assert.equal(info.reportBeforeFallback, true, label);
+          return true;
+        }
+      );
+    }
     assert.equal(pool.getPoolStats().busyWorkers, 0);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

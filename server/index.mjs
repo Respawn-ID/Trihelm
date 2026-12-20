@@ -4204,6 +4204,48 @@ function enforceMonitorSnapshotByteBudget(
   }
   if (size > maxBytes && Array.isArray(snapshot.worktrees) && snapshot.worktrees.length > 20) {
     snapshot.worktrees = snapshot.worktrees.slice(0, 20);
+    size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+  }
+  // 4) Strip optional sections entirely if the snapshot is still oversized.
+  if (size > maxBytes) {
+    for (const key of ["worktrees", "routingStats", "todayByModel", "profile"]) {
+      if (size <= maxBytes) break;
+      if (Object.prototype.hasOwnProperty.call(snapshot, key)) {
+        delete snapshot[key];
+        size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+      }
+    }
+  }
+  // 5) Compact any remaining (active) jobs to a minimal shape and re-measure.
+  if (size > maxBytes && Array.isArray(snapshot.jobs)) {
+    snapshot.jobs = snapshot.jobs.map((job) => {
+      if (!job || typeof job !== "object") return job;
+      return {
+        jobId: job.jobId ?? null,
+        tool: job.tool ?? null,
+        status: typeof job.status === "string" ? job.status : "unknown",
+        elapsedMs: Number.isFinite(Number(job.elapsedMs)) ? Number(job.elapsedMs) : 0,
+        taskId:
+          typeof job.taskId === "string" ? truncateHard(job.taskId, 64) : job.taskId ?? null,
+        model:
+          typeof job.model === "string" ? truncateHard(job.model, 64) : job.model ?? null,
+      };
+    });
+    size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+  }
+  // 6) Final strict measured fallback: drop oldest jobs until the byte budget
+  // is guaranteed, recording how many were omitted.
+  if (size > maxBytes && Array.isArray(snapshot.jobs)) {
+    while (size > maxBytes && snapshot.jobs.length > 0) {
+      snapshot.jobs.pop();
+      snapshot.truncated = true;
+      snapshot.omittedJobsCount = (Number(snapshot.omittedJobsCount) || 0) + 1;
+      size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+    }
+    if (size > maxBytes) {
+      snapshot.jobs = [];
+      size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+    }
   }
   return snapshot;
 }
@@ -4243,6 +4285,8 @@ function normalizeMonitorJob(raw, now = Date.now()) {
     : Array.isArray(progress?.hookBlocks)
       ? progress.hookBlocks
       : [];
+  const boundJobString = (value, max) =>
+    typeof value === "string" ? truncateHard(value, max) : value ?? null;
   return {
     jobId: raw.jobId || null,
     tool: raw.tool || null,
@@ -4252,15 +4296,15 @@ function normalizeMonitorJob(raw, now = Date.now()) {
     finishedAt: finishedAtMs ? new Date(finishedAtMs).toISOString() : null,
     elapsedMs: Math.max(0, endMs - startedAtMs),
     timeoutMs: Number.isFinite(Number(raw.timeoutMs)) ? Number(raw.timeoutMs) : null,
-    taskId: meta.taskId || result?.taskId || null,
-    cwd: meta.cwd || result?.cwd || null,
-    model: meta.model || result?.model || activeModel || null,
+    taskId: boundJobString(meta.taskId || result?.taskId || null, 160),
+    cwd: boundJobString(meta.cwd || result?.cwd || null, 300),
+    model: boundJobString(meta.model || result?.model || activeModel || null, 120),
     reasoningEffort: meta.reasoningEffort || result?.reasoningEffort || null,
     verdictMode: Boolean(meta.verdictMode) || result?.verdictMode === true,
-    acceptance: meta.acceptance || result?.acceptance || null,
-    sessionId: result?.sessionId || progress?.sessionId || null,
-    threadId: result?.threadId || progress?.threadId || null,
-    workerId: result?.workerId || progress?.workerId || null,
+    acceptance: boundJobString(meta.acceptance || result?.acceptance || null, 300),
+    sessionId: boundJobString(result?.sessionId || progress?.sessionId || null, 128),
+    threadId: boundJobString(result?.threadId || progress?.threadId || null, 128),
+    workerId: boundJobString(result?.workerId || progress?.workerId || null, 128),
     progress: compactMonitorProgress(progress),
     usage: compactMonitorUsage(result?.usage),
     verdict: normalizeMonitorVerdict(result?.parsedVerdict ?? result?.verdict ?? null),
@@ -4270,7 +4314,7 @@ function normalizeMonitorJob(raw, now = Date.now()) {
     rolledBack: result?.rolledBack === true || progress?.rolledBack === true,
     outputFile: result?.outputFile || null,
     responsePreview: responseText ? responseText.slice(0, 800) : "",
-    error: errorText ? truncate(errorText, 500) : null,
+    error: errorText ? truncateHard(errorText, 400) : null,
     errorInfo: compactMonitorErrorInfo(raw.errorInfo || result?.errorInfo || null),
   };
 }

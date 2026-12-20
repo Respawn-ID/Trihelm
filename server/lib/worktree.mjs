@@ -277,20 +277,168 @@ function sleepSync(ms) {
   }
 }
 
-function isPidAlive(pid) {
+function isProcessProvablyDead(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
-    return true;
+    return false;
   } catch (err) {
-    return err?.code === "EPERM";
+    return err?.code === "ESRCH";
+  }
+}
+
+const RECLAIM_MUTEX_STALE_MS = 30_000;
+const WORKTREE_LOCK_STALE_MS = 5000;
+
+/**
+ * Serializes stale-lock reclamation/release with a companion exclusive mutex
+ * (`<lock>.reclaim`). The companion mutex itself is auto-reclaimed only when
+ * its owner PID is provably dead (`ESRCH`) or it is older than 30s, and the
+ * acquirer always unlinks it in `finally` (verifying dev/ino + token).
+ */
+function acquireReclaimMutex(lockPath, { timeoutMs = 250, pollMs = 10 } = {}) {
+  const reclaimPath = `${lockPath}.reclaim`;
+  const token = `${process.pid}-${crypto.randomUUID()}`;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let fd = null;
+    try {
+      fd = fs.openSync(reclaimPath, "wx", 0o600);
+      try {
+        fs.writeFileSync(
+          fd,
+          JSON.stringify({ pid: process.pid, token, createdAt: Date.now() }),
+          "utf8"
+        );
+      } catch (err) {
+        try {
+          fs.unlinkSync(reclaimPath);
+        } catch {}
+        throw err;
+      } finally {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
+      fd = null;
+      let stat = null;
+      try {
+        stat = fs.statSync(reclaimPath);
+      } catch {}
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        try {
+          if (stat) {
+            const cur = fs.statSync(reclaimPath);
+            if (cur.dev !== stat.dev || cur.ino !== stat.ino) return;
+          }
+          let parsed = null;
+          try {
+            parsed = JSON.parse(fs.readFileSync(reclaimPath, "utf8"));
+          } catch {}
+          if (parsed && typeof parsed === "object" && parsed.token !== token) return;
+          fs.unlinkSync(reclaimPath);
+        } catch {}
+      };
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
+      if (err?.code !== "EEXIST") return null;
+      let reclaimable = false;
+      try {
+        const st = fs.statSync(reclaimPath);
+        let parsed = null;
+        try {
+          parsed = JSON.parse(fs.readFileSync(reclaimPath, "utf8"));
+        } catch {}
+        if (parsed && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+          reclaimable =
+            isProcessProvablyDead(parsed.pid) ||
+            Date.now() - st.mtimeMs > RECLAIM_MUTEX_STALE_MS;
+        } else {
+          reclaimable = Date.now() - st.mtimeMs > RECLAIM_MUTEX_STALE_MS;
+        }
+      } catch (e) {
+        if (e?.code === "ENOENT") continue;
+      }
+      if (reclaimable) {
+        try {
+          fs.unlinkSync(reclaimPath);
+        } catch {}
+        continue;
+      }
+      if (Date.now() >= deadline) return null;
+      sleepSync(pollMs);
+    }
+  }
+}
+
+function inspectWorktreeLock(lockPath) {
+  let stat;
+  try {
+    stat = fs.statSync(lockPath);
+  } catch (err) {
+    return { status: err?.code === "ENOENT" ? "gone" : "active" };
+  }
+  let raw;
+  try {
+    raw = fs.readFileSync(lockPath, "utf8");
+  } catch (err) {
+    return { status: err?.code === "ENOENT" ? "gone" : "active" };
+  }
+  let parsed = null;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {}
+  const hasPid =
+    parsed &&
+    typeof parsed === "object" &&
+    !Array.isArray(parsed) &&
+    Number.isInteger(parsed.pid) &&
+    parsed.pid > 0;
+  const stale = hasPid
+    ? isProcessProvablyDead(parsed.pid)
+    : Date.now() - stat.mtimeMs > WORKTREE_LOCK_STALE_MS;
+  return {
+    status: stale ? "stale" : "active",
+    dev: stat.dev,
+    ino: stat.ino,
+  };
+}
+
+function tryReclaimWorktreeLock(lockPath) {
+  const quick = inspectWorktreeLock(lockPath);
+  if (quick.status === "gone") return "gone";
+  if (quick.status !== "stale") return "active";
+  const releaseMutex = acquireReclaimMutex(lockPath);
+  if (!releaseMutex) return "active";
+  try {
+    const current = inspectWorktreeLock(lockPath);
+    if (current.status === "gone") return "gone";
+    if (current.status !== "stale") return "active";
+    if (current.dev !== quick.dev || current.ino !== quick.ino) return "active";
+    try {
+      const latest = fs.statSync(lockPath);
+      if (latest.dev !== current.dev || latest.ino !== current.ino) return "active";
+      fs.unlinkSync(lockPath);
+      return "removed";
+    } catch (err) {
+      return err?.code === "ENOENT" ? "gone" : "active";
+    }
+  } finally {
+    releaseMutex();
   }
 }
 
 /**
  * Ownership-safe cross-process lockfile: created with O_EXCL ("wx"), records
  * PID + unique token, never reclaims a lock whose PID is still alive, and
- * verifies token + inode before unlinking on release.
+ * verifies dev/ino + token before unlinking on release.
  */
 function acquireFileLock(lockPath, { timeoutMs = 5000, pollMs = 25 } = {}) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
@@ -308,27 +456,33 @@ function acquireFileLock(lockPath, { timeoutMs = 5000, pollMs = 25 } = {}) {
       fs.writeFileSync(fd, payload, "utf8");
       fs.closeSync(fd);
       fd = null;
+      let dev = null;
       let ino = null;
       try {
-        ino = fs.statSync(lockPath).ino;
+        const st = fs.statSync(lockPath);
+        dev = st.dev;
+        ino = st.ino;
       } catch {}
       return {
         lockPath,
         token,
+        dev,
         ino,
         release() {
+          const releaseMutex = acquireReclaimMutex(lockPath);
           try {
-            const st = fs.statSync(lockPath);
-            if (ino !== null && st.ino !== ino) return;
-            const raw = fs.readFileSync(lockPath, "utf8");
-            const parsed = JSON.parse(raw);
-            if (parsed?.token !== token) return;
-          } catch {
-            return;
+            try {
+              const st = fs.statSync(lockPath);
+              if (dev !== null && st.dev !== dev) return;
+              if (ino !== null && st.ino !== ino) return;
+              const raw = fs.readFileSync(lockPath, "utf8");
+              const parsed = JSON.parse(raw);
+              if (parsed?.token !== token) return;
+              fs.unlinkSync(lockPath);
+            } catch {}
+          } finally {
+            if (releaseMutex) releaseMutex();
           }
-          try {
-            fs.unlinkSync(lockPath);
-          } catch {}
         },
       };
     } catch (err) {
@@ -338,32 +492,8 @@ function acquireFileLock(lockPath, { timeoutMs = 5000, pollMs = 25 } = {}) {
         } catch {}
       }
       if (err?.code !== "EEXIST") throw err;
-      let reclaim = false;
-      try {
-        const raw = fs.readFileSync(lockPath, "utf8");
-        const holder = raw ? JSON.parse(raw) : null;
-        if (!holder || typeof holder !== "object") {
-          const st = fs.statSync(lockPath);
-          reclaim = Date.now() - st.mtimeMs > 5000;
-        } else if (!isPidAlive(Number(holder.pid))) {
-          reclaim = true;
-        }
-      } catch {
-        try {
-          const st = fs.statSync(lockPath);
-          reclaim = Date.now() - st.mtimeMs > 5000;
-        } catch {}
-      }
-      if (reclaim) {
-        try {
-          const tomb = `${lockPath}.stale-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-          fs.renameSync(lockPath, tomb);
-          try {
-            fs.rmSync(tomb, { force: true });
-          } catch {}
-          continue;
-        } catch {}
-      }
+      const reclaimed = tryReclaimWorktreeLock(lockPath);
+      if (reclaimed === "removed" || reclaimed === "gone") continue;
       if (Date.now() >= deadline) {
         throw new Error(`Timed out waiting for lock: ${lockPath}`);
       }
@@ -1076,8 +1206,12 @@ function captureCheckpointTrees(worktreePath, headSha) {
     if (hasLiveIndex) {
       try {
         stagedTreeSha = git(["write-tree"], worktreePath).trim();
-      } catch {
-        stagedTreeSha = git(["rev-parse", `${headSha}^{tree}`], worktreePath).trim();
+      } catch (err) {
+        const detail =
+          err?.stderr?.toString()?.trim() || err?.message || String(err);
+        throw new Error(
+          `Unable to capture staged index tree in worktree ${worktreePath}: git write-tree failed (${detail}). Resolve unmerged index entries first.`
+        );
       }
       fs.copyFileSync(liveIndexPath, tmpIndex);
     } else {
@@ -1452,6 +1586,17 @@ function removeGitPath(repoRoot, gitRelPath) {
   } catch {}
 }
 
+function inspectWorkingTreeStatus(cwd) {
+  const raw = git(["status", "--porcelain=v1", "-z"], cwd);
+  if (!raw) return { ok: true, dirtyCount: 0, untrackedCount: 0 };
+  const tokens = raw.split("\0").filter((token) => token.length > 0);
+  let untrackedCount = 0;
+  for (const token of tokens) {
+    if (token.startsWith("??")) untrackedCount += 1;
+  }
+  return { ok: true, dirtyCount: tokens.length, untrackedCount };
+}
+
 function validateTargetBranchArg(repoRoot, targetBranchArg) {
   if (targetBranchArg === null) {
     let current = null;
@@ -1619,7 +1764,27 @@ export function worktreeMerge(args) {
           `Worktree has ${err.dirtyCount} uncommitted/untracked file(s) (${matched.branch}): ${wtReal}. Commit changes in the worktree first so uncommitted edits are not silently lost.`
         );
       }
-      worktrees.push({ worktreePath: wtReal, branch: matched.branch, head: matched.head });
+      let sourceSha;
+      try {
+        sourceSha = git(["rev-parse", "HEAD"], wtReal).trim();
+      } catch (err) {
+        throw new Error(
+          `Unable to resolve source worktree HEAD (${matched.branch}): ${
+            err?.stderr?.toString()?.trim() || err.message
+          }`
+        );
+      }
+      if (!sourceSha) {
+        throw new Error(
+          `Unable to resolve source worktree HEAD (${matched.branch}): ${wtReal}`
+        );
+      }
+      worktrees.push({
+        worktreePath: wtReal,
+        branch: matched.branch,
+        head: matched.head,
+        sourceSha,
+      });
     }
 
     // Order clean branches first, conflicting branches last, preserving caller
@@ -1630,8 +1795,7 @@ export function worktreeMerge(args) {
     for (const wt of worktrees) {
       let conflicting = false;
       if (canMergeTree) {
-        const ref = wt.head || `refs/heads/${wt.branch}`;
-        const res = runGitMergeTree(repoRoot, baseHead, ref);
+        const res = runGitMergeTree(repoRoot, baseHead, wt.sourceSha);
         if (res.ok && res.clean === false) conflicting = true;
       }
       (conflicting ? conflictGroup : cleanGroup).push(wt);
@@ -1644,7 +1808,7 @@ export function worktreeMerge(args) {
     let finalVerifyResult = null;
     let expectedHead = baseHead;
 
-    const verifyExpectedState = (headToVerify) => {
+    const verifyExpectedState = (headToVerify, { requireClean = false, allowTrackedDirty = false } = {}) => {
       let currentHead = null;
       let currentBranch = null;
       try {
@@ -1667,10 +1831,101 @@ export function worktreeMerge(args) {
           detail: `HEAD changed from ${headToVerify} to ${currentHead}`,
         };
       }
+      if (requireClean || allowTrackedDirty) {
+        let status;
+        try {
+          status = inspectWorkingTreeStatus(repoRoot);
+        } catch (err) {
+          return {
+            ok: false,
+            detail: `unable to verify working tree status: ${
+              err?.stderr?.toString()?.trim() || err?.message || "git status failed"
+            }`,
+          };
+        }
+        if (requireClean && status.dirtyCount > 0) {
+          return {
+            ok: false,
+            detail: `working tree has ${status.dirtyCount} unexpected uncommitted/untracked file(s)`,
+          };
+        }
+        if (!requireClean && status.untrackedCount > 0) {
+          return {
+            ok: false,
+            detail: `working tree has ${status.untrackedCount} unexpected untracked file(s)`,
+          };
+        }
+      }
       return { ok: true, detail: null };
     };
 
-    const rollbackToBase = (headToVerify) => {
+    const verifySourceWorktree = (wt) => {
+      let currentHead = null;
+      let currentBranch = null;
+      try {
+        currentHead = git(["rev-parse", "HEAD"], wt.worktreePath).trim();
+      } catch {}
+      try {
+        currentBranch = git(["symbolic-ref", "--short", "HEAD"], wt.worktreePath).trim();
+      } catch {}
+      if (currentBranch !== wt.branch) {
+        return {
+          ok: false,
+          detail: `source worktree ${wt.worktreePath} branch changed from '${wt.branch}' to '${
+            currentBranch || "detached HEAD"
+          }'`,
+        };
+      }
+      if (currentHead !== wt.sourceSha) {
+        return {
+          ok: false,
+          detail: `source worktree ${wt.worktreePath} HEAD changed from ${wt.sourceSha} to ${currentHead}`,
+        };
+      }
+      try {
+        const status = inspectWorkingTreeStatus(wt.worktreePath);
+        if (status.dirtyCount > 0) {
+          return {
+            ok: false,
+            detail: `source worktree ${wt.worktreePath} has ${status.dirtyCount} unexpected uncommitted/untracked file(s)`,
+          };
+        }
+      } catch (err) {
+        return {
+          ok: false,
+          detail: `unable to verify source worktree status (${wt.worktreePath}): ${
+            err?.stderr?.toString()?.trim() || err?.message || "git status failed"
+          }`,
+        };
+      }
+      return { ok: true, detail: null };
+    };
+
+    const describeRemaining = (fromIndex) =>
+      ordered.slice(fromIndex).map((w) => ({
+        worktreePath: w.worktreePath,
+        branch: w.branch,
+      }));
+
+    const concurrentMutationResult = (
+      detail,
+      { failedAt = null, remaining = [], verifyResult = null } = {}
+    ) => ({
+      ok: false,
+      failedAt,
+      reason: "concurrent_mutation",
+      concurrentMutationDetected: true,
+      detail,
+      error: detail,
+      rolledBack: false,
+      baseHead,
+      merged,
+      skipped,
+      remaining,
+      verifyResult,
+    });
+
+    const rollbackToBase = (headToVerify, { allowTrackedDirty = false } = {}) => {
       const state = verifyExpectedState(headToVerify);
       if (!state.ok) {
         return {
@@ -1682,6 +1937,17 @@ export function worktreeMerge(args) {
       try {
         git(["merge", "--abort"], repoRoot);
       } catch {}
+      const cleanState = verifyExpectedState(headToVerify, {
+        requireClean: !allowTrackedDirty,
+        allowTrackedDirty,
+      });
+      if (!cleanState.ok) {
+        return {
+          rolledBack: false,
+          concurrentMutationDetected: true,
+          detail: cleanState.detail,
+        };
+      }
       let rolledBack = true;
       try {
         git(["reset", "--hard", baseHead], repoRoot);
@@ -1718,10 +1984,24 @@ export function worktreeMerge(args) {
     for (let i = 0; i < ordered.length; i += 1) {
       const wt = ordered[i];
       const preStepHead = expectedHead;
+      const preState = verifyExpectedState(expectedHead, { requireClean: true });
+      if (!preState.ok) {
+        return concurrentMutationResult(preState.detail, {
+          failedAt: wt.worktreePath,
+          remaining: describeRemaining(i),
+        });
+      }
+      const preSourceState = verifySourceWorktree(wt);
+      if (!preSourceState.ok) {
+        return concurrentMutationResult(preSourceState.detail, {
+          failedAt: wt.worktreePath,
+          remaining: describeRemaining(i),
+        });
+      }
       let aheadCount = null;
       try {
         aheadCount = Number(
-          git(["rev-list", "--count", `HEAD..refs/heads/${wt.branch}`], repoRoot).trim()
+          git(["rev-list", "--count", `HEAD..${wt.sourceSha}`], repoRoot).trim()
         );
         if (!Number.isFinite(aheadCount)) aheadCount = null;
       } catch {}
@@ -1737,13 +2017,13 @@ export function worktreeMerge(args) {
       let mergeErrorMessage = null;
       if (strategy === "merge") {
         try {
-          git(["merge", "--no-ff", "--no-edit", wt.branch], repoRoot);
+          git(["merge", "--no-ff", "--no-edit", wt.sourceSha], repoRoot);
         } catch (err) {
           mergeErrorMessage = err?.stderr?.toString()?.trim() || err.message;
         }
       } else {
         try {
-          git(["merge", "--squash", wt.branch], repoRoot);
+          git(["merge", "--squash", wt.sourceSha], repoRoot);
           git(["commit", "-m", `Merge ${wt.branch} (squash)`], repoRoot);
         } catch (err) {
           mergeErrorMessage = err?.stderr?.toString()?.trim() || err.message;
@@ -1777,7 +2057,7 @@ export function worktreeMerge(args) {
             rollbackOutcome = rollbackToBase(preStepHead);
           }
         } else if (autoRollbackOnFailure) {
-          rollbackOutcome = rollbackToBase(preStepHead);
+          rollbackOutcome = rollbackToBase(preStepHead, { allowTrackedDirty: true });
         } else {
           const restored = restoreFailedSquashStep(preStepHead);
           squashStepRestored = restored.restored === true;
@@ -1812,6 +2092,20 @@ export function worktreeMerge(args) {
       }
 
       const commitSha = git(["rev-parse", "HEAD"], repoRoot).trim();
+      const postMergeState = verifyExpectedState(commitSha, { requireClean: true });
+      if (!postMergeState.ok) {
+        return concurrentMutationResult(postMergeState.detail, {
+          failedAt: wt.worktreePath,
+          remaining,
+        });
+      }
+      const postMergeSource = verifySourceWorktree(wt);
+      if (!postMergeSource.ok) {
+        return concurrentMutationResult(postMergeSource.detail, {
+          failedAt: wt.worktreePath,
+          remaining,
+        });
+      }
       expectedHead = commitSha;
       merged.push({
         worktreePath: wt.worktreePath,
@@ -1831,10 +2125,23 @@ export function worktreeMerge(args) {
           timedOut: v.timedOut,
           outputTail: v.outputTail,
         });
+        const postVerify = verifyExpectedState(commitSha, { requireClean: true });
+        const postVerifySource = verifySourceWorktree(wt);
+        const postVerifyIssue = !postVerify.ok
+          ? postVerify
+          : !postVerifySource.ok
+            ? postVerifySource
+            : null;
         if (!v.ok) {
-          const rollbackOutcome = autoRollbackOnFailure
-            ? rollbackToBase(commitSha)
-            : { rolledBack: false, concurrentMutationDetected: false, detail: null };
+          const rollbackOutcome = postVerifyIssue
+            ? {
+                rolledBack: false,
+                concurrentMutationDetected: true,
+                detail: postVerifyIssue.detail,
+              }
+            : autoRollbackOnFailure
+              ? rollbackToBase(commitSha)
+              : { rolledBack: false, concurrentMutationDetected: false, detail: null };
           const result = {
             ok: false,
             failedAt: wt.worktreePath,
@@ -1860,6 +2167,17 @@ export function worktreeMerge(args) {
           }
           return result;
         }
+        if (postVerifyIssue) {
+          return concurrentMutationResult(postVerifyIssue.detail, {
+            failedAt: wt.worktreePath,
+            remaining,
+            verifyResult: {
+              mode: "each",
+              ok: true,
+              runs: verifyRuns.map((r) => ({ ...r })),
+            },
+          });
+        }
       }
     }
 
@@ -1872,10 +2190,26 @@ export function worktreeMerge(args) {
         timedOut: v.timedOut,
         outputTail: v.outputTail,
       };
+      const postFinal = verifyExpectedState(expectedHead, { requireClean: true });
+      let postFinalSourceIssue = null;
+      for (const wt of worktrees) {
+        const sourceState = verifySourceWorktree(wt);
+        if (!sourceState.ok) {
+          postFinalSourceIssue = sourceState;
+          break;
+        }
+      }
+      const postFinalIssue = !postFinal.ok ? postFinal : postFinalSourceIssue;
       if (!v.ok) {
-        const rollbackOutcome = autoRollbackOnFailure
-          ? rollbackToBase(expectedHead)
-          : { rolledBack: false, concurrentMutationDetected: false, detail: null };
+        const rollbackOutcome = postFinalIssue
+          ? {
+              rolledBack: false,
+              concurrentMutationDetected: true,
+              detail: postFinalIssue.detail,
+            }
+          : autoRollbackOnFailure
+            ? rollbackToBase(expectedHead)
+            : { rolledBack: false, concurrentMutationDetected: false, detail: null };
         const result = {
           ok: false,
           failedAt: null,
@@ -1895,6 +2229,24 @@ export function worktreeMerge(args) {
           if (rollbackOutcome.detail) result.rollbackError = rollbackOutcome.detail;
         }
         return result;
+      }
+      if (postFinalIssue) {
+        return concurrentMutationResult(postFinalIssue.detail, {
+          failedAt: null,
+          remaining: [],
+          verifyResult: finalVerifyResult,
+        });
+      }
+    }
+
+    const preCleanup = verifyExpectedState(expectedHead, { requireClean: true });
+    if (!preCleanup.ok) {
+      return concurrentMutationResult(preCleanup.detail, { remaining: [] });
+    }
+    for (const wt of worktrees) {
+      const sourceState = verifySourceWorktree(wt);
+      if (!sourceState.ok) {
+        return concurrentMutationResult(sourceState.detail, { remaining: [] });
       }
     }
 
