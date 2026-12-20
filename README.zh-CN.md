@@ -13,7 +13,7 @@
   <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.11.0"><img src="https://img.shields.io/badge/version-v1.11.0-2563eb" alt="Version v1.11.0" /></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A518-339933" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/MCP%20%E5%B7%A5%E5%85%B7-22-7c3aed" alt="22 个 MCP 工具" />
-  <img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT 协议" />
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-dc2626" alt="MITNC-1.0 协议" /></a>
 </p>
 
 <p align="center">
@@ -273,6 +273,6 @@ npm install
 npm test
 ```
 
-## 开源协议
+## 许可协议
 
-MIT
+[MIT + NO CLAUDE License（`MITNC-1.0`）](./LICENSE)（`LicenseRef-MITNC-1.0`）

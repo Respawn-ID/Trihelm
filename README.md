@@ -13,7 +13,7 @@
   <a href="https://github.com/Respawn-ID/Trihelm/releases/tag/v1.11.0"><img src="https://img.shields.io/badge/version-v1.11.0-2563eb" alt="Version v1.11.0" /></a>
   <img src="https://img.shields.io/badge/node-%E2%89%A518-339933" alt="Node.js >= 18" />
   <img src="https://img.shields.io/badge/MCP%20tools-22-7c3aed" alt="22 MCP Tools" />
-  <img src="https://img.shields.io/badge/license-MIT-64748b" alt="MIT License" />
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.0-dc2626" alt="MITNC-1.0 License" /></a>
 </p>
 
 <p align="center">
@@ -277,4 +277,4 @@ npm test
 
 ## License
 
-MIT
+[MIT + NO CLAUDE License (`MITNC-1.0`)](./LICENSE) (`LicenseRef-MITNC-1.0`)
