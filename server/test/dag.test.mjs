@@ -3444,3 +3444,98 @@ test("dag_resume patchNodes and addNodes reject invalid reasoningEffort and trim
     assert.equal(checkpoint.spec.nodes.find((node) => node.id === "W").reasoningEffort, "high");
   });
 });
+
+test("DAG worker nodes validate and forward CC caps, scope hook, and checkpoint controls", async () => {
+  const root = makeTempRoot("trihelm-v111-dag-caps-");
+  try {
+    const options = {
+      maxBudgetUsd: 0.5,
+      maxTurns: 3,
+      maxConsecutiveToolErrors: 2,
+      enableScopeHook: false,
+      autoCheckpoint: true,
+      rollbackOnScopeViolation: true,
+    };
+    const validated = validateDagSpec(
+      {
+        defaultCwd: root,
+        nodes: [worker("W", { backend: "cc", prompt: "do work", ...options })],
+      },
+      { defaultCwd: root }
+    );
+    const node = validated.nodeMap.W;
+    assert.equal(node.maxBudgetUsd, 0.5);
+    assert.equal(node.maxTurns, 3);
+    assert.equal(node.maxConsecutiveToolErrors, 2);
+    assert.equal(node.enableScopeHook, false);
+    assert.equal(node.autoCheckpoint, true);
+    assert.equal(node.rollbackOnScopeViolation, true);
+
+    const invalid = [
+      ["maxBudgetUsd", 0],
+      ["maxBudgetUsd", -1],
+      ["maxBudgetUsd", "0.5"],
+      ["maxBudgetUsd", null],
+      ["maxBudgetUsd", Number.NaN],
+      ["maxTurns", 0],
+      ["maxTurns", 1.5],
+      ["maxTurns", "3"],
+      ["maxTurns", null],
+      ["maxConsecutiveToolErrors", 0],
+      ["maxConsecutiveToolErrors", -2],
+      ["maxConsecutiveToolErrors", 2.5],
+      ["enableScopeHook", "yes"],
+      ["enableScopeHook", 1],
+      ["enableScopeHook", null],
+      ["autoCheckpoint", "true"],
+      ["autoCheckpoint", 1],
+      ["autoCheckpoint", null],
+      ["rollbackOnScopeViolation", "true"],
+      ["rollbackOnScopeViolation", 0],
+      ["rollbackOnScopeViolation", null],
+    ];
+    for (const [field, bad] of invalid) {
+      assert.throws(
+        () =>
+          validateDagSpec(
+            {
+              defaultCwd: root,
+              nodes: [worker("W", { backend: "cc", prompt: "bad", [field]: bad })],
+            },
+            { defaultCwd: root }
+          ),
+        new RegExp(field),
+        `expected validation error for ${field}=${String(bad)}`
+      );
+    }
+
+    let observed = null;
+    const executor = new DagExecutor({
+      dagsDir: path.join(root, "dags"),
+      executeWorker: async (workerNode) => {
+        observed = workerNode;
+        return { summary: "worker done", backend: workerNode.backend };
+      },
+      executeReview: async () => ({
+        summary: "review done",
+        backend: "codex",
+        parsedVerdict: acceptedVerdict("review done"),
+      }),
+    });
+    const result = await executor.run({
+      cwd: root,
+      nodes: [worker("W", { backend: "cc", prompt: "do work", ...options })],
+    });
+    assert.equal(result.status, "completed");
+    assert.ok(observed, "executeWorker should receive the normalized node");
+    assert.equal(observed.backend, "cc");
+    assert.equal(observed.maxBudgetUsd, 0.5);
+    assert.equal(observed.maxTurns, 3);
+    assert.equal(observed.maxConsecutiveToolErrors, 2);
+    assert.equal(observed.enableScopeHook, false);
+    assert.equal(observed.autoCheckpoint, true);
+    assert.equal(observed.rollbackOnScopeViolation, true);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

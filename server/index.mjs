@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -31,7 +31,12 @@ import {
   resolveZcodeBuiltinConfig,
 } from "./lib/paths.mjs";
 import { auditScopeAfterRun, captureGitSnapshot, resolveScopeConfig } from "./lib/scope.mjs";
-import { TelemetryStore, VALID_TASK_TYPES } from "./lib/telemetry.mjs";
+import {
+  TelemetryStore,
+  VALID_TASK_TYPES,
+  evaluateCooldownEntry,
+  resolveModelKey,
+} from "./lib/telemetry.mjs";
 import { parseVerdictResponse, prepareVerdictArgs, validateVerdictObject } from "./lib/verdict.mjs";
 import {
   normalizePreference,
@@ -53,12 +58,24 @@ import {
   loadTrihelmProfile,
   resolveCodexModelAlias,
 } from "./lib/profile.mjs";
-import { worktreeCleanup, worktreeCreate, worktreeCreateAsync, worktreeList } from "./lib/worktree.mjs";
+import {
+  worktreeCheckpoint,
+  worktreeCleanup,
+  worktreeCreate,
+  worktreeCreateAsync,
+  worktreeList,
+  worktreeMerge,
+  worktreeRollback,
+} from "./lib/worktree.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WAIT_JOB_SCRIPT = path.join(__dirname, "wait-job.mjs");
 
-const SERVER_VERSION = "1.10.0";
+const SERVER_VERSION = "1.11.0";
+const MONITOR_APP_URI = "ui://trihelm/monitor.html";
+const MONITOR_APP_MIME = "text/html;profile=mcp-app";
+const MONITOR_FALLBACK_HTML =
+  "<!doctype html><html><body>Trihelm Monitor UI bundle not found.</body></html>";
 const CODEX_BIN = resolveCodexBin();
 const DSH_BIN = resolveDshBin();
 const DSH_MAX_CONCURRENCY = normalizeConcurrency(process.env.DSH_MAX_CONCURRENCY);
@@ -284,6 +301,163 @@ function normalizeReasoningEffortArgs(args, toolLabel = "tool") {
   return next;
 }
 
+function validateOptionalPositiveNumber(raw, label) {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+    throw new Error(
+      `Invalid ${label} ${JSON.stringify(raw)}: expected a positive number (omit for unlimited).`
+    );
+  }
+  return raw;
+}
+
+function validateOptionalPositiveInteger(raw, label) {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
+    throw new Error(
+      `Invalid ${label} ${JSON.stringify(raw)}: expected a positive integer (omit for unlimited).`
+    );
+  }
+  return raw;
+}
+
+function validateOptionalBoolean(raw, label) {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== "boolean") {
+    throw new Error(`Invalid ${label} ${JSON.stringify(raw)}: expected a boolean.`);
+  }
+  return raw;
+}
+
+function validateCheckpointControlArgs(args, toolLabel = "tool") {
+  validateOptionalBoolean(args?.autoCheckpoint, `autoCheckpoint for ${toolLabel}`);
+  validateOptionalBoolean(
+    args?.rollbackOnScopeViolation,
+    `rollbackOnScopeViolation for ${toolLabel}`
+  );
+}
+
+function isGitRepositoryPath(cwd) {
+  if (!cwd || typeof cwd !== "string") return false;
+  try {
+    if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return false;
+    const res = spawnSync("git", ["-C", cwd, "rev-parse", "--is-inside-work-tree"], {
+      encoding: "utf8",
+      timeout: 2000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return !res.error && res.status === 0 && String(res.stdout || "").trim() === "true";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Attempts a pre-turn checkpoint and distinguishes a non-Git directory
+ * (`eligible: false`) from a Git repo/worktree where checkpoint creation
+ * failed (`eligible: true, error`).
+ */
+function createWorktreeCheckpointDetailed(cwd, label) {
+  try {
+    const cp = worktreeCheckpoint({ worktreePath: cwd, label });
+    if (cp && typeof cp.checkpointId === "string") {
+      return { eligible: true, checkpointId: cp.checkpointId, error: null };
+    }
+    const eligible = isGitRepositoryPath(cwd);
+    return {
+      eligible,
+      checkpointId: null,
+      error: eligible ? "worktreeCheckpoint returned no checkpointId" : null,
+    };
+  } catch (err) {
+    const message = err?.stderr?.toString()?.trim() || err?.message || String(err);
+    const eligible = isGitRepositoryPath(cwd);
+    return {
+      eligible,
+      checkpointId: null,
+      error: eligible ? message : null,
+      reason: message,
+    };
+  }
+}
+
+function createPreTurnCheckpoint(
+  cwd,
+  label,
+  { rollbackOnScopeViolation = false, toolLabel = "tool" } = {}
+) {
+  const res = createWorktreeCheckpointDetailed(cwd, label);
+  if (res.checkpointId) {
+    return { checkpointId: res.checkpointId, checkpointError: null };
+  }
+  if (res.eligible && rollbackOnScopeViolation) {
+    const err = new Error(
+      `Pre-turn checkpoint creation failed in git repository ${cwd} for ${toolLabel}: ${res.error}. Refusing to proceed with rollbackOnScopeViolation enabled because writes would be unprotected.`
+    );
+    err.checkpointError = res.error;
+    err.code = "CHECKPOINT_CREATE_FAILED";
+    throw err;
+  }
+  return {
+    checkpointId: null,
+    checkpointError: res.eligible ? res.error : null,
+  };
+}
+
+function scopeAuditHasViolations(scopeAudit) {
+  const violations = scopeAudit?.violations;
+  if (Array.isArray(violations)) return violations.length > 0;
+  if (typeof violations === "number") return violations > 0;
+  if (typeof violations === "string") return violations.trim().length > 0;
+  return false;
+}
+
+function maybeRollbackAfterScopeViolation({
+  cwd,
+  checkpointId,
+  rollbackOnScopeViolation,
+  scopeAudit,
+}) {
+  if (!rollbackOnScopeViolation || !checkpointId) return null;
+  if (!scopeAuditHasViolations(scopeAudit)) return null;
+  try {
+    const rollbackInfo = worktreeRollback({ worktreePath: cwd, checkpointId });
+    return rollbackInfo && typeof rollbackInfo === "object"
+      ? rollbackInfo
+      : { rolledBack: false, checkpointId };
+  } catch (err) {
+    return {
+      rolledBack: false,
+      checkpointId,
+      error: err?.message || String(err),
+    };
+  }
+}
+
+/**
+ * Lightweight execution diagnostics surfaced on async job progress snapshots
+ * and terminal results (CC scope-hook blocks, assistant turn counts, and
+ * pre-turn checkpoint/rollback markers).
+ */
+function pickExecutionDiagnostics(source) {
+  if (!source || typeof source !== "object") return null;
+  const out = {};
+  const hookBlocks = Array.isArray(source.hookBlocks) ? source.hookBlocks : null;
+  if (hookBlocks) out.hookBlocks = hookBlocks;
+  if (Number.isFinite(source.hookBlocksCount)) out.hookBlocksCount = source.hookBlocksCount;
+  const assistantTurns = Number.isFinite(source.assistantTurns)
+    ? source.assistantTurns
+    : Number.isFinite(source.completedTurns)
+      ? source.completedTurns
+      : null;
+  if (assistantTurns !== null) out.assistantTurns = assistantTurns;
+  if (typeof source.checkpointId === "string" && source.checkpointId) {
+    out.checkpointId = source.checkpointId;
+  }
+  if (typeof source.rolledBack === "boolean") out.rolledBack = source.rolledBack;
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 /**
  * Resolve the concrete Codex model identity used for cooldown keys, job
  * metadata, and telemetry. Unlike the CLI invocation, this falls back to the
@@ -339,6 +513,7 @@ function validateCodexArgs(args) {
     throw new Error("`prompt` (string) is required.");
   }
   validateTaskType(args.taskType);
+  validateCheckpointControlArgs(args, "codex_run");
   const reasoningEffort = validateReasoningEffort(args.reasoningEffort, "codex_run");
   const cwd = resolveCwd(args.cwd);
   resolveInputImages(args.images, cwd);
@@ -386,6 +561,19 @@ async function runCodex(args, { signal, onProgress, isAsync = false, deadlineAt 
   const scopeConfig = resolveScopeConfig(args);
   const shouldAuditScope = sandboxMode !== "read-only" || scopeConfig.hasExplicitScope;
   const beforeSnapshot = shouldAuditScope ? captureGitSnapshot(cwd) : null;
+  const autoCheckpointRequested =
+    args.autoCheckpoint === true || args.rollbackOnScopeViolation === true;
+  const rollbackOnScopeViolation = args.rollbackOnScopeViolation === true;
+  let preTurnCheckpointId = null;
+  let checkpointError = null;
+  if (autoCheckpointRequested) {
+    const cp = createPreTurnCheckpoint(cwd, "codex_run pre-turn", {
+      rollbackOnScopeViolation,
+      toolLabel: "codex_run",
+    });
+    preTurnCheckpointId = cp.checkpointId;
+    checkpointError = cp.checkpointError;
+  }
 
   const threadOptions = {
     workingDirectory: cwd,
@@ -437,6 +625,8 @@ async function runCodex(args, { signal, onProgress, isAsync = false, deadlineAt 
     filesChanged: 0,
     reasoningSteps: 0,
     lastActivity: "Launching Codex CLI",
+    checkpointId: preTurnCheckpointId,
+    rolledBack: false,
   };
   const emitProgress = () => {
     if (onProgress) onProgress({ ...progress });
@@ -598,6 +788,19 @@ async function runCodex(args, { signal, onProgress, isAsync = false, deadlineAt 
     if (beforeSnapshot) {
       payload.scopeAudit = auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig);
     }
+    payload.checkpointId = preTurnCheckpointId;
+    payload.rolledBack = false;
+    if (checkpointError) payload.checkpointError = checkpointError;
+    const rollbackInfo = maybeRollbackAfterScopeViolation({
+      cwd,
+      checkpointId: preTurnCheckpointId,
+      rollbackOnScopeViolation,
+      scopeAudit: payload.scopeAudit,
+    });
+    if (rollbackInfo) {
+      payload.rolledBack = rollbackInfo.rolledBack === true;
+      payload.rollbackInfo = rollbackInfo;
+    }
 
     return payload;
   } catch (err) {
@@ -615,6 +818,22 @@ async function runCodex(args, { signal, onProgress, isAsync = false, deadlineAt 
         const partialScopeAudit = auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig);
         if (partialScopeAudit) outErr.scopeAudit = partialScopeAudit;
       } catch {}
+    }
+    if (preTurnCheckpointId && outErr && typeof outErr === "object") {
+      outErr.checkpointId = preTurnCheckpointId;
+    }
+    if (checkpointError && outErr && typeof outErr === "object" && !outErr.checkpointError) {
+      outErr.checkpointError = checkpointError;
+    }
+    const rollbackInfo = maybeRollbackAfterScopeViolation({
+      cwd,
+      checkpointId: preTurnCheckpointId,
+      rollbackOnScopeViolation,
+      scopeAudit: outErr && typeof outErr === "object" ? outErr.scopeAudit : null,
+    });
+    if (rollbackInfo && outErr && typeof outErr === "object") {
+      outErr.rolledBack = rollbackInfo.rolledBack === true;
+      outErr.rollbackInfo = rollbackInfo;
     }
     if (activeThreadId && outErr && typeof outErr === "object" && !outErr.threadId) {
       outErr.threadId = activeThreadId;
@@ -819,6 +1038,7 @@ function validateDshArgs(args) {
     throw new Error("`prompt` (string) is required.");
   }
   validateTaskType(args.taskType);
+  validateCheckpointControlArgs(args, "dsh_run");
   const reasoningEffort = validateReasoningEffort(args.reasoningEffort, "dsh_run");
   resolveCwd(args.cwd);
   const effectiveArgs = {
@@ -873,6 +1093,7 @@ function validateZcodeArgs(args) {
     throw new Error("`prompt` (string) is required.");
   }
   validateTaskType(args.taskType);
+  validateCheckpointControlArgs(args, "zcode_run");
   const reasoningEffort = validateReasoningEffort(args.reasoningEffort, "zcode_run");
   resolveCwd(args.cwd);
   const effectiveArgs = {
@@ -949,6 +1170,14 @@ function validateCcArgs(args) {
     throw new Error("`prompt` (string) is required.");
   }
   validateTaskType(args.taskType);
+  validateCheckpointControlArgs(args, "cc_run");
+  validateOptionalPositiveNumber(args.maxBudgetUsd, "maxBudgetUsd for cc_run");
+  validateOptionalPositiveInteger(args.maxTurns, "maxTurns for cc_run");
+  validateOptionalPositiveInteger(
+    args.maxConsecutiveToolErrors,
+    "maxConsecutiveToolErrors for cc_run"
+  );
+  validateOptionalBoolean(args.enableScopeHook, "enableScopeHook for cc_run");
   const reasoningEffort = validateReasoningEffort(args.reasoningEffort, "cc_run");
   resolveCwd(args.cwd);
   const effectiveArgs = {
@@ -977,6 +1206,22 @@ async function runCcTurn(
   const scopeConfig = resolveScopeConfig(args);
   const shouldAuditScope =
     permissionPolicy === "allow_all" || scopeConfig.hasExplicitScope;
+  const autoCheckpointRequested =
+    args.autoCheckpoint === true || args.rollbackOnScopeViolation === true;
+  const rollbackOnScopeViolation = args.rollbackOnScopeViolation === true;
+  let preTurnCheckpointId = null;
+  let checkpointError = null;
+  let checkpointAttempted = false;
+  const ensurePreTurnCheckpoint = () => {
+    if (preTurnCheckpointId || !autoCheckpointRequested || checkpointAttempted) return;
+    checkpointAttempted = true;
+    const cp = createPreTurnCheckpoint(cwd, "cc_run pre-turn", {
+      rollbackOnScopeViolation,
+      toolLabel: "cc_run",
+    });
+    preTurnCheckpointId = cp.checkpointId;
+    checkpointError = cp.checkpointError;
+  };
   let beforeSnapshot = null;
   if (shouldAuditScope && !CC_POOL_SUPPORTS_PRE_EXECUTE_HOOK) {
     beforeSnapshot = captureGitSnapshot(cwd);
@@ -999,6 +1244,20 @@ async function runCcTurn(
     }
     effectiveTimeoutMs = Math.min(timeoutMs, remaining);
   }
+  if (!CC_POOL_SUPPORTS_PRE_EXECUTE_HOOK) ensurePreTurnCheckpoint();
+
+  const emitProgress =
+    typeof onProgress === "function"
+      ? (snap) => {
+          try {
+            onProgress({
+              ...(snap && typeof snap === "object" ? snap : {}),
+              checkpointId: preTurnCheckpointId,
+              rolledBack: false,
+            });
+          } catch {}
+        }
+      : null;
 
   let result;
   try {
@@ -1015,16 +1274,23 @@ async function runCcTurn(
         verdictPrep.outputSchema && typeof verdictPrep.outputSchema === "object"
           ? verdictPrep.outputSchema
           : null,
+      allowedPaths: scopeConfig.allowedPaths,
       forbiddenPaths: scopeConfig.forbiddenPaths,
       isolateMcp: verdictPrep.active ? true : args.isolateMcp,
-      allowSensitiveFiles: Boolean(args.allowSensitiveFiles),
+      allowSensitiveFiles: args.allowSensitiveFiles === true,
+      maxBudgetUsd: args.maxBudgetUsd !== undefined ? args.maxBudgetUsd : null,
+      maxTurns: args.maxTurns !== undefined ? args.maxTurns : null,
+      maxConsecutiveToolErrors:
+        args.maxConsecutiveToolErrors !== undefined ? args.maxConsecutiveToolErrors : null,
+      enableScopeHook: args.enableScopeHook !== false,
       deadlineAt: effectiveDeadlineAt,
       onBeforeExecute: () => {
         if (shouldAuditScope) beforeSnapshot = captureGitSnapshot(cwd);
+        ensurePreTurnCheckpoint();
       },
       timeoutMs: effectiveTimeoutMs,
       signal,
-      onProgress,
+      onProgress: emitProgress,
     });
   } catch (err) {
     if (beforeSnapshot !== null && err && typeof err === "object" && err.preSpawn !== true) {
@@ -1032,6 +1298,22 @@ async function runCcTurn(
         const partialScopeAudit = auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig);
         if (partialScopeAudit) err.scopeAudit = partialScopeAudit;
       } catch {}
+    }
+    if (preTurnCheckpointId && err && typeof err === "object") {
+      err.checkpointId = preTurnCheckpointId;
+    }
+    if (checkpointError && err && typeof err === "object" && !err.checkpointError) {
+      err.checkpointError = checkpointError;
+    }
+    const rollbackInfo = maybeRollbackAfterScopeViolation({
+      cwd,
+      checkpointId: preTurnCheckpointId,
+      rollbackOnScopeViolation,
+      scopeAudit: err && typeof err === "object" ? err.scopeAudit : null,
+    });
+    if (rollbackInfo && err && typeof err === "object") {
+      err.rolledBack = rollbackInfo.rolledBack === true;
+      err.rollbackInfo = rollbackInfo;
     }
     if (err && typeof err === "object" && !err.errorInfo) {
       const errorInfo = classifyBackendError(err, "cc_run");
@@ -1047,7 +1329,12 @@ async function runCcTurn(
   const payload = {
     ...result,
     model: result.activeModel || (args.model ? String(args.model) : null),
+    hookBlocks: Array.isArray(result.hookBlocks) ? result.hookBlocks : [],
+    assistantTurns: Number.isFinite(result.assistantTurns) ? result.assistantTurns : 0,
+    checkpointId: preTurnCheckpointId,
+    rolledBack: false,
   };
+  if (checkpointError) payload.checkpointError = checkpointError;
   if (verdictPrep.active) {
     payload.verdictMode = true;
     const hasPlainStructured =
@@ -1125,6 +1412,16 @@ async function runCcTurn(
   if (beforeSnapshot !== null) {
     payload.scopeAudit = auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig);
   }
+  const rollbackInfo = maybeRollbackAfterScopeViolation({
+    cwd,
+    checkpointId: preTurnCheckpointId,
+    rollbackOnScopeViolation,
+    scopeAudit: payload.scopeAudit,
+  });
+  if (rollbackInfo) {
+    payload.rolledBack = rollbackInfo.rolledBack === true;
+    payload.rollbackInfo = rollbackInfo;
+  }
   return payload;
 }
 
@@ -1152,6 +1449,12 @@ async function runPooledBackend({
   const scopeConfig = resolveScopeConfig(args);
   const shouldAuditScope =
     permissionPolicy === "allow_all" || scopeConfig.hasExplicitScope;
+  const autoCheckpointRequested =
+    args.autoCheckpoint === true || args.rollbackOnScopeViolation === true;
+  const rollbackOnScopeViolation = args.rollbackOnScopeViolation === true;
+  let preTurnCheckpointId = null;
+  let checkpointError = null;
+  let checkpointAttempted = false;
   // Captured only AFTER pool admission (see `onBeforeExecute` below). A turn
   // that expires while queued never snapshots, so it can never report another
   // turn's edits as its own `scopeAudit`.
@@ -1167,15 +1470,39 @@ async function runPooledBackend({
     permissionPolicy,
   };
 
+  const baseProgress = hooks?.onProgress;
+  const emitProgress =
+    typeof baseProgress === "function"
+      ? (snap) => {
+          try {
+            baseProgress({
+              ...(snap && typeof snap === "object" ? snap : {}),
+              checkpointId: preTurnCheckpointId,
+              rolledBack: false,
+            });
+          } catch {}
+        }
+      : undefined;
+
   let payload;
   try {
     payload = await pool.runPrompt(effectiveArgs, {
       ...hooks,
+      ...(emitProgress ? { onProgress: emitProgress } : {}),
       scopeConfig,
-      ...(shouldAuditScope
+      ...(shouldAuditScope || autoCheckpointRequested
         ? {
             onBeforeExecute: () => {
-              beforeSnapshot = captureGitSnapshot(cwd);
+              if (shouldAuditScope) beforeSnapshot = captureGitSnapshot(cwd);
+              if (autoCheckpointRequested && !preTurnCheckpointId && !checkpointAttempted) {
+                checkpointAttempted = true;
+                const cp = createPreTurnCheckpoint(cwd, `${backend}_run pre-turn`, {
+                  rollbackOnScopeViolation,
+                  toolLabel: `${backend}_run`,
+                });
+                preTurnCheckpointId = cp.checkpointId;
+                checkpointError = cp.checkpointError;
+              }
             },
           }
         : {}),
@@ -1186,6 +1513,22 @@ async function runPooledBackend({
         const partialScopeAudit = auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig);
         if (partialScopeAudit) err.scopeAudit = partialScopeAudit;
       } catch {}
+    }
+    if (preTurnCheckpointId && err && typeof err === "object") {
+      err.checkpointId = preTurnCheckpointId;
+    }
+    if (checkpointError && err && typeof err === "object" && !err.checkpointError) {
+      err.checkpointError = checkpointError;
+    }
+    const rollbackInfo = maybeRollbackAfterScopeViolation({
+      cwd,
+      checkpointId: preTurnCheckpointId,
+      rollbackOnScopeViolation,
+      scopeAudit: err && typeof err === "object" ? err.scopeAudit : null,
+    });
+    if (rollbackInfo && err && typeof err === "object") {
+      err.rolledBack = rollbackInfo.rolledBack === true;
+      err.rollbackInfo = rollbackInfo;
     }
     throw err;
   }
@@ -1242,6 +1585,19 @@ async function runPooledBackend({
   if (beforeSnapshot) {
     payload.scopeAudit = auditScopeAfterRun(cwd, beforeSnapshot, scopeConfig);
   }
+  payload.checkpointId = preTurnCheckpointId;
+  payload.rolledBack = false;
+  if (checkpointError) payload.checkpointError = checkpointError;
+  const rollbackInfo = maybeRollbackAfterScopeViolation({
+    cwd,
+    checkpointId: preTurnCheckpointId,
+    rollbackOnScopeViolation,
+    scopeAudit: payload.scopeAudit,
+  });
+  if (rollbackInfo) {
+    payload.rolledBack = rollbackInfo.rolledBack === true;
+    payload.rollbackInfo = rollbackInfo;
+  }
 
   return payload;
 }
@@ -1284,6 +1640,18 @@ function buildDagCallArgs(node, ctx, backend, { verdictMode = false } = {}) {
     ...(Array.isArray(node?.forbiddenPaths) ? { forbiddenPaths: [...node.forbiddenPaths] } : {}),
     ...(node?.ignoreCooldown === true ? { ignoreCooldown: true } : {}),
     ...(node?.allowSensitiveFiles === true ? { allowSensitiveFiles: true } : {}),
+    ...(node?.autoCheckpoint === true ? { autoCheckpoint: true } : {}),
+    ...(node?.rollbackOnScopeViolation === true ? { rollbackOnScopeViolation: true } : {}),
+    ...(Number.isFinite(node?.maxBudgetUsd) && node.maxBudgetUsd > 0
+      ? { maxBudgetUsd: node.maxBudgetUsd }
+      : {}),
+    ...(Number.isFinite(node?.maxTurns) && node.maxTurns > 0 ? { maxTurns: node.maxTurns } : {}),
+    ...(Number.isFinite(node?.maxConsecutiveToolErrors) && node.maxConsecutiveToolErrors > 0
+      ? { maxConsecutiveToolErrors: node.maxConsecutiveToolErrors }
+      : {}),
+    ...(typeof node?.enableScopeHook === "boolean"
+      ? { enableScopeHook: node.enableScopeHook }
+      : {}),
     ...(Number.isFinite(Number(node?.timeoutMs)) && Number(node.timeoutMs) > 0
       ? { timeoutMs: Math.floor(Number(node.timeoutMs)) }
       : {}),
@@ -1943,7 +2311,7 @@ class JobManager {
     }, timeoutMs);
     admissionTimer.unref?.();
 
-    const settle = (status, { error = null, errorInfo = null, result = null, scopeAudit = null } = {}) => {
+    const settle = (status, { error = null, errorInfo = null, result = null, scopeAudit = null, diagnostics = null } = {}) => {
       if (TERMINAL_STATES.has(job.status)) return false;
       job.status = status;
       job.error = error;
@@ -1955,7 +2323,14 @@ class JobManager {
       if (scopeAudit) job.scopeAudit = scopeAudit;
       job.finishedAt = Date.now();
       job.updatedAt = job.finishedAt;
-      job.progress = { ...(job.progress || {}), stage: status };
+      const resultDiagnostics =
+        diagnostics ||
+        (result && typeof result === "object" ? pickExecutionDiagnostics(result) : null);
+      job.progress = {
+        ...(job.progress || {}),
+        stage: status,
+        ...(resultDiagnostics || {}),
+      };
       this.broadcastProgress(job, job.progress);
       this.persist(job);
       this.notifyWaiters(job);
@@ -2039,6 +2414,7 @@ class JobManager {
             error: finalMessage,
             errorInfo: rec?.loopStatus ? { ...errInfo, loopWarning: rec.loopStatus } : errInfo,
             scopeAudit,
+            diagnostics: pickExecutionDiagnostics(err),
           });
           return;
         }
@@ -2047,6 +2423,7 @@ class JobManager {
             error: job.error || "Cancelled by orchestrator",
             errorInfo: classifyBackendError(err, tool),
             scopeAudit,
+            diagnostics: pickExecutionDiagnostics(err),
           });
           return;
         }
@@ -2064,6 +2441,7 @@ class JobManager {
           error: err?.message || String(err),
           errorInfo: rec?.loopStatus ? { ...errInfo, loopWarning: rec.loopStatus } : errInfo,
           scopeAudit,
+          diagnostics: pickExecutionDiagnostics(err),
         });
       })
       .finally(() => {
@@ -2078,7 +2456,7 @@ class JobManager {
       timeoutMs,
       deadlineAt,
       waitCommand: `node ${JSON.stringify(WAIT_JOB_SCRIPT)} ${jobId}`,
-      hint: "For zero-token reactive wakeup, launch `waitCommand` via background run_command (WaitMsBeforeAsync: 500, NotificationTimeoutSeconds: 600); or poll with job_status(jobId, waitSeconds). Cancel anytime with job_cancel(jobId).",
+      hint: "For zero-token reactive wakeup, launch `waitCommand` via background run_command (WaitMsBeforeAsync: 500, NotificationTimeoutSeconds: 600); or poll with job_status(jobId, waitSeconds). Cancel anytime with job_cancel(jobId). For multiple jobs, use `node wait-job.mjs --any <job1> <job2>` to wake on the first completion.",
     };
   }
 
@@ -2507,6 +2885,115 @@ function shouldRunAsync(toolName, toolArgs) {
  * Compact a partial scope audit for error payloads: only surface it when the
  * failed turn actually changed files or violated the configured scope.
  */
+function truncateHard(str, max) {
+  if (typeof str !== "string") return "";
+  if (str.length <= max) return str;
+  if (max <= 3) return str.slice(0, max);
+  return `${str.slice(0, max - 3)}...`;
+}
+
+function compactErrorHookBlocks(blocks, limit = 10) {
+  if (!Array.isArray(blocks)) return [];
+  return blocks
+    .slice(0, limit)
+    .map((entry) => {
+      if (!entry || typeof entry !== "object") return null;
+      const out = {};
+      if (typeof entry.toolName === "string" && entry.toolName) {
+        out.toolName = truncateHard(entry.toolName, 80);
+      }
+      if (Array.isArray(entry.paths)) {
+        out.paths = entry.paths
+          .slice(0, 3)
+          .map((p) => truncateHard(String(p), 160));
+      }
+      if (typeof entry.reason === "string" && entry.reason) {
+        out.reason = truncateHard(entry.reason, 160);
+      }
+      if (typeof entry.matchedRule === "string" && entry.matchedRule) {
+        out.matchedRule = truncateHard(entry.matchedRule, 80);
+      }
+      if (typeof entry.ts === "string" && entry.ts) {
+        out.ts = truncateHard(entry.ts, 40);
+      }
+      return Object.keys(out).length > 0 ? out : null;
+    })
+    .filter(Boolean);
+}
+
+function compactErrorRollbackInfo(info) {
+  if (!info || typeof info !== "object") return null;
+  const out = {};
+  for (const key of [
+    "rolledBack",
+    "checkpointId",
+    "worktreePath",
+    "headSha",
+    "restoredTreeSha",
+    "stagedTreeSha",
+    "recoveryRef",
+    "concurrentMutationDetected",
+    "restoredFailedStep",
+  ]) {
+    if (info[key] !== undefined) {
+      out[key] = typeof info[key] === "string" ? truncate(info[key], 300) : info[key];
+    }
+  }
+  if (typeof info.error === "string" && info.error) {
+    out.error = truncate(info.error, 300);
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function attachErrorExecutionFields(errInfo, source) {
+  if (!errInfo || !source || typeof source !== "object") return errInfo;
+  const candidates = [source, source.errorInfo].filter(
+    (v) => v && typeof v === "object"
+  );
+  for (const src of candidates) {
+    if (typeof src.checkpointId === "string" && src.checkpointId && !errInfo.checkpointId) {
+      errInfo.checkpointId = truncate(src.checkpointId, 200);
+    }
+    if (typeof src.rolledBack === "boolean" && errInfo.rolledBack === undefined) {
+      errInfo.rolledBack = src.rolledBack;
+    }
+    if (src.rollbackInfo && typeof src.rollbackInfo === "object" && !errInfo.rollbackInfo) {
+      const compact = compactErrorRollbackInfo(src.rollbackInfo);
+      if (compact) errInfo.rollbackInfo = compact;
+    }
+    if (Array.isArray(src.hookBlocks) && !errInfo.hookBlocks) {
+      errInfo.hookBlocks = compactErrorHookBlocks(src.hookBlocks, 10);
+    }
+    if (
+      typeof src.checkpointError === "string" &&
+      src.checkpointError &&
+      !errInfo.checkpointError
+    ) {
+      errInfo.checkpointError = truncate(src.checkpointError, 300);
+    }
+  }
+  return errInfo;
+}
+
+function formatExecutionErrorExtras(errInfo) {
+  if (!errInfo || typeof errInfo !== "object") return "";
+  const lines = [];
+  if (errInfo.checkpointId) lines.push(`checkpointId: ${errInfo.checkpointId}`);
+  if (typeof errInfo.rolledBack === "boolean") {
+    lines.push(`rolledBack: ${errInfo.rolledBack}`);
+  }
+  if (errInfo.rollbackInfo) {
+    lines.push(`rollbackInfo: ${JSON.stringify(errInfo.rollbackInfo)}`);
+  }
+  if (Array.isArray(errInfo.hookBlocks) && errInfo.hookBlocks.length > 0) {
+    lines.push(`hookBlocks: ${JSON.stringify(errInfo.hookBlocks)}`);
+  }
+  if (errInfo.checkpointError) {
+    lines.push(`checkpointError: ${errInfo.checkpointError}`);
+  }
+  return lines.length > 0 ? `\n\n${lines.join("\n")}` : "";
+}
+
 function summarizeScopeAudit(scopeAudit) {
   if (!scopeAudit || typeof scopeAudit !== "object") return null;
   const changedFiles = Array.isArray(scopeAudit.changedFiles) ? scopeAudit.changedFiles : [];
@@ -2588,12 +3075,26 @@ async function dispatchBackendTool({
     ) {
       outErr = admissionReason;
       if (priorScopeAudit && !outErr.scopeAudit) outErr.scopeAudit = priorScopeAudit;
+      if (err && typeof err === "object") {
+        for (const key of [
+          "checkpointId",
+          "rolledBack",
+          "rollbackInfo",
+          "hookBlocks",
+          "checkpointError",
+        ]) {
+          if (err[key] !== undefined && outErr[key] === undefined) {
+            outErr[key] = err[key];
+          }
+        }
+      }
     }
     const errInfo = classifyBackendError(outErr, toolName);
     const scopeAudit = summarizeScopeAudit(
       outErr && typeof outErr === "object" ? outErr.scopeAudit : null
     );
     if (scopeAudit) errInfo.scopeAudit = scopeAudit;
+    attachErrorExecutionFields(errInfo, outErr);
     const rec = telemetry.recordCall({
       tool: toolName,
       args: effectiveTelemetryArgs,
@@ -2634,6 +3135,42 @@ const SCOPE_PROPERTIES = {
     type: "boolean",
     description:
       "If true, disables the default .env*/.git/ protection in scopeAudit (default false).",
+  },
+};
+
+const CHECKPOINT_CONTROL_PROPERTIES = {
+  autoCheckpoint: {
+    type: "boolean",
+    description:
+      "If true, create a git worktree checkpoint before the turn and return its checkpointId (best-effort; no-op when cwd is not an eligible linked worktree). Default false.",
+  },
+  rollbackOnScopeViolation: {
+    type: "boolean",
+    description:
+      "Implies autoCheckpoint: true. If the post-turn scopeAudit reports violations, automatically roll back to the pre-turn checkpoint and report rolledBack/rollbackInfo. Default false.",
+  },
+};
+
+const CC_CAP_PROPERTIES = {
+  maxBudgetUsd: {
+    type: "number",
+    exclusiveMinimum: 0,
+    description: "Optional opt-in positive USD budget cap; omit for unlimited.",
+  },
+  maxTurns: {
+    type: "integer",
+    minimum: 1,
+    description: "Optional opt-in positive assistant-turn cap; omit for unlimited.",
+  },
+  maxConsecutiveToolErrors: {
+    type: "integer",
+    minimum: 1,
+    description: "Optional opt-in positive consecutive tool-error cap; omit for unlimited.",
+  },
+  enableScopeHook: {
+    type: "boolean",
+    description:
+      "If true (default in allow_all), install the live PreToolUse scope guard hook that blocks out-of-scope Write/Edit paths during the turn.",
   },
 };
 
@@ -2729,6 +3266,32 @@ const DAG_NODE_PROPERTIES = {
     description: `Automatic retries for retryable failures (0-${DAG_LIMITS.maxNodeRetries}).`,
   },
   timeoutMs: { type: "number", description: "Optional per-node timeout in milliseconds." },
+  maxBudgetUsd: {
+    type: "number",
+    description: "CC worker nodes only: opt-in positive USD budget cap for the turn (omit for unlimited).",
+  },
+  maxTurns: {
+    type: "integer",
+    minimum: 1,
+    description: "CC worker nodes only: opt-in positive assistant-turn cap (omit for unlimited).",
+  },
+  maxConsecutiveToolErrors: {
+    type: "integer",
+    minimum: 1,
+    description: "CC worker nodes only: opt-in positive consecutive tool-error cap (omit for unlimited).",
+  },
+  enableScopeHook: {
+    type: "boolean",
+    description: "CC worker nodes only: enable the live PreToolUse scope guard hook (default true).",
+  },
+  autoCheckpoint: {
+    type: "boolean",
+    description: "Create a pre-turn git worktree checkpoint when the node cwd is an eligible linked worktree (default false).",
+  },
+  rollbackOnScopeViolation: {
+    type: "boolean",
+    description: "Implies autoCheckpoint: automatically roll back to the pre-turn checkpoint when scopeAudit reports violations (default false).",
+  },
 };
 
 const DAG_NODE_SCHEMA = {
@@ -2914,6 +3477,7 @@ const TOOLS = [
           description: "Optional JSON Schema to constrain Codex's finalResponse into structured JSON.",
         },
         ...SCOPE_PROPERTIES,
+        ...CHECKPOINT_CONTROL_PROPERTIES,
         ...TASK_CONTROL_PROPERTIES,
         async: {
           type: "boolean",
@@ -3003,6 +3567,7 @@ const TOOLS = [
             "If true, enforces read_only permission + fresh session (no sessionId) + structured Verdict JSON response parsing.",
         },
         ...SCOPE_PROPERTIES,
+        ...CHECKPOINT_CONTROL_PROPERTIES,
         ...TASK_CONTROL_PROPERTIES,
         async: {
           type: "boolean",
@@ -3063,6 +3628,7 @@ const TOOLS = [
             "If true, enforces read_only permission + fresh session (no sessionId) + structured Verdict JSON response parsing.",
         },
         ...SCOPE_PROPERTIES,
+        ...CHECKPOINT_CONTROL_PROPERTIES,
         ...TASK_CONTROL_PROPERTIES,
         async: {
           type: "boolean",
@@ -3092,7 +3658,7 @@ const TOOLS = [
   {
     name: "cc_run",
     description:
-      "Send a prompt to local Claude Code CLI via a pooled `claude -p --output-format stream-json` backend (up to 3 concurrent workers with sessionId affinity). Defaults to permissionPolicy='read_only'; set 'allow_all' only when delegating edits. Write turns enforce forbiddenPaths on Edit/Write via temporary --settings permissions.deny and audit all workspace/shell/commit changes post-run via scopeAudit; read-only and verdictMode turns enforce physical --tools Read,Grep,Glob, isolated MCP, and disabled hooks. Supports verdictMode=true (fresh read-only JSON verdict), allowedPaths/forbiddenPaths scope enforcement, and async=true.",
+      "Send a prompt to local Claude Code CLI via a pooled `claude -p --output-format stream-json` backend (up to 3 concurrent workers with sessionId affinity). Defaults to permissionPolicy='read_only'; set 'allow_all' only when delegating edits. Write turns enforce forbiddenPaths on Edit/Write via temporary --settings permissions.deny, install a live PreToolUse scope guard hook (enableScopeHook, default true, reports hookBlocks), and audit all workspace/shell/commit changes post-run via scopeAudit; optional opt-in maxBudgetUsd/maxTurns/maxConsecutiveToolErrors caps stay unlimited unless supplied (cap stops preserve partial work + sessionId for resume), and autoCheckpoint/rollbackOnScopeViolation snapshot and restore linked worktrees on scope violations. Read-only and verdictMode turns enforce physical --tools Read,Grep,Glob, isolated MCP, and disabled hooks. Supports verdictMode=true (fresh read-only JSON verdict), allowedPaths/forbiddenPaths scope enforcement, and async=true.",
     inputSchema: {
       type: "object",
       properties: {
@@ -3124,6 +3690,8 @@ const TOOLS = [
             "If true, passes --strict-mcp-config with an empty MCP config so Claude Code does not load user/project MCP servers (forced true in verdictMode).",
         },
         ...SCOPE_PROPERTIES,
+        ...CHECKPOINT_CONTROL_PROPERTIES,
+        ...CC_CAP_PROPERTIES,
         ...TASK_CONTROL_PROPERTIES,
         async: {
           type: "boolean",
@@ -3198,6 +3766,117 @@ const TOOLS = [
       },
       required: ["repoCwd", "worktreePath"],
       additionalProperties: false,
+    },
+  },
+  {
+    name: "worktree_checkpoint",
+    description:
+      "Capture the full working-tree state (HEAD + staged + unstaged + untracked files) of a linked git worktree into a non-polluting checkpoint ref (refs/trihelm/checkpoints/...). Never mutates the worktree index, branch history, or stash list.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repoCwd: { type: "string", description: "Optional absolute path inside the main git repository (inferred from worktreePath when omitted)." },
+        worktreePath: { type: "string", description: "Absolute path of the linked worktree to checkpoint." },
+        label: { type: "string", description: "Optional human-readable checkpoint label." },
+      },
+      required: ["worktreePath"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "worktree_rollback",
+    description:
+      "Restore a linked git worktree to a previously captured checkpoint (latest when checkpointId is omitted): resets HEAD, removes post-checkpoint files, and restores the exact recorded snapshot.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repoCwd: { type: "string", description: "Optional absolute path inside the main git repository (inferred from worktreePath when omitted)." },
+        worktreePath: { type: "string", description: "Absolute path of the linked worktree to roll back." },
+        checkpointId: { type: "string", description: "Optional checkpointId to restore (defaults to the latest checkpoint for the worktree)." },
+      },
+      required: ["worktreePath"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "worktree_merge",
+    description:
+      "Atomically merge one or more registered linked worktrees into a target branch, with optional squash strategy, verification command (mode 'each' or 'final'), auto-rollback on failure, and post-merge worktree cleanup. Returns a structured outcome including per-worktree results and conflicts.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repoCwd: { type: "string", description: "Absolute path inside the main git repository." },
+        worktreePaths: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 1,
+          description: "Absolute paths of registered linked worktrees to merge in order (clean branches merge first).",
+        },
+        targetBranch: { type: "string", description: "Optional target branch to check out/merge into (defaults to current branch)." },
+        strategy: {
+          type: "string",
+          enum: ["merge", "squash"],
+          description: "Merge strategy (default 'merge').",
+        },
+        verifyCommand: { type: "string", description: "Optional shell command run to verify the merged result." },
+        verifyMode: {
+          type: "string",
+          enum: ["each", "final"],
+          description: "Run verifyCommand after each worktree merge ('each', default) or once at the end ('final').",
+        },
+        autoRollbackOnFailure: {
+          type: "boolean",
+          description: "Automatically reset the target branch to the pre-merge state on conflict/verify failure (default true).",
+        },
+        cleanupAfterMerge: {
+          type: "boolean",
+          description: "Remove merged worktrees and their orchestrator branches after a successful merge (default false).",
+        },
+        verifyTimeoutMs: {
+          type: "number",
+          description: "Per-verification timeout in milliseconds (default 300000).",
+        },
+      },
+      required: ["repoCwd", "worktreePaths"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "trihelm_monitor",
+    description:
+      "Open the interactive Trihelm Monitor MCP App panel: live summary of jobs, pools, cooldowns, telemetry by model, routing stats, worktrees, and active profile. Also returns a compact text summary.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repoCwd: { type: "string", description: "Optional absolute path inside a git repository to scope worktree stats." },
+        jobLimit: { type: "number", description: "Maximum recent jobs to include (1 to 60, default 40)." },
+      },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { resourceUri: MONITOR_APP_URI },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          { type: "aux_pane", title: "Trihelm Monitor" },
+          { type: "global", title: "Trihelm Monitor" },
+        ],
+      },
+    },
+  },
+  {
+    name: "trihelm_monitor_snapshot",
+    description:
+      "Return the raw structured Trihelm Monitor snapshot (jobs, pools, cooldowns, telemetry by model, routing stats, worktrees, profile) for MCP App UI rendering or programmatic polling.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repoCwd: { type: "string", description: "Optional absolute path inside a git repository to scope worktree stats." },
+        jobLimit: { type: "number", description: "Maximum recent jobs to include (1 to 60, default 40)." },
+      },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { visibility: ["app"] },
     },
   },
   {
@@ -3276,6 +3955,1042 @@ function writeMcpMessage(msg) {
   process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
 
+// ---------------------------------------------------------------------------
+// 5b. MCP Apps live monitor snapshot + monitor resource loading
+// ---------------------------------------------------------------------------
+
+const MONITOR_MAX_JOB_LIMIT = 60;
+const MONITOR_DEFAULT_JOB_LIMIT = 40;
+const MONITOR_SNAPSHOT_MAX_BYTES = 256 * 1024;
+const MONITOR_WORKTREE_TTL_MS = 10_000;
+const MONITOR_REPO_ROOT_TTL_MS = 10_000;
+
+const MONITOR_DISK_JOB_CACHE = new Map();
+let cachedMonitorPoolProbes = null;
+let cachedMonitorPoolProbesPromise = null;
+
+function monitorLocalDateKey(ts) {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+    d.getDate()
+  ).padStart(2, "0")}`;
+}
+
+function monitorRound(value, digits = 1) {
+  if (!Number.isFinite(value)) return 0;
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+function parseMonitorTime(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function collectMonitorRawJobs() {
+  const merged = new Map();
+  if (jobManager.ensureDir()) {
+    try {
+      const dir = jobManager.jobsDir;
+      for (const f of fs.readdirSync(dir)) {
+        if (!f.startsWith("job-") || !f.endsWith(".json")) continue;
+        const id = f.slice(0, -5);
+        const full = path.join(dir, f);
+        let st;
+        try {
+          st = fs.statSync(full);
+        } catch {
+          continue;
+        }
+        const cached = MONITOR_DISK_JOB_CACHE.get(id);
+        let data = null;
+        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+          data = cached.data;
+        } else {
+          try {
+            data = JSON.parse(fs.readFileSync(full, "utf8"));
+          } catch {
+            continue;
+          }
+          MONITOR_DISK_JOB_CACHE.set(id, { mtimeMs: st.mtimeMs, size: st.size, data });
+        }
+        if (data && typeof data === "object" && data.jobId) merged.set(id, data);
+      }
+    } catch {}
+  }
+  for (const [id, job] of jobManager.jobs.entries()) {
+    merged.set(id, job);
+  }
+  return Array.from(merged.values());
+}
+
+function compactMonitorUsage(usage) {
+  if (!usage || typeof usage !== "object") return null;
+  const out = {};
+  for (const key of [
+    "inputTokens",
+    "uncachedInputTokens",
+    "cachedInputTokens",
+    "cacheCreationInputTokens",
+    "outputTokens",
+    "thinkingTokens",
+    "costUsd",
+  ]) {
+    const value = Number(usage[key]);
+    if (Number.isFinite(value)) out[key] = value;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function compactMonitorScopeAudit(audit) {
+  if (!audit || typeof audit !== "object") return null;
+  const out = {
+    enforced: audit.enforced === true,
+    changedFiles: Array.isArray(audit.changedFiles)
+      ? audit.changedFiles.slice(0, 30).map((f) => truncate(String(f), 300))
+      : [],
+    violations: Array.isArray(audit.violations)
+      ? audit.violations
+          .slice(0, 10)
+          .map((v) => {
+            if (!v || typeof v !== "object") return null;
+            const item = {};
+            if (typeof v.path === "string") item.path = truncate(v.path, 300);
+            if (typeof v.reason === "string") item.reason = truncate(v.reason, 160);
+            if (typeof v.matchedRule === "string") {
+              item.matchedRule = truncate(v.matchedRule, 160);
+            }
+            return Object.keys(item).length > 0 ? item : null;
+          })
+          .filter(Boolean)
+      : [],
+  };
+  if (Array.isArray(audit.allowedPaths)) {
+    out.allowedPaths = audit.allowedPaths.slice(0, 20).map((p) => truncate(String(p), 200));
+  }
+  if (Array.isArray(audit.forbiddenPaths)) {
+    out.forbiddenPaths = audit.forbiddenPaths.slice(0, 20).map((p) => truncate(String(p), 200));
+  }
+  if (typeof audit.reason === "string" && audit.reason) out.reason = truncate(audit.reason, 200);
+  if (audit.diffStat && typeof audit.diffStat === "object") {
+    out.diffStat = {
+      totalAdded: Number(audit.diffStat.totalAdded) || 0,
+      totalDeleted: Number(audit.diffStat.totalDeleted) || 0,
+      files: Array.isArray(audit.diffStat.files)
+        ? audit.diffStat.files.slice(0, 20).map((f) => {
+            if (!f || typeof f !== "object") return null;
+            const item = {};
+            if (typeof f.path === "string") item.path = truncate(f.path, 300);
+            if (f.added !== undefined) item.added = Number(f.added) || 0;
+            if (f.deleted !== undefined) item.deleted = Number(f.deleted) || 0;
+            return Object.keys(item).length > 0 ? item : null;
+          }).filter(Boolean)
+        : [],
+    };
+  }
+  return out;
+}
+
+function compactMonitorErrorInfo(info) {
+  if (!info || typeof info !== "object") return null;
+  const out = {};
+  if (typeof info.errorKind === "string" && info.errorKind) {
+    out.errorKind = truncateHard(info.errorKind, 80);
+  }
+  if (typeof info.reason === "string" && info.reason) {
+    out.reason = truncateHard(info.reason, 120);
+  }
+  if (info.cap !== undefined && info.cap !== null) {
+    out.cap = typeof info.cap === "string" ? truncateHard(info.cap, 80) : info.cap;
+  }
+  if (typeof info.hint === "string" && info.hint) {
+    out.hint = truncateHard(info.hint, 200);
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function normalizeMonitorVerdict(value) {
+  const pick = (v) => {
+    if (typeof v !== "string") return null;
+    const up = v.trim().toUpperCase();
+    return up === "ACCEPTED" || up === "REJECTED" ? up : null;
+  };
+  if (typeof value === "string") return pick(value);
+  if (value && typeof value === "object") {
+    return (
+      pick(value.verdict) ||
+      pick(value.decision) ||
+      pick(value.result) ||
+      pick(value.status) ||
+      null
+    );
+  }
+  return null;
+}
+
+function compactMonitorProgress(progress) {
+  if (!progress || typeof progress !== "object") return null;
+  const out = {};
+  for (const key of [
+    "stage",
+    "workerId",
+    "lastActivity",
+    "latestTool",
+    "lastLine",
+    "reasoningSteps",
+    "commandsRun",
+    "filesChanged",
+    "responseChars",
+    "assistantTurns",
+    "hookBlocksCount",
+    "checkpointId",
+    "rolledBack",
+    "queuedMs",
+    "elapsedMs",
+    "turn",
+  ]) {
+    const value = progress[key];
+    if (value === undefined) continue;
+    out[key] = typeof value === "string" ? truncate(value, 240) : value;
+  }
+  if (Array.isArray(progress.hookBlocks)) {
+    out.hookBlocks = compactErrorHookBlocks(progress.hookBlocks, 10);
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function enforceMonitorSnapshotByteBudget(
+  snapshot,
+  maxBytes = MONITOR_SNAPSHOT_MAX_BYTES
+) {
+  let size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+  if (size <= maxBytes) return snapshot;
+  snapshot.truncated = true;
+  const jobs = Array.isArray(snapshot.jobs) ? snapshot.jobs : [];
+  // 1) Trim responsePreview from oldest terminal jobs first (jobs are newest-first).
+  for (let i = jobs.length - 1; i >= 0 && size > maxBytes; i -= 1) {
+    const job = jobs[i];
+    if (!job || !job.responsePreview) continue;
+    if (job.status === "running" || job.status === "cancelling") continue;
+    job.responsePreview = "";
+    size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+  }
+  // 2) Drop oldest terminal jobs while preserving active jobs.
+  while (size > maxBytes) {
+    let dropIdx = -1;
+    for (let i = jobs.length - 1; i >= 0; i -= 1) {
+      const status = jobs[i]?.status;
+      if (status === "running" || status === "cancelling") continue;
+      dropIdx = i;
+      break;
+    }
+    if (dropIdx === -1) break;
+    jobs.splice(dropIdx, 1);
+    snapshot.truncatedJobs = (Number(snapshot.truncatedJobs) || 0) + 1;
+    size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+  }
+  // 3) Last resort trims for very large telemetry/routing/worktree sections.
+  if (size > maxBytes && Array.isArray(snapshot.routingStats) && snapshot.routingStats.length > 10) {
+    snapshot.routingStats = snapshot.routingStats.slice(0, 10);
+    size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+  }
+  if (size > maxBytes && Array.isArray(snapshot.todayByModel) && snapshot.todayByModel.length > 10) {
+    snapshot.todayByModel = snapshot.todayByModel.slice(0, 10);
+    size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+  }
+  if (size > maxBytes && Array.isArray(snapshot.worktrees) && snapshot.worktrees.length > 20) {
+    snapshot.worktrees = snapshot.worktrees.slice(0, 20);
+    size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+  }
+  // 4) Strip optional sections entirely if the snapshot is still oversized.
+  if (size > maxBytes) {
+    for (const key of ["worktrees", "routingStats", "todayByModel", "profile"]) {
+      if (size <= maxBytes) break;
+      if (Object.prototype.hasOwnProperty.call(snapshot, key)) {
+        delete snapshot[key];
+        size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+      }
+    }
+  }
+  // 5) Compact any remaining (active) jobs to a minimal shape and re-measure.
+  if (size > maxBytes && Array.isArray(snapshot.jobs)) {
+    snapshot.jobs = snapshot.jobs.map((job) => {
+      if (!job || typeof job !== "object") return job;
+      return {
+        jobId: job.jobId ?? null,
+        tool: job.tool ?? null,
+        status: typeof job.status === "string" ? job.status : "unknown",
+        elapsedMs: Number.isFinite(Number(job.elapsedMs)) ? Number(job.elapsedMs) : 0,
+        taskId:
+          typeof job.taskId === "string" ? truncateHard(job.taskId, 64) : job.taskId ?? null,
+        model:
+          typeof job.model === "string" ? truncateHard(job.model, 64) : job.model ?? null,
+      };
+    });
+    size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+  }
+  // 6) Final strict measured fallback: drop oldest jobs until the byte budget
+  // is guaranteed, recording how many were omitted.
+  if (size > maxBytes && Array.isArray(snapshot.jobs)) {
+    while (size > maxBytes && snapshot.jobs.length > 0) {
+      snapshot.jobs.pop();
+      snapshot.truncated = true;
+      snapshot.omittedJobsCount = (Number(snapshot.omittedJobsCount) || 0) + 1;
+      size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+    }
+    if (size > maxBytes) {
+      snapshot.jobs = [];
+      size = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+    }
+  }
+  return snapshot;
+}
+
+function normalizeMonitorJob(raw, now = Date.now()) {
+  const meta = raw.meta && typeof raw.meta === "object" ? raw.meta : {};
+  const result = raw.result && typeof raw.result === "object" ? raw.result : null;
+  const progress = raw.progress && typeof raw.progress === "object" ? raw.progress : null;
+  const startedAtMs = parseMonitorTime(raw.startedAt) ?? now;
+  const finishedAtMs = parseMonitorTime(raw.finishedAt);
+  const updatedAtMs = parseMonitorTime(raw.updatedAt) ?? finishedAtMs ?? startedAtMs;
+  const endMs = finishedAtMs ?? now;
+  let activeModel = null;
+  if (typeof result?.activeModel === "string") activeModel = result.activeModel;
+  else if (result?.activeModel && typeof result.activeModel === "object") {
+    activeModel =
+      typeof result.activeModel.modelId === "string"
+        ? result.activeModel.modelId
+        : typeof result.activeModel.model === "string"
+          ? result.activeModel.model
+          : null;
+  }
+  const responseText =
+    typeof result?.response === "string"
+      ? result.response
+      : typeof result?.message === "string"
+        ? result.message
+        : "";
+  const errorText =
+    typeof raw.error === "string" && raw.error
+      ? raw.error
+      : typeof result?.error === "string" && result.error
+        ? result.error
+        : null;
+  const hookBlocks = Array.isArray(result?.hookBlocks)
+    ? result.hookBlocks
+    : Array.isArray(progress?.hookBlocks)
+      ? progress.hookBlocks
+      : [];
+  const boundJobString = (value, max) =>
+    typeof value === "string" ? truncateHard(value, max) : value ?? null;
+  return {
+    jobId: raw.jobId || null,
+    tool: raw.tool || null,
+    status: typeof raw.status === "string" ? raw.status : "unknown",
+    startedAt: new Date(startedAtMs).toISOString(),
+    updatedAt: new Date(updatedAtMs).toISOString(),
+    finishedAt: finishedAtMs ? new Date(finishedAtMs).toISOString() : null,
+    elapsedMs: Math.max(0, endMs - startedAtMs),
+    timeoutMs: Number.isFinite(Number(raw.timeoutMs)) ? Number(raw.timeoutMs) : null,
+    taskId: boundJobString(meta.taskId || result?.taskId || null, 160),
+    cwd: boundJobString(meta.cwd || result?.cwd || null, 300),
+    model: boundJobString(meta.model || result?.model || activeModel || null, 120),
+    reasoningEffort: meta.reasoningEffort || result?.reasoningEffort || null,
+    verdictMode: Boolean(meta.verdictMode) || result?.verdictMode === true,
+    acceptance: boundJobString(meta.acceptance || result?.acceptance || null, 300),
+    sessionId: boundJobString(result?.sessionId || progress?.sessionId || null, 128),
+    threadId: boundJobString(result?.threadId || progress?.threadId || null, 128),
+    workerId: boundJobString(result?.workerId || progress?.workerId || null, 128),
+    progress: compactMonitorProgress(progress),
+    usage: compactMonitorUsage(result?.usage),
+    verdict: normalizeMonitorVerdict(result?.parsedVerdict ?? result?.verdict ?? null),
+    scopeAudit: compactMonitorScopeAudit(raw.scopeAudit || result?.scopeAudit),
+    hookBlocks: compactErrorHookBlocks(hookBlocks, 10),
+    checkpointId: result?.checkpointId || progress?.checkpointId || null,
+    rolledBack: result?.rolledBack === true || progress?.rolledBack === true,
+    outputFile: result?.outputFile || null,
+    responsePreview: responseText ? responseText.slice(0, 800) : "",
+    error: errorText ? truncateHard(errorText, 400) : null,
+    errorInfo: compactMonitorErrorInfo(raw.errorInfo || result?.errorInfo || null),
+  };
+}
+
+async function getMonitorPoolProbes() {
+  if (cachedMonitorPoolProbes) return cachedMonitorPoolProbes;
+  if (!cachedMonitorPoolProbesPromise) {
+    cachedMonitorPoolProbesPromise = (async () => {
+      let ccExists = false;
+      try {
+        ccExists = ccBinaryExists();
+      } catch {}
+      let ccProbe = null;
+      if (!CC_DISABLED && ccExists) {
+        try {
+          ccProbe = await ccPool.probeVersion({ timeoutMs: 5000 });
+        } catch (err) {
+          ccProbe = { ok: false, version: null, error: err?.message || String(err) };
+        }
+      }
+      let codexExists = false;
+      let codexVersion = null;
+      let codexOk = false;
+      try {
+        codexExists = fs.existsSync(CODEX_BIN);
+      } catch {}
+      if (codexExists) {
+        try {
+          const res = await runProcess(CODEX_BIN, ["--version"], { timeoutMs: 5000 });
+          const text =
+            String(res.stdout || res.stderr || "")
+              .trim()
+              .split(/\r?\n/)[0]
+              ?.trim() || "";
+          if (!res.timedOut && !res.signal && res.code === 0 && text) {
+            codexVersion = text;
+            codexOk = true;
+          }
+        } catch {}
+      }
+      let dshExists = false;
+      try {
+        dshExists = Boolean(DSH_BIN) && fs.existsSync(DSH_BIN);
+      } catch {}
+      let zcodeExists = false;
+      try {
+        zcodeExists = Boolean(ZCODE_BIN) && fs.existsSync(ZCODE_BIN);
+      } catch {}
+      return {
+        cc: {
+          enabled: !CC_DISABLED,
+          exists: ccExists,
+          available: !CC_DISABLED && ccExists && ccProbe?.ok === true,
+          version: typeof ccProbe?.version === "string" ? ccProbe.version : null,
+        },
+        codex: {
+          enabled: true,
+          exists: codexExists,
+          available: codexExists && codexOk,
+          version: codexVersion,
+        },
+        dsh: {
+          enabled: !DSH_DISABLED,
+          exists: dshExists,
+          available: !DSH_DISABLED && dshExists,
+          version: null,
+        },
+        zcode: {
+          enabled: !ZCODE_DISABLED,
+          exists: zcodeExists,
+          available: !ZCODE_DISABLED && zcodeExists,
+          version: null,
+        },
+      };
+    })();
+    try {
+      cachedMonitorPoolProbes = await cachedMonitorPoolProbesPromise;
+    } catch {
+      cachedMonitorPoolProbesPromise = null;
+      return {
+        cc: { enabled: !CC_DISABLED, exists: false, available: false, version: null },
+        codex: { enabled: true, exists: false, available: false, version: null },
+        dsh: { enabled: !DSH_DISABLED, exists: false, available: false, version: null },
+        zcode: { enabled: !ZCODE_DISABLED, exists: false, available: false, version: null },
+      };
+    }
+  }
+  return cachedMonitorPoolProbes;
+}
+
+function safePoolStats(pool) {
+  try {
+    const stats = pool.getPoolStats();
+    return {
+      maxConcurrency: Number(stats?.maxConcurrency) || 0,
+      busyWorkers: Number(stats?.busyWorkers) || 0,
+      queuedWaiters: Number(stats?.queuedWaiters) || 0,
+      boundSessions: Number(stats?.boundSessions) || 0,
+    };
+  } catch {
+    return { maxConcurrency: 0, busyWorkers: 0, queuedWaiters: 0, boundSessions: 0 };
+  }
+}
+
+function gitExecFileAsync(args, { cwd, timeoutMs = 1500, maxBuffer = 4 * 1024 * 1024 } = {}) {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        "git",
+        args,
+        { cwd, encoding: "utf8", timeout: timeoutMs, maxBuffer },
+        (error, stdout, stderr) => {
+          if (error) {
+            resolve({
+              ok: false,
+              error,
+              stdout: String(stdout || ""),
+              stderr: String(stderr || ""),
+            });
+            return;
+          }
+          resolve({ ok: true, error: null, stdout: String(stdout || ""), stderr: String(stderr || "") });
+        }
+      );
+    } catch (error) {
+      resolve({ ok: false, error, stdout: "", stderr: "" });
+    }
+  });
+}
+
+const monitorRepoRootCache = new Map();
+
+async function resolveMonitorRepoRoot(repoCwd, rawJobs = []) {
+  const candidates = [];
+  if (typeof repoCwd === "string" && repoCwd.trim()) candidates.push(path.resolve(repoCwd.trim()));
+  const seen = new Set(candidates);
+  const sortedJobs = rawJobs
+    .slice()
+    .sort(
+      (a, b) =>
+        (parseMonitorTime(b?.startedAt) || 0) - (parseMonitorTime(a?.startedAt) || 0)
+    );
+  for (const job of sortedJobs) {
+    const cwd = job?.meta?.cwd || job?.result?.cwd || null;
+    if (typeof cwd !== "string" || !cwd.trim()) continue;
+    const resolved = path.resolve(cwd);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    candidates.push(resolved);
+    if (candidates.length >= 5) break;
+  }
+  const now = Date.now();
+  for (const candidate of candidates) {
+    const cached = monitorRepoRootCache.get(candidate);
+    if (cached && now - cached.fetchedAt < MONITOR_REPO_ROOT_TTL_MS) {
+      if (fs.existsSync(cached.root)) return cached.root;
+    }
+    try {
+      if (!fs.existsSync(candidate) || !fs.statSync(candidate).isDirectory()) continue;
+      const res = await gitExecFileAsync(["-C", candidate, "rev-parse", "--show-toplevel"], {
+        timeoutMs: 1200,
+        maxBuffer: 1024 * 1024,
+      });
+      if (!res.ok) continue;
+      const top = res.stdout.trim();
+      if (!top) continue;
+      const root = fs.existsSync(top) ? fs.realpathSync(top) : top;
+      monitorRepoRootCache.set(candidate, { root, fetchedAt: Date.now() });
+      return root;
+    } catch {}
+  }
+  return null;
+}
+
+const monitorWorktreeCache = new Map();
+
+function readMonitorManifestEntries(repoRoot) {
+  const worktreesRoot = path.join(path.dirname(repoRoot), ".codex-dsh-worktrees");
+  try {
+    const manifestPath = path.join(worktreesRoot, ".manifest.json");
+    if (fs.existsSync(manifestPath)) {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      if (parsed?.entries && typeof parsed.entries === "object") return parsed.entries;
+    }
+  } catch {}
+  return {};
+}
+
+function buildMonitorManifestWorktreeEntries(repoRoot, probeStatus = "stale") {
+  if (!repoRoot) return [];
+  const entries = readMonitorManifestEntries(repoRoot);
+  const out = [];
+  for (const [entryPath, entry] of Object.entries(entries)) {
+    try {
+      if (!fs.existsSync(entryPath)) continue;
+      const realPath = fs.realpathSync(entryPath);
+      if (realPath === repoRoot) continue;
+      if (!fs.statSync(realPath).isDirectory()) continue;
+      const checkpoints = Array.isArray(entry?.checkpoints) ? entry.checkpoints : [];
+      const latest = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
+      out.push({
+        path: realPath,
+        branch: entry?.branch || null,
+        dirtyFiles: null,
+        checkpointsCount: checkpoints.length,
+        latestCheckpointId: latest?.checkpointId || null,
+        conflictStatus: "unknown",
+        probeStatus,
+      });
+    } catch {}
+  }
+  out.sort((a, b) => a.path.localeCompare(b.path));
+  return out;
+}
+
+async function collectMonitorWorktrees(repoRoot) {
+  if (!repoRoot) return [];
+  const entries = readMonitorManifestEntries(repoRoot);
+  const listRes = await gitExecFileAsync(["-C", repoRoot, "worktree", "list", "--porcelain"], {
+    timeoutMs: 1500,
+    maxBuffer: 2 * 1024 * 1024,
+  });
+  if (!listRes.ok) {
+    throw new Error(
+      listRes.stderr.trim() || listRes.error?.message || "git worktree list failed"
+    );
+  }
+  const listed = new Map();
+  let cur = null;
+  for (const line of listRes.stdout.split(/\r?\n/)) {
+    if (line.startsWith("worktree ")) {
+      cur = { path: line.slice("worktree ".length).trim(), branch: null, bare: false };
+    } else if (cur && line.startsWith("branch ")) {
+      const branch = line.slice("branch ".length).trim();
+      cur.branch = branch.startsWith("refs/heads/") ? branch.slice("refs/heads/".length) : branch;
+    } else if (cur && line === "bare") {
+      cur.bare = true;
+    } else if (cur && line === "") {
+      if (cur.path && !listed.has(cur.path)) listed.set(cur.path, cur);
+      cur = null;
+    }
+  }
+  if (cur?.path && !listed.has(cur.path)) listed.set(cur.path, cur);
+  for (const entryPath of Object.keys(entries)) {
+    if (!listed.has(entryPath)) {
+      listed.set(entryPath, {
+        path: entryPath,
+        branch: entries[entryPath]?.branch || null,
+        bare: false,
+      });
+    }
+  }
+  const targets = [];
+  for (const info of listed.values()) {
+    if (!info.path || info.bare) continue;
+    let realPath = path.resolve(info.path);
+    try {
+      realPath = fs.existsSync(info.path) ? fs.realpathSync(info.path) : realPath;
+    } catch {}
+    if (realPath === repoRoot) continue;
+    try {
+      if (!fs.existsSync(realPath) || !fs.statSync(realPath).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const entry = entries[realPath] || entries[info.path] || null;
+    targets.push({ info, realPath, entry });
+  }
+  const results = await Promise.all(
+    targets.map(async ({ info, realPath, entry }) => {
+      let dirtyFiles = 0;
+      let probeStatus = "ok";
+      const st = await gitExecFileAsync(
+        ["-C", realPath, "status", "--porcelain=v1", "-uall"],
+        { timeoutMs: 1500, maxBuffer: 4 * 1024 * 1024 }
+      );
+      if (st.ok) {
+        const text = st.stdout.trim();
+        dirtyFiles = text ? text.split(/\r?\n/).filter(Boolean).length : 0;
+      } else {
+        probeStatus = "error";
+        dirtyFiles = null;
+      }
+      const checkpoints = Array.isArray(entry?.checkpoints) ? entry.checkpoints : [];
+      const latest = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
+      return {
+        path: realPath,
+        branch: info.branch || entry?.branch || null,
+        dirtyFiles,
+        checkpointsCount: checkpoints.length,
+        latestCheckpointId: latest?.checkpointId || null,
+        conflictStatus:
+          probeStatus === "ok" ? (dirtyFiles > 0 ? "dirty" : "clean") : "unknown",
+        probeStatus,
+      };
+    })
+  );
+  results.sort((a, b) => a.path.localeCompare(b.path));
+  return results;
+}
+
+/**
+ * TTL-cached, non-blocking worktree collector. Never runs synchronous git on a
+ * monitor poll: fresh cache entries are returned immediately, stale entries are
+ * served while a coalesced async refresh runs in the background, and first-call
+ * cache misses await the async refresh (with manifest fallback on error).
+ */
+async function getMonitorWorktrees(repoRoot) {
+  if (!repoRoot) return [];
+  const now = Date.now();
+  let state = monitorWorktreeCache.get(repoRoot);
+  if (!state) {
+    state = { entries: [], fetchedAt: 0, probeStatus: "stale", error: null, inFlight: null };
+    monitorWorktreeCache.set(repoRoot, state);
+  }
+  const fresh = state.probeStatus === "ok" && now - state.fetchedAt < MONITOR_WORKTREE_TTL_MS;
+  if (fresh) {
+    return state.entries.map((e) => ({ ...e, probeStatus: e.probeStatus || "ok" }));
+  }
+  if (!state.inFlight) {
+    const p = collectMonitorWorktrees(repoRoot)
+      .then((entries) => {
+        const cur = monitorWorktreeCache.get(repoRoot) || state;
+        cur.entries = entries;
+        cur.fetchedAt = Date.now();
+        cur.probeStatus = "ok";
+        cur.error = null;
+        cur.inFlight = null;
+        return cur.entries;
+      })
+      .catch((err) => {
+        const cur = monitorWorktreeCache.get(repoRoot) || state;
+        cur.error = err?.message || String(err);
+        cur.inFlight = null;
+        if (!cur.entries || cur.entries.length === 0) {
+          cur.entries = buildMonitorManifestWorktreeEntries(repoRoot, "error");
+        }
+        cur.probeStatus = "error";
+        return cur.entries;
+      });
+    state.inFlight = p;
+  }
+  if (state.fetchedAt === 0 && state.probeStatus !== "ok" && state.entries.length === 0) {
+    const entries = await state.inFlight;
+    const cur = monitorWorktreeCache.get(repoRoot) || state;
+    const status = cur.probeStatus === "ok" ? "ok" : "error";
+    return entries.map((e) => ({ ...e, probeStatus: e.probeStatus || status }));
+  }
+  const status = state.probeStatus === "error" ? "error" : "stale";
+  const entries =
+    state.entries.length > 0
+      ? state.entries
+      : buildMonitorManifestWorktreeEntries(repoRoot, status);
+  return entries.map((e) => ({
+    ...e,
+    probeStatus: e.probeStatus === "ok" ? status : e.probeStatus,
+  }));
+}
+
+async function buildMonitorSnapshot({ repoCwd, jobLimit = MONITOR_DEFAULT_JOB_LIMIT } = {}) {
+  const now = Date.now();
+  const numericLimit = Number(jobLimit);
+  const limit = Math.min(
+    Math.max(
+      Number.isFinite(numericLimit) ? Math.floor(numericLimit) : MONITOR_DEFAULT_JOB_LIMIT,
+      1
+    ),
+    MONITOR_MAX_JOB_LIMIT
+  );
+  const probes = await getMonitorPoolProbes();
+  const telemetrySummary = telemetry.getSummary(now);
+  const runtimeProfile = getRuntimeProfile();
+  const effectiveProfile = runtimeProfile.effective;
+
+  const rawJobs = collectMonitorRawJobs();
+  const sortedRawJobs = rawJobs.slice().sort((a, b) => {
+    const aStart = parseMonitorTime(a?.startedAt) || 0;
+    const bStart = parseMonitorTime(b?.startedAt) || 0;
+    if (bStart !== aStart) return bStart - aStart;
+    return String(b?.jobId || "").localeCompare(String(a?.jobId || ""));
+  });
+
+  let runningJobs = 0;
+  let completedJobs = 0;
+  let failedJobs = 0;
+  let cancelledJobs = 0;
+  for (const job of rawJobs) {
+    const status = job?.status;
+    if (status === "running" || status === "cancelling") runningJobs += 1;
+    else if (status === "completed") completedJobs += 1;
+    else if (status === "failed") failedJobs += 1;
+    else if (status === "cancelled") cancelledJobs += 1;
+  }
+
+  const todayKey = monitorLocalDateKey(now);
+  const costByModelKey = new Map();
+  let totalCostUsdToday = 0;
+  for (const job of rawJobs) {
+    const startedAtMs = parseMonitorTime(job?.startedAt);
+    if (startedAtMs === null || monitorLocalDateKey(startedAtMs) !== todayKey) continue;
+    const usage = job?.result?.usage;
+    const rawCost = Number(
+      usage?.costUsd ?? usage?.cost_usd ?? usage?.total_cost_usd ?? NaN
+    );
+    if (!Number.isFinite(rawCost) || rawCost < 0) continue;
+    const key = resolveModelKey(job.tool, job.meta || {}, job.result || null);
+    costByModelKey.set(key, (costByModelKey.get(key) || 0) + rawCost);
+    totalCostUsdToday += rawCost;
+  }
+
+  const todayByModel = Object.entries(telemetrySummary.todayByModel || {}).map(
+    ([key, bucket]) => {
+      const calls = Number(bucket?.calls) || 0;
+      const succeeded = Number(bucket?.succeeded) || 0;
+      const inputTokens = Number(bucket?.inputTokens) || 0;
+      const cachedInputTokens = Number(bucket?.cachedInputTokens) || 0;
+      const avgDurationMs = Number.isFinite(bucket?.avgDurationMs)
+        ? bucket.avgDurationMs
+        : calls > 0
+          ? Math.round((Number(bucket?.totalDurationMs) || 0) / calls)
+          : 0;
+      const costValue = costByModelKey.get(key);
+      return {
+        key,
+        calls,
+        succeeded,
+        failed: Number(bucket?.failed) || 0,
+        successRatePct: calls > 0 ? monitorRound((succeeded / calls) * 100, 1) : 0,
+        avgDurationMs,
+        inputTokens,
+        cachedInputTokens,
+        cacheHitRatePct:
+          inputTokens > 0 ? monitorRound((cachedInputTokens / inputTokens) * 100, 1) : 0,
+        outputTokens: Number(bucket?.outputTokens) || 0,
+        costUsd: costValue !== undefined ? monitorRound(costValue, 6) : null,
+        reworkCalls: Number(bucket?.reworkCalls) || 0,
+        verdictRejections: Number(bucket?.verdictRejections) || 0,
+        quotaErrors: Number(bucket?.quotaErrors) || 0,
+        rateLimitErrors: Number(bucket?.rateLimitErrors) || 0,
+        lastUsedAt: bucket?.lastUsedAt || null,
+      };
+    }
+  );
+  todayByModel.sort((a, b) => b.calls - a.calls || a.key.localeCompare(b.key));
+
+  let totalInputTokensToday = 0;
+  let totalCachedTokensToday = 0;
+  let totalOutputTokensToday = 0;
+  for (const bucket of todayByModel) {
+    totalInputTokensToday += bucket.inputTokens;
+    totalCachedTokensToday += bucket.cachedInputTokens;
+    totalOutputTokensToday += bucket.outputTokens;
+  }
+
+  const cooldowns = [];
+  for (const [key, rawEntry] of Object.entries(telemetrySummary.activeCooldowns || {})) {
+    const evaluated = evaluateCooldownEntry(rawEntry, now);
+    if (!evaluated.active) continue;
+    const entry = evaluated.entry || rawEntry || {};
+    const expiresMs =
+      parseMonitorTime(entry.expiresAt) ?? now + Math.max(0, evaluated.remainingMs);
+    const backend =
+      typeof entry.backend === "string" && entry.backend
+        ? entry.backend
+        : String(key).split(":")[0];
+    cooldowns.push({
+      key,
+      backend,
+      errorKind: typeof entry.errorKind === "string" ? entry.errorKind : "unknown",
+      blocksDispatch: evaluated.blocksDispatch === true,
+      remainingMs: Math.max(0, Math.round(evaluated.remainingMs)),
+      expiresAt: new Date(expiresMs).toISOString(),
+      message: typeof entry.message === "string" ? entry.message : "",
+    });
+  }
+  cooldowns.sort((a, b) => a.key.localeCompare(b.key));
+
+  const familyMap = getPoolFamilyMap(effectiveProfile);
+  const todayCallsByPool = telemetrySummary.todayCallsByPool || {};
+  const codexBusy = rawJobs.filter(
+    (j) =>
+      typeof j?.tool === "string" &&
+      j.tool.startsWith("codex_") &&
+      (j.status === "running" || j.status === "cancelling")
+  ).length;
+  const dshStats = safePoolStats(dshPool);
+  const zcodeStats = safePoolStats(zcodePool);
+  const ccStats = safePoolStats(ccPool);
+  const pools = [
+    {
+      id: "cc",
+      label: "Claude Code",
+      enabled: probes.cc.enabled,
+      available: probes.cc.available,
+      family: familyMap.cc || "unknown",
+      version: probes.cc.version,
+      maxConcurrency: ccStats.maxConcurrency,
+      busyWorkers: ccStats.busyWorkers,
+      queuedWaiters: ccStats.queuedWaiters,
+      boundSessions: ccStats.boundSessions,
+      todayCalls: Number(todayCallsByPool.cc) || 0,
+    },
+    {
+      id: "codex",
+      label: "Codex",
+      enabled: probes.codex.enabled,
+      available: probes.codex.available,
+      family: familyMap.codex || "openai",
+      version: probes.codex.version,
+      maxConcurrency: 1,
+      busyWorkers: codexBusy,
+      queuedWaiters: 0,
+      boundSessions: 0,
+      todayCalls: Number(todayCallsByPool.codex) || 0,
+    },
+    {
+      id: "dsh",
+      label: "DeepSeek Harness",
+      enabled: probes.dsh.enabled,
+      available: probes.dsh.available,
+      family: familyMap.dsh || "deepseek",
+      version: probes.dsh.version,
+      maxConcurrency: dshStats.maxConcurrency,
+      busyWorkers: dshStats.busyWorkers,
+      queuedWaiters: dshStats.queuedWaiters,
+      boundSessions: dshStats.boundSessions,
+      todayCalls: Number(todayCallsByPool.dsh) || 0,
+    },
+    {
+      id: "zcode",
+      label: "ZCode",
+      enabled: probes.zcode.enabled,
+      available: probes.zcode.available,
+      family: familyMap.zcode || "glm",
+      version: probes.zcode.version,
+      maxConcurrency: zcodeStats.maxConcurrency,
+      busyWorkers: zcodeStats.busyWorkers,
+      queuedWaiters: zcodeStats.queuedWaiters,
+      boundSessions: zcodeStats.boundSessions,
+      todayCalls: Number(todayCallsByPool.zcode) || 0,
+    },
+  ];
+
+  const routingStats = [];
+  for (const [taskType, poolMap] of Object.entries(telemetrySummary.routingStats || {})) {
+    for (const [pool, entry] of Object.entries(poolMap || {})) {
+      const samples = Number(entry?.samples) || 0;
+      const cleanRuns = Number(entry?.cleanRuns) || 0;
+      routingStats.push({
+        taskType,
+        pool,
+        samples,
+        cleanRuns,
+        cleanRatePct: samples > 0 ? monitorRound((cleanRuns / samples) * 100, 1) : 0,
+        scopeViolations: Number(entry?.scopeViolations) || 0,
+        confirmedReworks: Number(entry?.confirmedReworks) || 0,
+        avgDurationMs: Math.round(Number(entry?.avgDurationMs) || 0),
+      });
+    }
+  }
+  routingStats.sort(
+    (a, b) => a.taskType.localeCompare(b.taskType) || a.pool.localeCompare(b.pool)
+  );
+
+  const repoRoot = await resolveMonitorRepoRoot(repoCwd, sortedRawJobs);
+  const worktrees = await getMonitorWorktrees(repoRoot);
+  const worktreesProbeStatus =
+    !repoRoot && typeof repoCwd === "string" && repoCwd.trim()
+      ? "error"
+      : worktrees.some((w) => w.probeStatus === "error")
+        ? "error"
+        : worktrees.some((w) => w.probeStatus === "stale")
+          ? "stale"
+          : "ok";
+
+  const availableBackends = ["cc", "dsh", "zcode", "codex"].filter(
+    (backend) => probes[backend]?.available === true
+  );
+  const activeCodingPools = availableBackends.filter(
+    (backend) => backend === "cc" || backend === "dsh" || backend === "zcode"
+  );
+  const codexProfile = effectiveProfile.codex || {};
+
+  const jobs = sortedRawJobs.slice(0, limit).map((job) => normalizeMonitorJob(job, now));
+
+  const snapshot = {
+    generatedAt: new Date(now).toISOString(),
+    version: SERVER_VERSION,
+    summary: {
+      runningJobs,
+      completedJobs,
+      failedJobs,
+      cancelledJobs,
+      totalJobs: rawJobs.length,
+      totalCallsToday: Number(telemetrySummary.totalCallsToday) || 0,
+      reworkCallsToday: Number(telemetrySummary.reworkCallsToday) || 0,
+      verdictRejectionsToday: Number(telemetrySummary.verdictRejectionsToday) || 0,
+      totalCostUsdToday: monitorRound(totalCostUsdToday, 6),
+      totalInputTokensToday,
+      totalCachedTokensToday,
+      totalOutputTokensToday,
+      cacheHitRatePct:
+        totalInputTokensToday > 0
+          ? monitorRound((totalCachedTokensToday / totalInputTokensToday) * 100, 1)
+          : 0,
+      activeCooldownCount: cooldowns.length,
+    },
+    pools,
+    cooldowns,
+    jobs,
+    todayByModel,
+    routingStats,
+    worktrees,
+    worktreesProbeStatus,
+    profile: {
+      primaryCodingPool: effectiveProfile.primaryCodingPool ?? null,
+      availableBackends,
+      activeCodingPools,
+      codexDailyModel: codexProfile.resolvedDailyModel ?? codexProfile.dailyModel ?? null,
+      codexDailyEffort: codexProfile.dailyEffort ?? null,
+      codexHeavyModel: codexProfile.resolvedHeavyModel ?? codexProfile.heavyModel ?? null,
+      codexHeavyEffort: codexProfile.heavyEffort ?? null,
+      codexImageModel: codexProfile.resolvedImageModel ?? codexProfile.imageModel ?? null,
+      uiModel: effectiveProfile.controller?.uiModel ?? null,
+      profilePath: runtimeProfile.profilePath || PROFILE_FILE,
+    },
+  };
+  return enforceMonitorSnapshotByteBudget(snapshot);
+}
+
+function loadMonitorHtml() {
+  const override = process.env.TRIHELM_MONITOR_HTML;
+  if (typeof override === "string" && override.trim()) {
+    const trimmed = override.trim();
+    if (trimmed.startsWith("<")) return override;
+    try {
+      if (fs.existsSync(trimmed)) return fs.readFileSync(trimmed, "utf8");
+    } catch {}
+    return MONITOR_FALLBACK_HTML;
+  }
+  const bundled = path.join(__dirname, "ui", "monitor.html");
+  try {
+    if (fs.existsSync(bundled)) return fs.readFileSync(bundled, "utf8");
+  } catch {}
+  return MONITOR_FALLBACK_HTML;
+}
+
+function formatMonitorSummaryText(snapshot) {
+  const s = snapshot.summary;
+  const lines = [
+    `Trihelm Monitor v${snapshot.version} — ${snapshot.generatedAt}`,
+    `Jobs: ${s.runningJobs} running, ${s.completedJobs} completed, ${s.failedJobs} failed, ${s.cancelledJobs} cancelled (${s.totalJobs} total)`,
+    `Today: ${s.totalCallsToday} calls, ${s.reworkCallsToday} rework, ${s.verdictRejectionsToday} verdict rejections, $${s.totalCostUsdToday}`,
+    `Tokens: in=${s.totalInputTokensToday} cached=${s.totalCachedTokensToday} out=${s.totalOutputTokensToday} cacheHit=${s.cacheHitRatePct}%`,
+    `Cooldowns: ${s.activeCooldownCount}`,
+    `Pools: ${snapshot.pools
+      .map(
+        (p) =>
+          `${p.id}=${p.available ? "ready" : "off"}(${p.busyWorkers}/${p.maxConcurrency})`
+      )
+      .join(", ")}`,
+  ];
+  if (snapshot.jobs.length > 0) {
+    lines.push(
+      `Recent jobs: ${snapshot.jobs
+        .slice(0, 5)
+        .map((j) => `${j.jobId}[${j.status}]`)
+        .join(", ")}`
+    );
+  }
+  if (snapshot.worktrees.length > 0) {
+    lines.push(`Worktrees: ${snapshot.worktrees.length}`);
+  }
+  return lines.join("\n");
+}
+
 function sendResult(id, result) {
   writeMcpMessage({ jsonrpc: "2.0", id, result });
 }
@@ -3349,6 +5064,7 @@ async function handleMcpRequest(msg) {
         protocolVersion: params?.protocolVersion || "2025-03-26",
         capabilities: {
           tools: {},
+          resources: {},
         },
         serverInfo: {
           name: "codex-dsh-orchestrator",
@@ -3360,6 +5076,41 @@ async function handleMcpRequest(msg) {
 
     if (method === "ping") {
       sendResult(id, {});
+      return;
+    }
+
+    if (method === "resources/list") {
+      sendResult(id, {
+        resources: [
+          {
+            uri: MONITOR_APP_URI,
+            name: "Trihelm Monitor",
+            description:
+              "Interactive live monitor panel for Trihelm jobs, pools, telemetry, cooldowns, and worktrees.",
+            mimeType: MONITOR_APP_MIME,
+            _meta: { ui: { prefersBorder: false } },
+          },
+        ],
+      });
+      return;
+    }
+
+    if (method === "resources/read") {
+      const uri = params?.uri;
+      if (uri !== MONITOR_APP_URI) {
+        sendError(id, -32602, `Resource not found: ${uri}`);
+        return;
+      }
+      sendResult(id, {
+        contents: [
+          {
+            uri: MONITOR_APP_URI,
+            mimeType: MONITOR_APP_MIME,
+            text: loadMonitorHtml(),
+            _meta: { ui: { prefersBorder: false } },
+          },
+        ],
+      });
       return;
     }
 
@@ -3448,6 +5199,31 @@ async function handleMcpRequest(msg) {
         payload = worktreeList(toolArgs);
       } else if (name === "worktree_cleanup") {
         payload = worktreeCleanup(toolArgs);
+      } else if (name === "worktree_checkpoint") {
+        payload = worktreeCheckpoint(toolArgs);
+      } else if (name === "worktree_rollback") {
+        payload = worktreeRollback(toolArgs);
+      } else if (name === "worktree_merge") {
+        payload = worktreeMerge(toolArgs);
+      } else if (name === "trihelm_monitor") {
+        const snapshot = await buildMonitorSnapshot(toolArgs);
+        payload = {
+          __mcpRawResult: true,
+          content: [{ type: "text", text: formatMonitorSummaryText(snapshot) }],
+          structuredContent: snapshot,
+        };
+      } else if (name === "trihelm_monitor_snapshot") {
+        const snapshot = await buildMonitorSnapshot(toolArgs);
+        payload = {
+          __mcpRawResult: true,
+          content: [
+            {
+              type: "text",
+              text: `Trihelm monitor snapshot (${snapshot.jobs.length} jobs, ${snapshot.summary.runningJobs} running)`,
+            },
+          ],
+          structuredContent: snapshot,
+        };
       } else if (name === "dag_run") {
         payload = await handleDagRun(toolArgs, onProgress);
       } else if (name === "dag_resume") {
@@ -3460,6 +5236,18 @@ async function handleMcpRequest(msg) {
         payload = jobManager.list(toolArgs);
       } else {
         sendError(id, -32601, `Unknown tool: ${name}`);
+        return;
+      }
+
+      if (payload && typeof payload === "object" && payload.__mcpRawResult === true) {
+        const rawResult = {
+          content: Array.isArray(payload.content) ? payload.content : [],
+        };
+        if (payload.structuredContent !== undefined) {
+          rawResult.structuredContent = payload.structuredContent;
+        }
+        if (payload.isError === true) rawResult.isError = true;
+        sendResult(id, rawResult);
         return;
       }
 
@@ -3478,7 +5266,9 @@ async function handleMcpRequest(msg) {
   } catch (err) {
     if (method === "tools/call") {
       const errInfo = classifyBackendError(err, params?.name || "");
+      attachErrorExecutionFields(errInfo, err);
       let text = formatMcpErrorText(errInfo);
+      text += formatExecutionErrorExtras(errInfo);
       if (errInfo.scopeAudit) {
         text += `\n\nscopeAudit: ${JSON.stringify(errInfo.scopeAudit, null, 2)}`;
       }

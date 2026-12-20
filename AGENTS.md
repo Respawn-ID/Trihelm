@@ -4,14 +4,16 @@ This file is written for **AI coding agents** (Antigravity, Claude Code, Codex, 
 
 > **Repository role**: Trihelm is a portable multi-model orchestration plugin + MCP server (`codex-dsh-orchestrator`) for **Antigravity**. It installs into `~/.gemini/config/plugins/codex-dsh-orchestrator` and registers its MCP server cleanly in `~/.gemini/config/mcp_config.json`.
 
-## What's New in v1.10.0
+## What's New in v1.11.0
 
-- **Universal `profile.json` with live hot-reload**: A single user-owned profile at `~/.gemini/antigravity/plugin_data/codex-dsh-orchestrator/profile.json` (`profile.profilePath`) drives routing on any machine. Edits apply on the very next tool call — **no MCP restart needed** — and the file survives all future `node install.mjs` upgrades.
-- **Zero-config auto-detection**: Trihelm infers each pool's model family from local CLI config (e.g., `~/.claude/settings.json` for CC, default model for DSH/ZCode) and inherits the Codex default from `~/.codex/config.toml` when profile fields are left `null`. No personal model names are hardcoded.
-- **Role aliases for Codex (`model: "daily"` / `"heavy"` / `"image"`)**: `codex_run` and `codex_review` accept role aliases that resolve through `profile.effective.codex` (`dailyModel` / `heavyModel` / `imageModel` → `dailyModel` → default) plus configurable efforts (`dailyEffort`, `heavyEffort`) and freeform `reasoningEffort` values.
-- **Installer flags**: `--claude-bin <path>`, `--cc-concurrency <1-6>`, `--disable <cc,dsh,zcode>`, and `--enable <cc,dsh,zcode>` make backend selection and pool sizing one-command operations.
-- **AI-guided 1-minute onboarding**: Step 6 below lets the installing agent personalize `profile.json` after reload in ~1 minute with 2–3 optional questions — no manual config editing required.
-- **Role-based universal rules & playbook**: `rules/AGENTS.md` and `skills/orchestrate-review/SKILL.md` now discover live backends via `orchestrator_status` and route by role (L0 / L1A / L1B / Codex daily & heavy / image) and model family instead of assuming any fixed model lineup or disable switch.
+- **`cc_run` live `PreToolUse` scope guard + opt-in caps**: write-capable `cc_run` turns install a live `PreToolUse` hook that blocks out-of-scope Write/Edit paths during the turn and surfaces `hookBlocks`; optional `maxBudgetUsd` / `maxTurns` / `maxConsecutiveToolErrors` caps stay unlimited unless explicitly supplied (cap stops preserve partial work + `sessionId` for resume), and `enableScopeHook: false` disables the hook.
+- **Worktree checkpoints, rollback & atomic merge**: new MCP tools `worktree_checkpoint`, `worktree_rollback`, and `worktree_merge` plus `autoCheckpoint` / `rollbackOnScopeViolation` on write-capable workers (`cc_run`, `codex_run`, `dsh_run`, `zcode_run`, and DAG worker nodes).
+- **MCP Apps live monitor**: new `trihelm_monitor` / `trihelm_monitor_snapshot` tools plus the `ui://trihelm/monitor.html` resource (`text/html;profile=mcp-app`) showing jobs, pools, cooldowns, model telemetry, routing stats, worktrees, and the live profile.
+- **Multi-job waits**: `wait-job.mjs --any <jobIds...>` wakes on the first completion; job hints recommend it for parallel jobs.
+- **Universal `profile.json` hot-reload & auto-detection (since v1.10.0)**: one user-owned profile at `profile.profilePath` (`~/.gemini/antigravity/plugin_data/codex-dsh-orchestrator/profile.json`) hot-reloads on the next tool call with no MCP restart, survives upgrades, and inherits local CLI defaults when fields are `null`.
+- **Role aliases & installer flags**: `codex_run` / `codex_review` accept `model: "daily"` / `"heavy"` / `"image"` and configurable efforts; `--claude-bin`, `--cc-concurrency`, `--disable` / `--enable` configure backends in one command.
+- **AI-guided 1-minute onboarding**: Step 6 below personalizes `profile.json` after reload with 2–3 optional questions.
+- **Role-based universal rules & playbook**: `rules/AGENTS.md` and `skills/orchestrate-review/SKILL.md` discover live backends via `orchestrator_status` and route by role (L0 / L1A / L1B / Codex daily & heavy / image) and model family without assuming any fixed model lineup.
 
 ---
 
@@ -68,7 +70,7 @@ This automatically:
 *(Optional cleanup: if you cloned into `${TMPDIR:-/tmp}/trihelm-install`, you may remove that temporary clone after `node install.mjs` succeeds, since all runtime files are now copied into `~/.gemini/config/plugins/codex-dsh-orchestrator`.)*
 
 ### Step 5 · Handoff & Post-Install Verification
-1. Tell the user to **restart Antigravity (or reload MCP servers)** so the `codex-dsh-orchestrator` MCP server starts with all 17 tools.
+1. Tell the user to **restart Antigravity (or reload MCP servers)** so the `codex-dsh-orchestrator` MCP server starts with all 22 tools.
 2. In Antigravity, link the plugin page directly as:
    `[Trihelm](customization://codex-dsh-orchestrator)`
    *(Important: always key `customization://` on the directory name `codex-dsh-orchestrator`, never `Trihelm`.)*
@@ -77,7 +79,7 @@ This automatically:
    - **Codex CLI (`codex`)**: ready if `FOUND`; otherwise tell the user they can install Codex CLI and sign in to enable `codex_review`, role-based `codex_run` (`daily` / `heavy` / `image`), and built-in `image_gen`.
    - **DeepSeek Harness (`dsh`)**: ready if `FOUND`; optional 3-worker DSH ACP coding pool.
    - **ZCode (`zcode`)**: ready if `FOUND`; optional 3-worker `app-server` coding pool.
-4. Once Antigravity reloads, verify live health by calling the MCP tool `orchestrator_status` and confirming `version: "1.10.0"` (the response also exposes `profile` — with `profile.effective`, `profile.detected`, `profile.activeCodingPools`, `profile.availableBackends`, `profile.profilePath` — plus `cc`, `dsh`, `zcode`, `codex`, and `routing` recommendations).
+4. Once Antigravity reloads, verify live health by calling the MCP tool `orchestrator_status` and confirming `version: "1.11.0"` (the response also exposes `profile` — with `profile.effective`, `profile.detected`, `profile.activeCodingPools`, `profile.availableBackends`, `profile.profilePath` — plus `cc`, `dsh`, `zcode`, `codex`, and `routing` recommendations). Optionally call `trihelm_monitor` to open the live MCP App monitor panel.
 
 ### Step 6 · Post-Install Personalization (`profile.json`, ~1 minute)
 After `orchestrator_status` succeeds, read the `profile` block and summarize for the user:

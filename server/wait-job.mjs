@@ -25,10 +25,24 @@ const DEFAULT_JOBS_DIR =
     "jobs"
   );
 
+function quoteShellArg(value) {
+  const text = String(value);
+  if (process.platform === "win32") return `"${text.replace(/"/g, '\\"')}"`;
+  return `"${text.replace(/(["\\$`])/g, "\\$1")}"`;
+}
+
+function quoteShellArgIfNeeded(value) {
+  const text = String(value);
+  if (/^[A-Za-z0-9._@%+=:,/-]+$/.test(text)) return text;
+  return quoteShellArg(text);
+}
+
 function parseCliArgs(argv) {
   let mode = "all";
   let timeoutMs = 1_860_000; // 31 min safety ceiling (slightly above 30 min async default)
+  let timeoutMsExplicit = false;
   let jobsDir = DEFAULT_JOBS_DIR;
+  let jobsDirExplicit = false;
   const jobIds = [];
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -39,9 +53,11 @@ function parseCliArgs(argv) {
       mode = "all";
     } else if (a === "--timeout-ms" && argv[i + 1]) {
       timeoutMs = Math.max(500, Number(argv[i + 1]) || timeoutMs);
+      timeoutMsExplicit = true;
       i += 1;
     } else if (a === "--jobs-dir" && argv[i + 1]) {
       jobsDir = path.resolve(argv[i + 1]);
+      jobsDirExplicit = true;
       i += 1;
     } else if (a === "-h" || a === "--help") {
       process.stdout.write(
@@ -53,7 +69,7 @@ function parseCliArgs(argv) {
     }
   }
 
-  return { mode, timeoutMs, jobsDir, jobIds };
+  return { mode, timeoutMs, timeoutMsExplicit, jobsDir, jobsDirExplicit, jobIds };
 }
 
 /**
@@ -138,7 +154,42 @@ function summarizeJob(data) {
   return summary;
 }
 
-const { mode, timeoutMs, jobsDir, jobIds } = parseCliArgs(process.argv.slice(2));
+function safeNonNeg(value, fallback = 0) {
+  if (typeof value !== "number" && typeof value !== "string") return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+/**
+ * Live summary for a still-running sibling job in `--any` mode, exposing the
+ * persisted progress fields so the caller can decide whether to keep waiting.
+ */
+function summarizeRunningJob(data, now = Date.now()) {
+  const p = data?.progress && typeof data.progress === "object" ? data.progress : {};
+  const elapsedMs = data?.startedAt ? Math.max(0, now - data.startedAt) : null;
+  const progress = {
+    stage: typeof p.stage === "string" && p.stage ? p.stage : data?.status || "running",
+    workerId: p.workerId ?? null,
+    toolCallCount: safeNonNeg(p.toolCallCount, 0),
+    thoughtChars: safeNonNeg(p.thoughtChars, 0),
+    latestTool: p.latestTool ?? null,
+    lastActivity: p.lastActivity ?? null,
+    elapsedMs,
+  };
+  return {
+    jobId: data.jobId,
+    tool: data.tool || null,
+    status: data.status,
+    elapsedMs,
+    taskId: data.meta?.taskId || undefined,
+    model: data.meta?.model || null,
+    progress,
+    ...progress,
+  };
+}
+
+const { mode, timeoutMs, timeoutMsExplicit, jobsDir, jobsDirExplicit, jobIds } =
+  parseCliArgs(process.argv.slice(2));
 
 if (jobIds.length === 0) {
   process.stderr.write("Error: at least one <jobId> is required.\n");
@@ -200,17 +251,41 @@ function evaluate() {
 
   const ready = mode === "any" ? terminalCount >= 1 : terminalCount === jobIds.length;
   if (ready) {
+    const now = Date.now();
+    const pendingJobIds = [];
     const jobs = jobIds.map((id) => {
       const rec = records.get(id);
-      return rec ? summarizeJob(rec) : { jobId: id, status: "running" };
+      if (!rec) {
+        if (mode === "any") pendingJobIds.push(id);
+        return { jobId: id, status: "running" };
+      }
+      if (mode === "any" && !TERMINAL_STATES.has(rec.status)) {
+        pendingJobIds.push(id);
+        return summarizeRunningJob(rec, now);
+      }
+      return summarizeJob(rec);
     });
-    done({
+    const payload = {
       event: "completed",
       mode,
-      waitedMs: Date.now() - startedAt,
+      waitedMs: now - startedAt,
       jobs,
       hint: "Fetch full output via job_status(jobId, waitSeconds: 0) or inspect outputFile via read_file.",
-    });
+    };
+    if (mode === "any" && pendingJobIds.length > 0) {
+      const scriptPath = process.argv[1] ? path.resolve(process.argv[1]) : "wait-job.mjs";
+      payload.pendingJobIds = pendingJobIds;
+      const waitParts = [`node ${quoteShellArg(scriptPath)}`];
+      if (jobsDirExplicit || path.resolve(jobsDir) !== path.resolve(DEFAULT_JOBS_DIR)) {
+        waitParts.push(`--jobs-dir ${quoteShellArg(jobsDir)}`);
+      }
+      if (timeoutMsExplicit) waitParts.push(`--timeout-ms ${timeoutMs}`);
+      waitParts.push("--any", ...pendingJobIds.map(quoteShellArgIfNeeded));
+      payload.nextWaitCommand = waitParts.join(" ");
+      payload.hint =
+        "Handle finished job(s) now; resume watching the still-running tracks with nextWaitCommand (or poll each pendingJobId via job_status).";
+    }
+    done(payload);
   }
 }
 

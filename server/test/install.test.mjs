@@ -373,7 +373,7 @@ test("install.mjs wires --claude-bin, --cc-concurrency, --disable/--enable and p
       { encoding: "utf8", env: cleanEnv }
     );
     assert.match(out1, /Claude CLI\s+:\s+FOUND/);
-    assert.match(out1, /Trihelm v1\.10\.0/);
+    assert.match(out1, /Trihelm v1\.11\.0/);
 
     const merged = JSON.parse(fs.readFileSync(mcpConfig, "utf8"));
     assert.deepEqual(merged.mcpServers["existing-server"], { command: "echo", args: ["hi"] });

@@ -2,6 +2,7 @@
 // weighted routing (Beta sampling, budgets, preferences).
 
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -3607,4 +3608,319 @@ test("router recommends cc when dsh/zcode are unavailable and excludes it when c
   assert.equal(cooled.candidates.find((candidate) => candidate.poolId === "cc").cooldownBlocked, true);
   assert.equal(cooled.mode, "unavailable");
   assert.equal(cooled.recommendedPool, null);
+});
+
+// ---------------------------------------------------------------------------
+// v1.11.0 — Cross-process atomic lockfile protection for metrics.json.
+// ---------------------------------------------------------------------------
+
+const TELEMETRY_MODULE_URL = new URL("../lib/telemetry.mjs", import.meta.url).href;
+
+function spawnMetricsWriter(metricsFile, iterations) {
+  const script = `
+    import { TelemetryStore } from ${JSON.stringify(TELEMETRY_MODULE_URL)};
+    const store = new TelemetryStore(${JSON.stringify(metricsFile)}, { lockTimeoutMs: 10_000 });
+    for (let i = 0; i < ${iterations}; i += 1) {
+      store.recordCall({
+        tool: "dsh_run",
+        args: { model: "concurrent-model" },
+        ok: true,
+        durationMs: 5,
+        usage: { input_tokens: 1, output_tokens: 1 },
+      });
+    }
+  `;
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stderr }));
+  });
+}
+
+test("TelemetryStore loses zero updates when multiple processes write metrics.json concurrently", async () => {
+  const tmpDir = makeTempDir("trihelm-telemetry-concurrent-");
+  try {
+    const metricsFile = path.join(tmpDir, "metrics.json");
+    const writers = 4;
+    const perWriter = 10;
+    const results = await Promise.all(
+      Array.from({ length: writers }, () => spawnMetricsWriter(metricsFile, perWriter))
+    );
+    for (const res of results) {
+      assert.equal(res.code, 0, `metrics writer failed: ${res.stderr}`);
+    }
+    const data = JSON.parse(fs.readFileSync(metricsFile, "utf8"));
+    const buckets = data.daily[localDateKey()];
+    let totalCalls = 0;
+    for (const bucket of Object.values(buckets)) {
+      totalCalls += bucket.calls;
+    }
+    const expected = writers * perWriter;
+    assert.equal(totalCalls, expected, "every concurrent recordCall must be persisted");
+    assert.equal(buckets["dsh:concurrent-model"].calls, expected);
+    assert.equal(buckets["dsh:concurrent-model"].succeeded, expected);
+    assert.equal(fs.existsSync(`${metricsFile}.lock`), false, "lock file must be released");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("TelemetryStore reclaims stale lockfiles only for dead owners or aged corrupt payloads, never live owners", () => {
+  const tmpDir = makeTempDir("trihelm-telemetry-stale-lock-");
+  try {
+    const metricsFile = path.join(tmpDir, "metrics.json");
+    const lockFile = `${metricsFile}.lock`;
+
+    // 1) Dead owner PID (a process that has already exited) is reclaimed.
+    const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+    const deadPid = dead.pid;
+    assert.ok(Number.isInteger(deadPid) && deadPid > 0);
+    fs.writeFileSync(
+      lockFile,
+      JSON.stringify({ pid: deadPid, acquiredAt: Date.now(), token: "dead-owner" }),
+      "utf8"
+    );
+    const storeDead = new TelemetryStore(metricsFile, {
+      lockTimeoutMs: 500,
+      staleLockMs: 60_000,
+    });
+    storeDead.recordCall({ tool: "dsh_run", args: { model: "stale-dead" }, ok: true });
+    assert.equal(storeDead.getLockStats().staleRemoved, 1);
+    assert.equal(fs.existsSync(lockFile), false);
+    assert.equal(fs.existsSync(`${lockFile}.reclaim`), false, "reclaim mutex must be cleaned up");
+    assert.equal(
+      JSON.parse(fs.readFileSync(metricsFile, "utf8")).daily[localDateKey()]["dsh:stale-dead"].calls,
+      1
+    );
+
+    // 2) A live owner is NEVER reclaimed merely because the lock is old.
+    fs.writeFileSync(
+      lockFile,
+      JSON.stringify({ pid: process.pid, acquiredAt: Date.now() - 5_000, token: "live-old" }),
+      "utf8"
+    );
+    const beforeMtime = fs.statSync(lockFile).mtimeMs;
+    const metricsBeforeLive = fs.readFileSync(metricsFile, "utf8");
+    const storeLive = new TelemetryStore(metricsFile, {
+      lockTimeoutMs: 100,
+      staleLockMs: 20,
+    });
+    storeLive.recordCall({ tool: "dsh_run", args: { model: "live-old-owner" }, ok: true });
+    assert.equal(storeLive.getLockStats().staleRemoved, 0, "live owner lock must not be reclaimed");
+    assert.equal(storeLive.getLockStats().timedOut, 1);
+    assert.equal(fs.existsSync(lockFile), true, "live owner lock preserved");
+    assert.equal(JSON.parse(fs.readFileSync(lockFile, "utf8")).token, "live-old");
+    assert.equal(fs.statSync(lockFile).mtimeMs, beforeMtime, "live lock file untouched");
+    // Never persist an unlocked write while a live process holds the lock.
+    assert.equal(fs.readFileSync(metricsFile, "utf8"), metricsBeforeLive);
+    assert.equal(
+      JSON.parse(metricsFile ? fs.readFileSync(metricsFile, "utf8") : "{}").daily[
+        localDateKey()
+      ]["dsh:live-old-owner"],
+      undefined
+    );
+    fs.unlinkSync(lockFile);
+
+    // 3) Corrupt/unreadable payload older than staleLockMs is reclaimed.
+    fs.writeFileSync(lockFile, "{not-json", "utf8");
+    const old = (Date.now() - 5_000) / 1000;
+    fs.utimesSync(lockFile, old, old);
+    const storeCorrupt = new TelemetryStore(metricsFile, {
+      lockTimeoutMs: 500,
+      staleLockMs: 100,
+    });
+    storeCorrupt.recordCall({ tool: "dsh_run", args: { model: "stale-corrupt" }, ok: true });
+    assert.equal(storeCorrupt.getLockStats().staleRemoved, 1);
+    assert.equal(fs.existsSync(lockFile), false);
+    assert.equal(
+      JSON.parse(fs.readFileSync(metricsFile, "utf8")).daily[localDateKey()]["dsh:stale-corrupt"].calls,
+      1
+    );
+
+    // 4) Fresh corrupt payload younger than staleLockMs is not reclaimed.
+    fs.writeFileSync(lockFile, "{not-json", "utf8");
+    const storeFreshCorrupt = new TelemetryStore(metricsFile, {
+      lockTimeoutMs: 60,
+      staleLockMs: 60_000,
+    });
+    storeFreshCorrupt.recordCall({ tool: "dsh_run", args: { model: "fresh-corrupt" }, ok: true });
+    assert.equal(storeFreshCorrupt.getLockStats().staleRemoved, 0);
+    assert.equal(fs.existsSync(lockFile), true);
+    fs.unlinkSync(lockFile);
+
+    // 5) Active foreign lock: wait bounded timeout, fail safe (write still
+    // succeeds without crashing) and never delete a lock we do not own.
+    fs.writeFileSync(
+      lockFile,
+      JSON.stringify({ pid: process.pid, acquiredAt: Date.now(), token: "active-foreign" }),
+      "utf8"
+    );
+    const storeActive = new TelemetryStore(metricsFile, {
+      lockTimeoutMs: 30,
+      staleLockMs: 60_000,
+    });
+    storeActive.recordCall({ tool: "dsh_run", args: { model: "active-lock" }, ok: true });
+    assert.equal(storeActive.getLockStats().timedOut, 1);
+    assert.equal(storeActive.getLockStats().staleRemoved, 0);
+    assert.equal(fs.existsSync(lockFile), true, "foreign active lock must be preserved");
+    assert.equal(JSON.parse(fs.readFileSync(lockFile, "utf8")).token, "active-foreign");
+    assert.equal(
+      JSON.parse(fs.readFileSync(metricsFile, "utf8")).daily[localDateKey()]["dsh:active-lock"],
+      undefined,
+      "timed-out live lock must never result in an unlocked metrics write"
+    );
+    fs.unlinkSync(lockFile);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("TelemetryStore withStateLock skips writeState entirely when an active lock times out", () => {
+  const tmpDir = makeTempDir("trihelm-telemetry-lock-busy-");
+  try {
+    const metricsFile = path.join(tmpDir, "metrics.json");
+    const lockFile = `${metricsFile}.lock`;
+    fs.writeFileSync(
+      lockFile,
+      JSON.stringify({ pid: process.pid, acquiredAt: Date.now(), token: "busy-holder" }),
+      "utf8"
+    );
+    const store = new TelemetryStore(metricsFile, {
+      lockTimeoutMs: 25,
+      staleLockMs: 60_000,
+    });
+    let writeCalls = 0;
+    store.writeState = () => {
+      writeCalls += 1;
+    };
+    const result = store.recordCall({
+      tool: "dsh_run",
+      args: { model: "must-not-persist" },
+      ok: true,
+    });
+    assert.equal(writeCalls, 0, "writeState must not be invoked without the lock");
+    assert.equal(fs.existsSync(metricsFile), false, "metrics.json must not be created unlocked");
+    assert.equal(fs.existsSync(lockFile), true, "active lock preserved");
+    assert.equal(JSON.parse(fs.readFileSync(lockFile, "utf8")).token, "busy-holder");
+    assert.equal(store.getLockStats().timedOut, 1);
+    assert.equal(typeof result?.key, "string");
+    fs.unlinkSync(lockFile);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("TelemetryStore releaseStateLock refuses to unlink a lock whose token or inode does not match", () => {
+  const tmpDir = makeTempDir("trihelm-telemetry-lock-owner-");
+  try {
+    const metricsFile = path.join(tmpDir, "metrics.json");
+    const lockFile = `${metricsFile}.lock`;
+    const store = new TelemetryStore(metricsFile, { lockTimeoutMs: 1000 });
+
+    // Same inode but different token: must not unlink.
+    const lockA = store.acquireStateLock();
+    assert.ok(lockA && lockA.token);
+    fs.writeFileSync(
+      lockFile,
+      JSON.stringify({ pid: process.pid, acquiredAt: Date.now(), token: "foreign-token" }),
+      "utf8"
+    );
+    store.releaseStateLock(lockA);
+    assert.equal(fs.existsSync(lockFile), true, "token mismatch must not unlink");
+    assert.equal(JSON.parse(fs.readFileSync(lockFile, "utf8")).token, "foreign-token");
+    fs.unlinkSync(lockFile);
+
+    // Same token but a different inode (replacement lock): must not unlink.
+    const lockB = store.acquireStateLock();
+    assert.ok(lockB && lockB.token);
+    const backupPath = `${lockFile}.backup`;
+    fs.renameSync(lockFile, backupPath);
+    fs.writeFileSync(
+      lockFile,
+      JSON.stringify({ pid: process.pid, acquiredAt: Date.now(), token: lockB.token }),
+      "utf8"
+    );
+    const replacementIno = fs.statSync(lockFile).ino;
+    store.releaseStateLock(lockB);
+    assert.equal(fs.existsSync(lockFile), true, "inode mismatch must not unlink");
+    assert.equal(fs.statSync(lockFile).ino, replacementIno);
+    assert.equal(fs.existsSync(backupPath), true, "old lock inode retained");
+    fs.unlinkSync(lockFile);
+    fs.unlinkSync(backupPath);
+
+    // Matching lock (dev/ino/token) is released cleanly.
+    const lockC = store.acquireStateLock();
+    assert.ok(lockC);
+    assert.equal(fs.existsSync(lockFile), true);
+    store.releaseStateLock(lockC);
+    assert.equal(fs.existsSync(lockFile), false, "own lock released");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("TelemetryStore concurrent reclaimers of a dead-PID lock do not clobber newly acquired locks", async () => {
+  const tmpDir = makeTempDir("trihelm-telemetry-lock-race-");
+  try {
+    const metricsFile = path.join(tmpDir, "metrics.json");
+    const lockFile = `${metricsFile}.lock`;
+    const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+    assert.ok(Number.isInteger(dead.pid) && dead.pid > 0);
+    fs.writeFileSync(
+      lockFile,
+      JSON.stringify({ pid: dead.pid, acquiredAt: Date.now(), token: "dead-race" }),
+      "utf8"
+    );
+    const writers = 4;
+    const perWriter = 8;
+    const results = await Promise.all(
+      Array.from({ length: writers }, () => spawnMetricsWriter(metricsFile, perWriter))
+    );
+    for (const res of results) {
+      assert.equal(res.code, 0, `metrics writer failed: ${res.stderr}`);
+    }
+    const data = JSON.parse(fs.readFileSync(metricsFile, "utf8"));
+    const buckets = data.daily[localDateKey()];
+    let totalCalls = 0;
+    for (const bucket of Object.values(buckets)) {
+      totalCalls += bucket.calls;
+    }
+    assert.equal(totalCalls, writers * perWriter, "no concurrent writes lost across reclamation");
+    assert.equal(buckets["dsh:concurrent-model"].calls, writers * perWriter);
+    assert.equal(fs.existsSync(lockFile), false, "lock released after racing writers finish");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("TelemetryStore releases its own lock even when recordCall throws mid-mutation", () => {
+  const tmpDir = makeTempDir("trihelm-telemetry-lock-release-");
+  try {
+    const metricsFile = path.join(tmpDir, "metrics.json");
+    const store = new TelemetryStore(metricsFile);
+    // A non-object result with a throwing getter exercises an exception path.
+    const poisonArgs = {};
+    Object.defineProperty(poisonArgs, "model", {
+      enumerable: true,
+      get() {
+        throw new Error("poisoned model getter");
+      },
+    });
+    assert.throws(() => store.recordCall({ tool: "dsh_run", args: poisonArgs, ok: true }), /poisoned/);
+    assert.equal(fs.existsSync(`${metricsFile}.lock`), false, "lock must be released in finally");
+    // Subsequent calls still work.
+    store.recordCall({ tool: "dsh_run", args: { model: "after-throw" }, ok: true });
+    assert.equal(
+      JSON.parse(fs.readFileSync(metricsFile, "utf8")).daily[localDateKey()]["dsh:after-throw"].calls,
+      1
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
