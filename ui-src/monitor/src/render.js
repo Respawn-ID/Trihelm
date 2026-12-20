@@ -145,12 +145,42 @@ export function renderTopbar(state) {
       </button>
       ${
         state.canMessage
-          ? `<button class="btn btn-primary" data-act="send-chat" title="${esc(t(lang, "topbar.sendTitle"))}">
+          ? `<button class="btn btn-primary" data-act="send-chat" aria-haspopup="dialog" title="${esc(t(lang, "topbar.sendTitle"))}">
               ${icon("send", "ic-sm")}
               <span class="btn-label-hide-sm">${t(lang, "topbar.send")}</span>
             </button>`
           : ""
       }
+    </div>
+  `;
+}
+
+/* ==================== SEND REVIEW MODAL ==================== */
+/**
+ * Static modal shell mounted once by main.js (sibling to #toast).
+ * Labels and textarea value are managed in place so auto-refresh never
+ * recreates or resets the user's editable draft.
+ */
+export function renderSendModalShell() {
+  return `
+    <div class="modal-backdrop" id="send-modal-backdrop" hidden>
+      <div class="modal-card" id="send-modal-card" role="dialog" aria-modal="true" aria-labelledby="send-modal-title">
+        <div class="modal-hd">
+          <div class="modal-title" id="send-modal-title">${icon("send", "ic-sm")} <span id="send-modal-title-text"></span></div>
+          <button class="btn btn-sm btn-icon" data-act="close-send-modal" id="send-modal-close" title="" aria-label="">${icon("x", "ic-sm")}</button>
+        </div>
+        <div class="modal-body">
+          <p class="modal-hint" id="send-modal-hint"></p>
+          <textarea id="send-draft-input" class="modal-textarea" spellcheck="false" autocomplete="off"></textarea>
+        </div>
+        <div class="modal-ft">
+          <button class="btn" data-act="close-send-modal" id="send-modal-cancel"></button>
+          <div class="modal-ft-right">
+            <button class="btn" data-act="copy-send-draft" id="send-modal-copy">${icon("copy", "ic-sm")} <span id="send-modal-copy-label"></span></button>
+            <button class="btn btn-primary" data-act="confirm-send-chat" id="send-modal-confirm">${icon("send", "ic-sm")} <span id="send-modal-confirm-label"></span></button>
+          </div>
+        </div>
+      </div>
     </div>
   `;
 }

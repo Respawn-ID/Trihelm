@@ -14,7 +14,7 @@ export const en = {
   "topbar.pause": "Pause",
   "topbar.resume": "Resume",
   "topbar.refreshTitle": "Refresh snapshot now",
-  "topbar.sendTitle": "Send current telemetry summary to conversation",
+  "topbar.sendTitle": "Preview & send telemetry summary",
   "topbar.send": "Send",
   "topbar.langTitle": "Switch language",
 
@@ -229,6 +229,16 @@ export const en = {
   "profile.uiModel": "UI Model",
   "profile.profilePath": "Profile Path",
 
+  /* Send review modal */
+  "sendModal.title": "Review Summary Before Sending",
+  "sendModal.hint": "Confirming posts this as a chat message and triggers a reply. You can edit it first or copy it instead.",
+  "sendModal.inputLabel": "Editable summary draft",
+  "sendModal.close": "Close",
+  "sendModal.cancel": "Cancel",
+  "sendModal.copyOnly": "Copy Only",
+  "sendModal.confirm": "Confirm Send",
+  "sendModal.sending": "Sending…",
+
   /* Toasts */
   "toast.cancelRequested": "Cancel requested for {id}",
   "toast.cancelFailed": "Cancel failed: {msg}",
@@ -268,7 +278,7 @@ export const zh = {
   "topbar.pause": "暂停",
   "topbar.resume": "继续",
   "topbar.refreshTitle": "立即刷新快照",
-  "topbar.sendTitle": "把当前统计摘要发送到对话",
+  "topbar.sendTitle": "预览并发送状态摘要",
   "topbar.send": "发送",
   "topbar.langTitle": "切换语言",
 
@@ -482,6 +492,16 @@ export const zh = {
   "profile.imageModel": "图像模型",
   "profile.uiModel": "UI 模型",
   "profile.profilePath": "配置文件路径",
+
+  /* Send review modal */
+  "sendModal.title": "预览并发送摘要",
+  "sendModal.hint": "确认后会作为消息发送到当前对话并触发回复；你可以先修改内容，或仅复制到剪贴板。",
+  "sendModal.inputLabel": "可编辑的摘要草稿",
+  "sendModal.close": "关闭",
+  "sendModal.cancel": "取消",
+  "sendModal.copyOnly": "仅复制",
+  "sendModal.confirm": "确认发送",
+  "sendModal.sending": "发送中…",
 
   /* Toasts */
   "toast.cancelRequested": "已请求取消 {id}",

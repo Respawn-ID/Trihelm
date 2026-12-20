@@ -19,6 +19,7 @@ import {
   renderPools,
   renderProfile,
   renderRoutingMatrix,
+  renderSendModalShell,
   renderTopbar,
   renderWorktrees,
 } from "./render.js";
@@ -46,6 +47,11 @@ const state = {
 
   confirmCancelId: null,
   cancellingIds: new Set(),
+
+  sendModalOpen: false,
+  sendDraft: "",
+  sendDraftDirty: false,
+  sendingChat: false,
 
   lang: detectInitialLang(null), // "zh" | "en"
   langManual: false,
@@ -122,6 +128,7 @@ function mountShell() {
         </div>
       </main>
       <div class="toast" id="toast" role="status" aria-live="polite"></div>
+      ${renderSendModalShell()}
     </div>
   `;
 
@@ -148,8 +155,79 @@ function mountShell() {
   dom.profile = document.getElementById("profile");
   dom.inspector = document.getElementById("inspector");
   dom.toast = document.getElementById("toast");
+  dom.sendBackdrop = document.getElementById("send-modal-backdrop");
+  dom.sendTitleText = document.getElementById("send-modal-title-text");
+  dom.sendHint = document.getElementById("send-modal-hint");
+  dom.sendClose = document.getElementById("send-modal-close");
+  dom.sendTextarea = document.getElementById("send-draft-input");
+  dom.sendCancel = document.getElementById("send-modal-cancel");
+  dom.sendCopy = document.getElementById("send-modal-copy");
+  dom.sendCopyLabel = document.getElementById("send-modal-copy-label");
+  dom.sendConfirm = document.getElementById("send-modal-confirm");
+  dom.sendConfirmLabel = document.getElementById("send-modal-confirm-label");
 
   bindEvents();
+}
+
+function updateSendModalState() {
+  if (!dom.sendConfirm) return;
+  const sending = state.sendingChat;
+  const empty = !String(state.sendDraft || "").trim();
+  dom.sendConfirm.disabled = sending || empty;
+  dom.sendConfirmLabel.textContent = sending
+    ? t(state.lang, "sendModal.sending")
+    : t(state.lang, "sendModal.confirm");
+}
+
+/** Update modal labels in place without touching the textarea value or focus. */
+function applySendModalTexts() {
+  if (!dom.sendBackdrop) return;
+  const lang = state.lang;
+  dom.sendTitleText.textContent = t(lang, "sendModal.title");
+  dom.sendHint.textContent = t(lang, "sendModal.hint");
+  dom.sendClose.title = t(lang, "sendModal.close");
+  dom.sendClose.setAttribute("aria-label", t(lang, "sendModal.close"));
+  dom.sendCancel.textContent = t(lang, "sendModal.cancel");
+  dom.sendCopyLabel.textContent = t(lang, "sendModal.copyOnly");
+  dom.sendTextarea.setAttribute("aria-label", t(lang, "sendModal.inputLabel"));
+  updateSendModalState();
+}
+
+/** Reflect modal open state and draft into the persistent shell without stealing focus. */
+function syncSendModal() {
+  if (!dom.sendBackdrop) return;
+  dom.sendBackdrop.hidden = !state.sendModalOpen;
+  if (state.sendModalOpen && dom.sendTextarea.value !== state.sendDraft) {
+    dom.sendTextarea.value = state.sendDraft;
+  }
+  applySendModalTexts();
+}
+
+function regenerateSendDraftIfClean() {
+  if (!state.sendModalOpen || state.sendDraftDirty) return;
+  state.sendDraft = buildMarkdownSummary(state.snapshot, Date.now(), state.receivedAt, state.lang);
+  syncSendModal();
+}
+
+function openSendModal() {
+  if (!state.canMessage) return;
+  if (state.sendModalOpen) {
+    if (dom.sendTextarea) dom.sendTextarea.focus();
+    return;
+  }
+  state.sendDraft = buildMarkdownSummary(state.snapshot, Date.now(), state.receivedAt, state.lang);
+  state.sendDraftDirty = false;
+  state.sendModalOpen = true;
+  syncSendModal();
+  if (dom.sendTextarea) dom.sendTextarea.focus();
+}
+
+function closeSendModal() {
+  if (state.sendingChat) return;
+  if (!state.sendModalOpen) return;
+  state.sendModalOpen = false;
+  state.sendDraftDirty = false;
+  syncSendModal();
 }
 
 function applyDocumentLang() {
@@ -236,6 +314,9 @@ function render() {
   patch(dom.inspector, renderInspector(state, now));
   const nextInspBody = dom.inspector.querySelector(".insp-body");
   if (nextInspBody && prevInspScroll) nextInspBody.scrollTop = prevInspScroll;
+
+  // Never rebuild or reset the modal's editable textarea during auto-refresh.
+  syncSendModal();
 }
 
 /** 1-second smooth client-side ticker — updates durations & cooldown countdowns in place. */
@@ -286,6 +367,7 @@ function receiveSnapshot(snap) {
     const j = jobs.find((x) => x.jobId === id);
     if (!j || !isRunningStatus(j.status)) state.cancellingIds.delete(id);
   }
+  regenerateSendDraftIfClean();
   render();
 }
 
@@ -385,18 +467,47 @@ async function handleOpenFile(filePath) {
   }
 }
 
-async function handleSendToChat() {
-  if (!bridge || !state.canMessage) return;
-  const md = buildMarkdownSummary(state.snapshot, Date.now(), state.receivedAt, state.lang);
+async function handleConfirmSendChat() {
+  if (!bridge || !state.canMessage || state.sendingChat) return;
+  const text = String(state.sendDraft || "");
+  if (!text.trim()) return;
+  state.sendingChat = true;
+  syncSendModal();
   try {
-    await bridge.sendMessage(md);
+    await bridge.sendMessage(text);
+    state.sendingChat = false;
+    state.sendModalOpen = false;
+    state.sendDraftDirty = false;
+    syncSendModal();
     showToast(t(state.lang, "toast.sent"));
   } catch (err) {
+    state.sendingChat = false;
+    syncSendModal();
     showToast(t(state.lang, "toast.sendFailed", { msg: err?.message || err }));
   }
 }
 
 function bindEvents() {
+  // Editable summary draft — bound once to the persistent textarea
+  dom.sendTextarea.addEventListener("input", (e) => {
+    state.sendDraft = e.target.value;
+    state.sendDraftDirty = true;
+    updateSendModalState();
+  });
+
+  // Backdrop click closes modal when clicking outside the card
+  dom.sendBackdrop.addEventListener("click", (e) => {
+    if (e.target === dom.sendBackdrop) closeSendModal();
+  });
+
+  // Escape closes the review modal (unless a send is in flight)
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.sendModalOpen) {
+      e.preventDefault();
+      closeSendModal();
+    }
+  });
+
   // Search input — never replaced on re-render
   dom.jobSearch.addEventListener("input", (e) => {
     state.jobQuery = e.target.value;
@@ -429,7 +540,11 @@ function bindEvents() {
         state.lang = state.lang === "zh" ? "en" : "zh";
         state.langManual = true;
         applyDocumentLang();
+        if (state.sendModalOpen && !state.sendDraftDirty) {
+          state.sendDraft = buildMarkdownSummary(state.snapshot, Date.now(), state.receivedAt, state.lang);
+        }
         render();
+        syncSendModal();
         showToast(t(state.lang, "toast.langSwitched"));
         break;
       }
@@ -447,7 +562,16 @@ function bindEvents() {
         render();
         break;
       case "send-chat":
-        handleSendToChat();
+        openSendModal();
+        break;
+      case "close-send-modal":
+        closeSendModal();
+        break;
+      case "copy-send-draft":
+        copyText(state.sendDraft);
+        break;
+      case "confirm-send-chat":
+        handleConfirmSendChat();
         break;
       case "nav-tab":
         state.narrowTab = btn.getAttribute("data-tab") || "jobs";
@@ -513,7 +637,11 @@ async function boot() {
       if (!state.langManual && ctx?.locale) {
         state.lang = detectInitialLang(ctx);
         applyDocumentLang();
+        if (state.sendModalOpen && !state.sendDraftDirty) {
+          state.sendDraft = buildMarkdownSummary(state.snapshot, Date.now(), state.receivedAt, state.lang);
+        }
         render();
+        syncSendModal();
       }
     },
   };

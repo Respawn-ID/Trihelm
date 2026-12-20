@@ -246,6 +246,12 @@ test("MCP Apps: shipped monitor UI bundle ships bilingual switcher and no browse
   assert.ok(bundled.includes("toggle-lang"), "bundle must wire the language toggle");
   assert.ok(bundled.includes("btn-lang"), "bundle must style the language toggle");
 
+  // Safe send review modal hooks must exist in the shipped bundle.
+  assert.ok(bundled.includes("confirm-send-chat"), "bundle must include confirm-send-chat action");
+  assert.ok(bundled.includes("copy-send-draft"), "bundle must include copy-send-draft action");
+  assert.ok(bundled.includes("close-send-modal"), "bundle must include close-send-modal action");
+  assert.ok(bundled.includes("send-draft-input"), "bundle must include editable send draft textarea");
+
   // esbuild's default ASCII charset emits non-ASCII copy as \uXXXX escapes;
   // decode them so assertions match the runtime strings.
   const decoded = bundled.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) =>

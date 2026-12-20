@@ -1723,6 +1723,139 @@ button:disabled {
   transform: translateY(0);
 }
 
+/* ==================== SEND REVIEW MODAL ==================== */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  background: rgba(0, 0, 0, 0.45);
+  min-width: 0;
+  max-width: 100vw;
+  overflow: hidden;
+}
+
+.modal-backdrop[hidden] {
+  display: none;
+}
+
+.modal-card {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 520px;
+  max-height: calc(100vh - 24px);
+  min-width: 0;
+  background: var(--bg-1);
+  color: var(--tx-1);
+  border: 1px solid var(--bd-1);
+  border-radius: var(--r-lg);
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.32);
+  overflow: hidden;
+}
+
+.modal-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--bd-2);
+  background: var(--bg-1);
+  min-width: 0;
+}
+
+.modal-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--tx-1);
+  min-width: 0;
+}
+
+.modal-title .ic {
+  color: var(--accent);
+}
+
+.modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+}
+
+.modal-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--tx-2);
+}
+
+.modal-textarea {
+  width: 100%;
+  min-width: 0;
+  min-height: 210px;
+  max-height: 52vh;
+  resize: vertical;
+  padding: 9px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--bd-1);
+  background: var(--bg-2);
+  color: var(--tx-1);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  outline: none;
+  transition: border-color 0.12s;
+}
+
+.modal-textarea:focus {
+  border-color: var(--accent);
+}
+
+.modal-ft {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-top: 1px solid var(--bd-2);
+  background: var(--bg-2);
+  min-width: 0;
+}
+
+.modal-ft-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 480px) {
+  .modal-backdrop {
+    padding: 12px;
+  }
+  .modal-ft {
+    gap: 6px;
+  }
+  .modal-ft-right {
+    margin-left: 0;
+    flex: 1 1 100%;
+    justify-content: flex-end;
+  }
+}
+
 /* ==================== RESPONSIVE (< 900px AUX PANE) ==================== */
 @media (max-width: 899px) {
   .content {
