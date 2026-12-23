@@ -383,3 +383,325 @@ test("MCP external telemetry E2E: local Kimi wire.jsonl + ingest JSONL priced vi
   assert.ok(sourceIds.includes("kimi"));
   assert.ok(sourceIds.includes("ingest"));
 });
+
+const MOCK_KIMI_WIRE_ACP_SOURCE = `
+const readline = require("node:readline");
+const fs = require("node:fs");
+const path = require("node:path");
+
+let nextSession = 1;
+let wireDir = null;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+function ensureWireDir(sid) {
+  const dir = path.join(process.env.HOME, ".kimi-code", "sessions", "wd_mock", sid, "agents", "main");
+  fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, "wire.jsonl");
+}
+
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.id === undefined) return;
+
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "mock-kimi", version: "1.0.0" }, agentCapabilities: {} } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    const sid = "kimi-wire-resumed-sess";
+    wireDir = ensureWireDir(sid);
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: sid, configOptions: [] } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    wireDir = ensureWireDir(sid);
+    // Each turn appends 100 uncached + 20 cached input and 40 output tokens,
+    // and intentionally omits ACP usage so postTurnUsageReader reads wire.jsonl.
+    const entry = {
+      type: "context.append_loop_event",
+      time: Date.now(),
+      sessionId: sid,
+      event: {
+        type: "step.end",
+        model: "kimi-wire-test-model",
+        usage: { inputOther: 100, inputCacheRead: 20, output: 40 },
+      },
+    };
+    fs.appendFileSync(wireDir, JSON.stringify(entry) + "\\n", "utf8");
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+  send({ jsonrpc: "2.0", id: msg.id, result: {} });
+});
+`;
+
+test("MCP ACP E2E: hot-reloads profile.json for acp_run/acp_close/DAG without orchestrator_status and redacts public status", async (t) => {
+  const tmpDir = makeTempDir("trihelm-acp-hotreload-");
+  const { repoDir } = makeTempGitRepo({
+    prefix: "trihelm-acp-hotreload-repo-",
+    files: { "README.md": "# Hot reload\n" },
+  });
+  const scriptPath = path.join(tmpDir, "mock-acp-server.cjs");
+  fs.writeFileSync(scriptPath, MOCK_ACP_SOURCE, "utf8");
+  const profilePath = path.join(tmpDir, "profile.json");
+  const writeProfile = (acpAgents, extra = {}) =>
+    fs.writeFileSync(profilePath, JSON.stringify({ acpAgents, ...extra }), "utf8");
+
+  writeProfile({
+    "alpha-agent": {
+      label: "Alpha Agent",
+      command: scriptPath,
+      args: ["--secret-flag", "TOP_SECRET_ARG_VALUE"],
+      model: "mock-model-alpha",
+      family: "mock",
+      enabled: true,
+      maxConcurrency: 5,
+    },
+  });
+
+  const server = startMcpServer({
+    ...baseEnv(tmpDir, {
+      dshBin: path.join(tmpDir, "absent-dsh"),
+      zcodeBin: path.join(tmpDir, "absent-zcode"),
+      codexBin: path.join(tmpDir, "absent-codex"),
+    }),
+    CLAUDE_BIN: path.join(tmpDir, "absent-claude"),
+    HOME: tmpDir,
+    TRIHELM_PROFILE_FILE: profilePath,
+    TRIHELM_PRICING_DISABLE_FETCH: "0",
+  });
+
+  t.after(async () => {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(path.dirname(repoDir), { recursive: true, force: true });
+    } catch {}
+  });
+
+  await server.call("initialize", { protocolVersion: "2025-03-26" });
+
+  // orchestrator_status must strip raw args and strip secondaryUrls userinfo.
+  writeProfile(
+    {
+      "alpha-agent": {
+        label: "Alpha Agent",
+        command: scriptPath,
+        args: ["--secret-flag", "TOP_SECRET_ARG_VALUE"],
+        model: "mock-model-alpha",
+        family: "mock",
+        enabled: true,
+        maxConcurrency: 5,
+      },
+    },
+    { pricing: { secondaryUrls: ["http://user:TOP_SECRET_PASS@127.0.0.1:9/v1/models"] } }
+  );
+  const statusRes = await server.call("tools/call", {
+    name: "orchestrator_status",
+    arguments: {},
+  });
+  const statusText = statusRes.result.content[0].text;
+  assert.ok(!statusText.includes("TOP_SECRET_ARG_VALUE"), "status must not leak raw acp args");
+  assert.ok(!statusText.includes("TOP_SECRET_PASS"), "status must not leak secondaryUrls userinfo");
+  const status = JSON.parse(statusText);
+  const alphaStatus = status.acp.agents.find((a) => a.id === "alpha-agent");
+  assert.ok(alphaStatus, "expected alpha-agent in status.acp.agents");
+  assert.equal("args" in alphaStatus, false);
+  assert.equal(alphaStatus.command, path.basename(scriptPath));
+  assert.equal("args" in (status.profile.effective.acpAgents["alpha-agent"] || {}), false);
+  const pubUrls = status.profile.effective.pricing?.secondaryUrls || [];
+  for (const u of pubUrls) assert.ok(!u.includes("@"), `userinfo not stripped from ${u}`);
+
+  // Unstarted pool maxConcurrency reflects profile maxConcurrency (5).
+  const preSnap = await server.call("tools/call", {
+    name: "trihelm_monitor_snapshot",
+    arguments: {},
+  });
+  const prePool = preSnap.result.structuredContent.pools.find((p) => p.id === "acp:alpha-agent");
+  assert.equal(prePool.maxConcurrency, 5);
+
+  // DAG MCP schema must accept "acp:<agentId>" via oneOf pattern.
+  const listed = await server.call("tools/list", {});
+  const dagTool = listed.result.tools.find((tool) => tool.name === "dag_run");
+  const backendSchema = dagTool.inputSchema.properties.nodes.items.properties.backend;
+  assert.ok(Array.isArray(backendSchema.oneOf), "dag_run backend schema must use oneOf");
+  const patternEntry = backendSchema.oneOf.find((s) => s.pattern);
+  assert.ok(new RegExp(patternEntry.pattern).test("acp:beta-agent"));
+
+  // Hot-edit profile.json: disable alpha-agent, enable beta-agent. Do NOT call
+  // orchestrator_status between this write and the acp_run calls.
+  writeProfile({
+    "alpha-agent": {
+      command: scriptPath,
+      enabled: false,
+    },
+    "beta-agent": {
+      label: "Beta Agent",
+      command: scriptPath,
+      args: [],
+      model: "mock-model-alpha",
+      family: "mock",
+      enabled: true,
+      maxConcurrency: 4,
+    },
+  });
+
+  const disabledRes = await server.call("tools/call", {
+    name: "acp_run",
+    arguments: { agent: "alpha-agent", prompt: "should fail", cwd: repoDir, async: false },
+  });
+  assert.equal(disabledRes.result.isError, true, "alpha-agent disabled in hot profile must fail");
+
+  const betaRes = await callTool(server, "acp_run", {
+    agent: "beta-agent",
+    prompt: "hot-loaded beta turn",
+    cwd: repoDir,
+    async: false,
+  });
+  assert.ok(String(betaRes.response).includes("hot-loaded beta turn"));
+
+  // DAG dispatch with acp:<agentId> also hot-reloads profile.json: disable beta,
+  // re-add alpha with updated model, and run a DAG worker on acp:alpha-agent.
+  writeProfile({
+    "beta-agent": { command: scriptPath, enabled: false },
+    "alpha-agent": {
+      label: "Alpha Agent v2",
+      command: scriptPath,
+      args: [],
+      model: "mock-model-beta",
+      family: "mock",
+      enabled: true,
+      maxConcurrency: 2,
+    },
+  });
+  const dagRes = await callTool(server, "dag_run", {
+    cwd: repoDir,
+    async: false,
+    nodes: [
+      {
+        id: "w1",
+        kind: "worker",
+        prompt: "DAG hot-loaded alpha turn",
+        backend: "acp:alpha-agent",
+      },
+    ],
+  });
+  assert.equal(dagRes.status, "completed", `DAG should complete: ${JSON.stringify(dagRes)}`);
+});
+
+test("MCP ACP E2E: Kimi wire.jsonl postTurnUsageReader sums only current turn without cache double-count", async (t) => {
+  const tmpDir = makeTempDir("trihelm-kimi-wire-");
+  const { repoDir } = makeTempGitRepo({
+    prefix: "trihelm-kimi-wire-repo-",
+    files: { "README.md": "# Kimi wire\n" },
+  });
+  const scriptPath = path.join(tmpDir, "mock-kimi-wire.cjs");
+  fs.writeFileSync(scriptPath, MOCK_KIMI_WIRE_ACP_SOURCE, "utf8");
+  const profilePath = path.join(tmpDir, "profile.json");
+  fs.writeFileSync(
+    profilePath,
+    JSON.stringify({
+      acpAgents: {
+        kimi: {
+          label: "Mock Kimi",
+          command: scriptPath,
+          args: [],
+          enabled: true,
+          maxConcurrency: 1,
+        },
+      },
+    }),
+    "utf8"
+  );
+
+  const server = startMcpServer({
+    ...baseEnv(tmpDir, {
+      dshBin: path.join(tmpDir, "absent-dsh"),
+      zcodeBin: path.join(tmpDir, "absent-zcode"),
+      codexBin: path.join(tmpDir, "absent-codex"),
+    }),
+    CLAUDE_BIN: path.join(tmpDir, "absent-claude"),
+    HOME: tmpDir,
+    TRIHELM_PROFILE_FILE: profilePath,
+  });
+
+  t.after(async () => {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    try {
+      fs.rmSync(path.dirname(repoDir), { recursive: true, force: true });
+    } catch {}
+  });
+
+  await server.call("initialize", { protocolVersion: "2025-03-26" });
+
+  // Pre-seed an earlier historical turn well before startedAt: must NEVER be counted.
+  const wirePath = path.join(
+    tmpDir,
+    ".kimi-code",
+    "sessions",
+    "wd_mock",
+    "kimi-wire-resumed-sess",
+    "agents",
+    "main",
+    "wire.jsonl"
+  );
+  fs.mkdirSync(path.dirname(wirePath), { recursive: true });
+  fs.writeFileSync(
+    wirePath,
+    JSON.stringify({
+      type: "context.append_loop_event",
+      time: Date.now() - 60_000,
+      sessionId: "kimi-wire-resumed-sess",
+      event: {
+        type: "step.end",
+        model: "kimi-wire-test-model",
+        usage: { inputOther: 5000, inputCacheRead: 1000, output: 900 },
+      },
+    }) + "\n",
+    "utf8"
+  );
+
+  const turn1 = await callTool(server, "acp_run", {
+    agent: "kimi",
+    prompt: "turn 1",
+    cwd: repoDir,
+    async: false,
+  });
+  assert.equal(turn1.sessionId, "kimi-wire-resumed-sess");
+  // Exclusive buckets: inputTokens inclusive total = 120, uncached = 100, cached = 20, output = 40.
+  assert.equal(turn1.usage.inputTokens, 120, `turn1 inputTokens: ${JSON.stringify(turn1.usage)}`);
+  assert.equal(turn1.usage.cachedInputTokens, 20);
+  assert.equal(turn1.usage.outputTokens, 40);
+  // Check internal normalized uncached bucket is 100 (not 120).
+  assert.equal(turn1.usage.uncachedInputTokens, 100);
+
+  // Ensure wall clock advances at least 1ms so record index/timestamp advance cleanly.
+  await new Promise((r) => setTimeout(r, 20));
+  const turn2 = await callTool(server, "acp_run", {
+    agent: "kimi",
+    prompt: "turn 2",
+    cwd: repoDir,
+    sessionId: turn1.sessionId,
+    async: false,
+  });
+  assert.equal(turn2.sessionId, turn1.sessionId);
+  assert.equal(turn2.usage.inputTokens, 120, `turn2 inputTokens: ${JSON.stringify(turn2.usage)}`);
+  assert.equal(turn2.usage.cachedInputTokens, 20);
+  assert.equal(turn2.usage.outputTokens, 40);
+  assert.equal(turn2.usage.uncachedInputTokens, 100);
+
+  // Monitor snapshot todayByModel sums daily buckets: 240 input total, 40 cached, 80 output.
+  const snap = (await server.call("tools/call", { name: "trihelm_monitor_snapshot", arguments: {} }))
+    .result.structuredContent;
+  const row = snap.todayByModel.find((r) => r.origin === "orchestrated" && r.source === "acp:kimi");
+  assert.ok(row, `expected orchestrated kimi row, got ${JSON.stringify(snap.todayByModel)}`);
+  assert.equal(row.inputTokens, 240, `cumulative inputTokens must be 240, got ${row.inputTokens}`);
+  assert.equal(row.cachedInputTokens, 40, `cumulative cachedInputTokens must be 40`);
+  assert.equal(row.outputTokens, 80, `cumulative outputTokens must be 80`);
+});

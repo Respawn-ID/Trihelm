@@ -16,6 +16,7 @@ import {
   startMcpServer,
   writeMockCodex,
 } from "./helpers.mjs";
+import http from "node:http";
 
 const MONITOR_URI = "ui://trihelm/monitor.html";
 const MONITOR_MIME = "text/html;profile=mcp-app";
@@ -690,4 +691,300 @@ test("MCP Apps: missing TRIHELM_MONITOR_HTML file path falls back gracefully", a
     await server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("MCP Apps: monitor bundle APP_INFO version is 1.12.0", () => {
+  const bridgeSource = fs.readFileSync(
+    new URL("../../ui-src/monitor/src/bridge.js", import.meta.url),
+    "utf8"
+  );
+  assert.ok(bridgeSource.includes('version: "1.12.0"'), "bridge.js APP_INFO must be 1.12.0");
+  const bundled = fs.readFileSync(new URL("../ui/monitor.html", import.meta.url), "utf8");
+  assert.ok(
+    bundled.includes('version:"1.12.0"') || bundled.includes('version: "1.12.0"'),
+    "server/ui/monitor.html must embed APP_INFO version 1.12.0"
+  );
+});
+
+test("MCP Apps: unmatched external event without cliCostUsd yields costUsd/costSource null, and telemetry IDs dedupe local logs", async (t) => {
+  const tmpDir = makeTempDir("trihelm-monitor-dedup-");
+  const homeDir = path.join(tmpDir, "home");
+  const dataDir = path.join(homeDir, ".gemini", "antigravity", "plugin_data", "codex-dsh-orchestrator");
+  fs.mkdirSync(dataDir, { recursive: true });
+  const now = Date.now();
+
+  const d = new Date(now);
+  const y = String(d.getFullYear());
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  const codexDir = path.join(homeDir, ".codex", "sessions", y, m, day);
+  fs.mkdirSync(codexDir, { recursive: true });
+
+  // Orchestrated session/thread IDs recorded via TelemetryStore.recordCall
+  // (no job JSON files on disk, simulating sync/DAG history or pruned jobs).
+  const { TelemetryStore } = await import("../lib/telemetry.mjs");
+  const metricsPath = path.join(dataDir, "metrics.json");
+  const store = new TelemetryStore(metricsPath);
+  store.recordCall({
+    tool: "cc_run",
+    args: { prompt: "sync cc turn" },
+    ok: true,
+    result: { sessionId: "orch-cc-sess-durable-1" },
+    now,
+  });
+  store.recordCall({
+    tool: "codex_run",
+    args: { prompt: "sync codex turn" },
+    ok: true,
+    result: { threadId: "orch-codex-thread-durable-1" },
+    now,
+  });
+  store.recordCall({
+    tool: "acp_run",
+    args: { agent: "kimi", sessionId: "orch-dag-sess-durable-1" },
+    ok: true,
+    result: { sessionId: "orch-dag-sess-durable-1" },
+    now,
+  });
+  const ids = store.getTodayOrchestratedSessionIds(now);
+  assert.ok(ids.has("orch-cc-sess-durable-1"));
+  assert.ok(ids.has("orch-codex-thread-durable-1"));
+  assert.ok(ids.has("orch-dag-sess-durable-1"));
+
+  // Local Claude log mirroring orchestrated cc_run + DAG acp_run sessions.
+  const claudeDir = path.join(homeDir, ".claude", "projects", "-tmp-proj");
+  fs.mkdirSync(claudeDir, { recursive: true });
+  const claudeLine = (id, msgId) =>
+    JSON.stringify({
+      type: "assistant",
+      timestamp: new Date(now - 1000).toISOString(),
+      session_id: id,
+      message: {
+        id: msgId,
+        role: "assistant",
+        model: "claude-sonnet-4-5",
+        usage: { input_tokens: 100, output_tokens: 20 },
+      },
+    });
+  fs.writeFileSync(
+    path.join(claudeDir, "s1.jsonl"),
+    [
+      claudeLine("orch-cc-sess-durable-1", "msg-orch-1"),
+      claudeLine("orch-dag-sess-durable-1", "msg-orch-2"),
+      claudeLine("external-human-session-only", "msg-ext-1"),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  // Local Codex rollout mirroring orchestrated codex_run threadId.
+  fs.writeFileSync(
+    path.join(codexDir, `rollout-${now}-dedup.jsonl`),
+    [
+      JSON.stringify({
+        type: "session_meta",
+        timestamp: new Date(now - 1000).toISOString(),
+        payload: { id: "orch-codex-thread-durable-1", model: "gpt-5.2-codex" },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        timestamp: new Date(now - 900).toISOString(),
+        payload: {
+          type: "token_count",
+          info: { last_token_usage: { input_tokens: 300, output_tokens: 50 } },
+        },
+      }),
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  // Unpriced ingest external event without cliCostUsd -> must NOT become $0 CLI est.
+  const ingestPath = path.join(dataDir, "telemetry-events.jsonl");
+  fs.writeFileSync(
+    ingestPath,
+    JSON.stringify({
+      ts: now,
+      source: "external-gateway-ingest",
+      sourceLabel: "External Gateway Ingest",
+      model: "unpriced-external-model-zzz",
+      inputTokens: 5000,
+      outputTokens: 1000,
+      sessionId: "external-unpriced-ingest-session",
+    }) + "\n",
+    "utf8"
+  );
+
+  const profilePath = path.join(tmpDir, "profile.json");
+  fs.writeFileSync(
+    profilePath,
+    JSON.stringify({
+      monitor: { scanLocalSessions: true, ingestFile: ingestPath },
+      pricing: { autoDiscoverLocalGateway: false },
+    }),
+    "utf8"
+  );
+
+  const server = startMcpServer({
+    ...monitorEnv(tmpDir, {
+      HOME: homeDir,
+      TRIHELM_PROFILE_FILE: profilePath,
+      METRICS_FILE: metricsPath,
+      JOBS_DIR: path.join(dataDir, "jobs"),
+      TRIHELM_DISABLE_LOCAL_SCAN: "0",
+      TRIHELM_PRICING_DISABLE_FETCH: "1",
+    }),
+  });
+
+  t.after(async () => {
+    await server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await server.call("initialize", { protocolVersion: "2025-03-26" });
+  const res = await server.call("tools/call", {
+    name: "trihelm_monitor_snapshot",
+    arguments: {},
+  });
+  assert.notEqual(res.result.isError, true, res.result.content?.[0]?.text);
+  const snapshot = res.result.structuredContent;
+
+  // Orchestrated Claude/Codex sessions from telemetry must NOT appear as external rows.
+  const claudeExternal = snapshot.todayByModel.filter(
+    (row) => row.origin === "external" && row.source === "claude"
+  );
+  assert.equal(
+    claudeExternal.length,
+    1,
+    `only genuinely external Claude session should be counted: ${JSON.stringify(claudeExternal)}`
+  );
+  assert.equal(claudeExternal[0].calls, 1);
+  assert.equal(
+    snapshot.todayByModel.some(
+      (row) => row.origin === "external" && row.model === "gpt-5.2-codex"
+    ),
+    false,
+    "orchestrated codex threadId must be excluded from external Codex rows"
+  );
+
+  // Unmatched external event without cliCostUsd must have null cost fields.
+  const unpricedRow = snapshot.todayByModel.find(
+    (row) => row.origin === "external" && row.model === "unpriced-external-model-zzz"
+  );
+  assert.ok(unpricedRow, "expected unpriced external ingest row");
+  assert.equal(unpricedRow.costUsd, null);
+  assert.equal(unpricedRow.costSource, null);
+});
+
+test("MCP Apps: secondary pricing isolates in-flight A/B signatures and never submits explicit URLs twice", async (t) => {
+  const tmpDir = makeTempDir("trihelm-monitor-pricing-ab-");
+  const profilePath = path.join(tmpDir, "profile.json");
+  const requestsA = [];
+  const requestsB = [];
+  const catalogA = {
+    data: [
+      {
+        id: "gw-a-model",
+        owned_by: "gw-a",
+        pricing: { prompt: "0.000001", completion: "0.000002" },
+      },
+    ],
+  };
+  const catalogB = {
+    data: [
+      {
+        id: "gw-b-model-1",
+        owned_by: "gw-b",
+        pricing: { prompt: "0.000001", completion: "0.000002" },
+      },
+      {
+        id: "gw-b-model-2",
+        owned_by: "gw-b",
+        pricing: { prompt: "0.000001", completion: "0.000002" },
+      },
+    ],
+  };
+
+  const httpServer = http.createServer((req, res) => {
+    if (req.url === "/gw-a/v1/models") {
+      requestsA.push(req.url);
+      // Delay A so a concurrent profile switch to B overlaps with A in-flight.
+      setTimeout(() => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(catalogA));
+      }, 350);
+      return;
+    }
+    if (req.url === "/gw-b/v1/models") {
+      requestsB.push(req.url);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(catalogB));
+      return;
+    }
+    // Primary models.dev catalog sync.
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({}));
+  });
+  await new Promise((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${httpServer.address().port}`;
+
+  const writeProfileUrls = (urls) =>
+    fs.writeFileSync(
+      profilePath,
+      JSON.stringify({
+        monitor: { scanLocalSessions: false },
+        pricing: {
+          autoDiscoverLocalGateway: false,
+          sourceUrl: `${baseUrl}/models-dev`,
+          secondaryUrls: urls,
+        },
+      }),
+      "utf8"
+    );
+  writeProfileUrls([`${baseUrl}/gw-a/v1/models`]);
+
+  const server = startMcpServer({
+    ...monitorEnv(tmpDir, {
+      TRIHELM_PROFILE_FILE: profilePath,
+      TRIHELM_PRICING_CACHE_FILE: path.join(tmpDir, "models-dev-pricing.json"),
+      TRIHELM_PRICING_DISABLE_FETCH: "0",
+    }),
+  });
+
+  t.after(async () => {
+    await server.close();
+    await new Promise((resolve) => httpServer.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  await server.call("initialize", { protocolVersion: "2025-03-26" });
+  const snapCall = (refreshPricing) =>
+    server.call("tools/call", {
+      name: "trihelm_monitor_snapshot",
+      arguments: { refreshPricing },
+    });
+
+  // Start snapshot A (its /gw-a request takes 350ms to respond).
+  const pA = snapCall(true);
+  await new Promise((resolve) => setTimeout(resolve, 90));
+
+  // Switch profile to gateway B while A is still in-flight.
+  writeProfileUrls([`${baseUrl}/gw-b/v1/models`]);
+  const resB = await snapCall(true);
+  assert.notEqual(resB.result.isError, true);
+  assert.equal(
+    resB.result.structuredContent.pricing.secondaryModelCount,
+    2,
+    "concurrent snapshot B must fetch its own gateway B catalog rather than reusing A's in-flight promise"
+  );
+  assert.equal(requestsB.length, 1, "gateway B should be fetched exactly once");
+
+  // Finish A and confirm its late result did not overwrite B's cache.
+  const resA = await pA;
+  assert.notEqual(resA.result.isError, true);
+  assert.equal(requestsA.length, 1, "explicit secondaryUrls for A must not be fetched twice");
+
+  // Subsequent B snapshot with refreshPricing=false uses fresh B cache without refetching.
+  const resB2 = await snapCall(false);
+  assert.equal(resB2.result.structuredContent.pricing.secondaryModelCount, 2);
+  assert.equal(requestsB.length, 1);
+  assert.equal(requestsA.length, 1);
 });

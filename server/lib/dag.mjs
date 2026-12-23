@@ -1229,8 +1229,14 @@ function normalizeFamilyValue(value) {
 
 function familyForPool(families, backendName) {
   if (!families || typeof families !== "object") return null;
-  const raw = families[backendName];
-  if (typeof raw === "string" && raw.trim()) return normalizeFamilyValue(raw);
+  const direct = families[backendName];
+  if (typeof direct === "string" && direct.trim()) return normalizeFamilyValue(direct);
+  if (typeof backendName === "string" && backendName.startsWith("acp:")) {
+    const agentId = backendName.slice(4);
+    const byShort = families[agentId];
+    if (typeof byShort === "string" && byShort.trim()) return normalizeFamilyValue(byShort);
+    return null;
+  }
   return backendName === "codex" ? "openai" : "unknown";
 }
 
@@ -1303,7 +1309,14 @@ export function selectCrossFamilyReviewBackend({
       const backend = normalizeBackendName(raw);
       if (!backend) continue;
       if (backend === "codex" || backend === "dsh" || backend === "zcode" || backend === "cc") {
-        upstreamFamilies.add(familyForPool(families, backend));
+        upstreamFamilies.add(familyForPool(families, backend) || "unknown");
+      } else if (backend === "acp" || backend.startsWith("acp:")) {
+        const configuredFamily = familyForPool(families, backend);
+        upstreamFamilies.add(
+          configuredFamily && configuredFamily !== "unknown"
+            ? configuredFamily
+            : normalizeFamilyValue(inferModelFamily(typeof raw === "string" ? raw : ""))
+        );
       } else {
         upstreamFamilies.add(normalizeFamilyValue(inferModelFamily(typeof raw === "string" ? raw : "")));
       }
