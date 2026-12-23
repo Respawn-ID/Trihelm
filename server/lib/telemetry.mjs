@@ -4,6 +4,7 @@ import path from "node:path";
 import { normalizeTokenUsage } from "./pricing.mjs";
 
 const MAX_DAYS_RETAINED = 30;
+const MAX_ORCHESTRATED_SESSION_IDS_PER_DAY = 2000;
 const MAX_TASKS_RETAINED = 100;
 const MAX_LOOPS_RETAINED = 100;
 const TASK_TTL_MS = 24 * 60 * 60 * 1000;
@@ -703,11 +704,14 @@ export function resolveModelKey(tool, args = {}, result = null) {
             ? rawActiveModel.model
             : ""
         : "";
+  const selectedModelName =
+    typeof result?.selectedModel === "string" ? result.selectedModel.trim() : "";
   const resultModel =
-    typeof result?.model === "string" && result.model
-      ? result.model
-      : activeModelName;
-  const rawModel = args?.model || resultModel || envModel;
+    activeModelName ||
+    selectedModelName ||
+    (typeof result?.model === "string" && result.model ? result.model : "");
+  const rawModel =
+    isAcpTool && resultModel ? resultModel : args?.model || resultModel || envModel;
   const model =
     rawModel ||
     (backend === "dsh"
@@ -1017,6 +1021,7 @@ export class TelemetryStore {
       tasks: Object.create(null),
       loops: Object.create(null),
       routingStats: Object.create(null),
+      orchestratedSessions: Object.create(null),
     };
     if (!this.metricsPath || !fs.existsSync(this.metricsPath)) return empty;
     try {
@@ -1041,6 +1046,20 @@ export class TelemetryStore {
         const entry = sanitizeCooldownEntry(rawEntry);
         if (entry) cooldowns[key] = entry;
       }
+      const orchestratedSessions = Object.create(null);
+      const rawOrch = toNullProtoDict(parsed?.orchestratedSessions);
+      for (const [dayKey, list] of Object.entries(rawOrch)) {
+        if (!Array.isArray(list)) continue;
+        const clean = [];
+        const seen = new Set();
+        for (const item of list) {
+          if (typeof item !== "string" || !item || seen.has(item)) continue;
+          seen.add(item);
+          clean.push(item);
+          if (clean.length >= MAX_ORCHESTRATED_SESSION_IDS_PER_DAY) break;
+        }
+        if (clean.length > 0) orchestratedSessions[dayKey] = clean;
+      }
       return {
         version: 4,
         daily,
@@ -1048,6 +1067,7 @@ export class TelemetryStore {
         tasks,
         loops: toNullProtoDict(parsed?.loops),
         routingStats: readRoutingStats(parsed?.routingStats),
+        orchestratedSessions,
       };
     } catch {
       return empty;
@@ -1078,6 +1098,23 @@ export class TelemetryStore {
     while (days.length > MAX_DAYS_RETAINED) {
       const oldest = days.shift();
       delete state.daily[oldest];
+    }
+
+    if (!state.orchestratedSessions || typeof state.orchestratedSessions !== "object") {
+      state.orchestratedSessions = Object.create(null);
+    }
+    const cutoffDay = localDateKey(now - (MAX_DAYS_RETAINED - 1) * 24 * 60 * 60 * 1000);
+    for (const dayKey of Object.keys(state.orchestratedSessions)) {
+      if (dayKey < cutoffDay) {
+        delete state.orchestratedSessions[dayKey];
+        continue;
+      }
+      const list = state.orchestratedSessions[dayKey];
+      if (!Array.isArray(list) || list.length === 0) {
+        delete state.orchestratedSessions[dayKey];
+      } else if (list.length > MAX_ORCHESTRATED_SESSION_IDS_PER_DAY) {
+        state.orchestratedSessions[dayKey] = list.slice(-MAX_ORCHESTRATED_SESSION_IDS_PER_DAY);
+      }
     }
 
     for (const [k, entry] of Object.entries(state.cooldowns)) {
@@ -1617,6 +1654,33 @@ export class TelemetryStore {
     }
 
     state.daily[day][key] = bucket;
+
+    if (!state.orchestratedSessions || typeof state.orchestratedSessions !== "object") {
+      state.orchestratedSessions = Object.create(null);
+    }
+    if (!Array.isArray(state.orchestratedSessions[day])) {
+      state.orchestratedSessions[day] = [];
+    }
+    const sessionList = state.orchestratedSessions[day];
+    const sessionSet = new Set(sessionList);
+    const candidates = [
+      result?.sessionId,
+      result?.threadId,
+      args?.sessionId,
+      args?.threadId,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate !== "string") continue;
+      const id = candidate.trim();
+      if (!id || sessionSet.has(id)) continue;
+      sessionSet.add(id);
+      sessionList.push(id);
+      if (sessionList.length > MAX_ORCHESTRATED_SESSION_IDS_PER_DAY) {
+        const removed = sessionList.shift();
+        if (removed !== undefined) sessionSet.delete(removed);
+      }
+    }
+
     this.prune(state, now);
     if (persist) this.writeState(state);
 
@@ -1659,6 +1723,13 @@ export class TelemetryStore {
    */
   getTodayCallsByPool(now = Date.now()) {
     return aggregateTodayCallsByPool(this.readState(), now);
+  }
+
+  getTodayOrchestratedSessionIds(now = Date.now()) {
+    const day = localDateKey(now);
+    const state = this.readState();
+    const list = state.orchestratedSessions?.[day];
+    return new Set(Array.isArray(list) ? list.filter((id) => typeof id === "string" && id) : []);
   }
 
   getSummary(now = Date.now(), options = {}) {

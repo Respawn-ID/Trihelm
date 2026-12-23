@@ -3539,3 +3539,36 @@ test("DAG worker nodes validate and forward CC caps, scope hook, and checkpoint 
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("selectCrossFamilyReviewBackend consults poolFamilies['acp:x'] before regex inference", () => {
+  // Upstream acp:x is configured with family "openai" (which regex inference on
+  // the bare id "x" would never guess). Codex must be avoided when another
+  // family is available; with poolFamilies consulted it picks dsh.
+  const withMap = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["acp:x"],
+    availableBackends: { codex: true, dsh: true, zcode: false, cc: false },
+    preferredFallback: "codex",
+    poolFamilies: { "acp:x": "openai", codex: "openai", dsh: "deepseek" },
+  });
+  assert.equal(withMap.backend, "dsh");
+  assert.notEqual(withMap.sameFamilyFallback, true);
+
+  // Short key form poolFamilies["x"] must also resolve cleanly.
+  const shortKey = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["acp:x"],
+    availableBackends: { codex: true, dsh: true, zcode: false, cc: false },
+    preferredFallback: "codex",
+    poolFamilies: { x: "openai", codex: "openai", dsh: "deepseek" },
+  });
+  assert.equal(shortKey.backend, "dsh");
+
+  // When every available pool shares family "openai", report same-family fallback.
+  const fallback = selectCrossFamilyReviewBackend({
+    upstreamBackends: ["acp:x"],
+    availableBackends: { codex: true, dsh: false, zcode: false, cc: false },
+    preferredFallback: "codex",
+    poolFamilies: { "acp:x": "openai", codex: "openai" },
+  });
+  assert.equal(fallback.backend, "codex");
+  assert.equal(fallback.sameFamilyFallback, true);
+});

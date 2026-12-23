@@ -63,6 +63,7 @@ import {
   loadTrihelmProfile,
   resolveCodexModelAlias,
 } from "./lib/profile.mjs";
+import * as profileLib from "./lib/profile.mjs";
 import {
   calculateUsageCost,
   createPricingManager,
@@ -151,12 +152,17 @@ const PROFILE_FILE =
 const DATA_DIR = path.dirname(JOBS_DIR);
 const PLUGIN_DATA_DIR = DATA_DIR;
 
-async function readKimiPostTurnUsage({ sessionId } = {}) {
+const kimiWireHighWater = new Map();
+const KIMI_WIRE_HIGH_WATER_MAX_SESSIONS = 256;
+
+async function readKimiPostTurnUsage({ sessionId, startedAt } = {}) {
   if (typeof sessionId !== "string" || !sessionId.trim()) return null;
   const cleanId = sessionId.trim();
   if (cleanId.includes("/") || cleanId.includes("\\") || cleanId === "." || cleanId === "..") {
     return null;
   }
+  const startedMs = Number(startedAt);
+  const turnStartFloor = Number.isFinite(startedMs) && startedMs > 0 ? startedMs - 2000 : 0;
   try {
     const root = path.join(os.homedir(), ".kimi-code", "sessions");
     const candidates = [];
@@ -173,6 +179,7 @@ async function readKimiPostTurnUsage({ sessionId } = {}) {
           sessionIdFallback: cleanId,
         });
         if (!records.length) continue;
+        const hwm = kimiWireHighWater.get(cleanId) || { lastIndex: -1, lastTs: 0 };
         const total = {
           inputTokens: 0,
           uncachedInputTokens: 0,
@@ -183,24 +190,57 @@ async function readKimiPostTurnUsage({ sessionId } = {}) {
           costUsd: 0,
         };
         let hasCost = false;
-        for (const rec of records) {
-          total.cachedInputTokens += Number(rec.cachedInputTokens) || 0;
-          total.cacheCreationInputTokens += Number(rec.cacheCreationInputTokens) || 0;
-          total.uncachedInputTokens += Number(rec.inputTokens) || 0;
+        let maxIndex = hwm.lastIndex;
+        let maxTs = hwm.lastTs;
+        let counted = 0;
+        for (let i = 0; i < records.length; i += 1) {
+          const rec = records[i];
+          const ts = Number(rec.ts) || 0;
+          if (ts < turnStartFloor) continue;
+          if (i <= hwm.lastIndex) continue;
+          // parseKimiWireJsonl reports rec.inputTokens as already cache-inclusive
+          // (uncached + cacheRead + cacheWrite). Keep uncached in inputTokens here so
+          // downstream normalizeAcpUsage sums inputTokens + cached + cacheCreation once.
+          const cached = Number(rec.cachedInputTokens) || 0;
+          const cacheWrite = Number(rec.cacheCreationInputTokens) || 0;
+          const inputTotal = Number(rec.inputTokens) || 0;
+          const uncached = Math.max(0, inputTotal - cached - cacheWrite);
+          total.inputTokens += uncached;
+          total.uncachedInputTokens += uncached;
+          total.cachedInputTokens += cached;
+          total.cacheCreationInputTokens += cacheWrite;
           total.outputTokens += Number(rec.outputTokens) || 0;
           total.thinkingTokens += Number(rec.thinkingTokens) || 0;
           if (typeof rec.cliCostUsd === "number" && Number.isFinite(rec.cliCostUsd)) {
             total.costUsd += rec.cliCostUsd;
             hasCost = true;
           }
+          if (i > maxIndex) maxIndex = i;
+          if (ts > maxTs) maxTs = ts;
+          counted += 1;
         }
-        total.inputTokens =
-          total.uncachedInputTokens + total.cachedInputTokens + total.cacheCreationInputTokens;
+        if (counted > 0 || hwm.lastIndex < 0) {
+          kimiWireHighWater.set(cleanId, { lastIndex: maxIndex, lastTs: maxTs });
+          while (kimiWireHighWater.size > KIMI_WIRE_HIGH_WATER_MAX_SESSIONS) {
+            const oldest = kimiWireHighWater.keys().next().value;
+            kimiWireHighWater.delete(oldest);
+          }
+        }
+        if (counted === 0) return null;
         if (!hasCost) delete total.costUsd;
         return total;
       } catch {}
     }
     return null;
+  } catch {
+    return null;
+  }
+}
+
+async function readAcpAgentPostTurnUsage(agentId, ctx = {}) {
+  if (agentId !== "kimi") return null;
+  try {
+    return await readKimiPostTurnUsage(ctx);
   } catch {
     return null;
   }
@@ -212,14 +252,8 @@ const acpPoolRegistry = new AcpPoolRegistry({
   resolveTimeoutMs,
   truncate,
   log,
-  postTurnUsageReader: async ({ sessionId } = {}) => {
-    if (!sessionId) return null;
-    try {
-      return await readKimiPostTurnUsage({ sessionId });
-    } catch {
-      return null;
-    }
-  },
+  postTurnUsageReader: async ({ sessionId, startedAt, agentId } = {}) =>
+    readAcpAgentPostTurnUsage(agentId, { sessionId, startedAt }),
 });
 const externalTelemetryScanner = createExternalTelemetryScanner({
   dataDir: PLUGIN_DATA_DIR,
@@ -232,7 +266,15 @@ function loadCurrentProfile() {
     catalog: pricingManager?.getCatalog?.() || null,
   });
   try {
-    acpPoolRegistry.syncAgents(profile.effective?.acpAgents || {});
+    const rawAgents = profile.effective?.acpAgents || {};
+    const agentsForRegistry = {};
+    for (const [id, cfg] of Object.entries(rawAgents)) {
+      agentsForRegistry[id] = {
+        ...cfg,
+        postTurnUsageReader: (ctx = {}) => readAcpAgentPostTurnUsage(id, ctx),
+      };
+    }
+    acpPoolRegistry.syncAgents(agentsForRegistry);
   } catch (err) {
     log(`acpPoolRegistry.syncAgents warning: ${err?.message || err}`);
   }
@@ -257,7 +299,134 @@ let secondaryPricingCache = {
   fetchedAtMs: 0,
   catalog: null,
   inFlight: null,
+  generation: 0,
 };
+
+function secondaryPricingTargetKey(target) {
+  if (typeof target === "string") return target.trim();
+  if (target && typeof target === "object") {
+    return JSON.stringify({
+      url: String(target.url || "").trim(),
+      source: target.source || null,
+      token: target.token || null,
+    });
+  }
+  return String(target || "");
+}
+
+function stripUrlUserinfo(rawUrl) {
+  if (typeof rawUrl !== "string") return rawUrl;
+  try {
+    if (!/^https?:\/\//i.test(rawUrl.trim())) return rawUrl;
+    const parsed = new URL(rawUrl.trim());
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.toString();
+  } catch {
+    return rawUrl.replace(/^(https?:\/\/)[^@/\s]+@/i, "$1");
+  }
+}
+
+function sanitizeAcpAgentPublic(agent, effectiveAcpAgent = null) {
+  if (!agent || typeof agent !== "object") return agent;
+  const id = agent.id;
+  const cfg = effectiveAcpAgent || {};
+  const command =
+    typeof agent.command === "string"
+      ? path.basename(agent.command)
+      : typeof cfg.command === "string"
+        ? path.basename(cfg.command)
+        : agent.command ?? null;
+  const maxConcurrency =
+    agent.maxConcurrency ??
+    agent.stats?.maxConcurrency ??
+    cfg.maxConcurrency ??
+    null;
+  let publicStats = agent.stats || undefined;
+  if (publicStats && typeof publicStats === "object") {
+    const { args: _omitArgs, ...restStats } = publicStats;
+    publicStats = restStats;
+  }
+  return {
+    id,
+    label: agent.label ?? cfg.label ?? id,
+    command,
+    enabled: agent.enabled !== false,
+    available: agent.available === true,
+    model: agent.model ?? cfg.model ?? null,
+    defaultEffort: agent.defaultEffort ?? cfg.defaultEffort ?? null,
+    family: agent.family ?? cfg.family ?? null,
+    ...(maxConcurrency !== null ? { maxConcurrency } : {}),
+    ...(agent.source || cfg.source ? { source: agent.source || cfg.source } : {}),
+    ...(publicStats ? { stats: publicStats } : {}),
+  };
+}
+
+function sanitizePublicPricing(profilePricing = null) {
+  if (!profilePricing || typeof profilePricing !== "object") return profilePricing;
+  const out = { ...profilePricing };
+  if (Array.isArray(out.secondaryUrls)) {
+    out.secondaryUrls = out.secondaryUrls.map(stripUrlUserinfo);
+  }
+  if (out.secondaryUrls && !Array.isArray(out.secondaryUrls)) delete out.secondaryUrls;
+  return out;
+}
+
+function buildPublicRuntimeProfile(runtimeProfile) {
+  const upstreamSanitize =
+    typeof profileLib.sanitizePublicProfile === "function"
+      ? profileLib.sanitizePublicProfile
+      : null;
+  let base = runtimeProfile;
+  if (upstreamSanitize) {
+    try {
+      const sanitized = upstreamSanitize(runtimeProfile);
+      if (sanitized && typeof sanitized === "object") base = sanitized;
+    } catch {}
+  }
+  const cloneShallow = (obj) => (obj && typeof obj === "object" ? { ...obj } : obj);
+  const out = cloneShallow(base) || {};
+  if (base.effective && typeof base.effective === "object") {
+    out.effective = { ...base.effective };
+    if (base.effective.acpAgents && typeof base.effective.acpAgents === "object") {
+      out.effective.acpAgents = Object.fromEntries(
+        Object.entries(base.effective.acpAgents).map(([id, cfg]) => {
+          if (!cfg || typeof cfg !== "object") return [id, cfg];
+          const clean = sanitizeAcpAgentPublic({ ...cfg, stats: undefined }, cfg);
+          delete clean.stats;
+          if (cfg.defaultEffort === undefined || cfg.defaultEffort === null) {
+            delete clean.defaultEffort;
+          }
+          if (cfg.family === undefined || cfg.family === null) delete clean.family;
+          if (cfg.label === undefined) delete clean.label;
+          return [id, clean];
+        })
+      );
+    }
+    out.effective.pricing = sanitizePublicPricing(base.effective.pricing);
+  }
+  if (base.detected && typeof base.detected === "object" && base.detected.acpAgents) {
+    out.detected = { ...base.detected };
+    if (typeof base.detected.acpAgents === "object" && !Array.isArray(base.detected.acpAgents)) {
+      out.detected.acpAgents = Object.fromEntries(
+        Object.entries(base.detected.acpAgents).map(([id, cfg]) => {
+          if (!cfg || typeof cfg !== "object") return [id, cfg];
+          const clean = { ...cfg };
+          delete clean.args;
+          return [id, clean];
+        })
+      );
+    }
+  }
+  if (base.resolved && typeof base.resolved === "object") {
+    out.resolved = {
+      ...base.resolved,
+      ...(out.effective ? { effective: out.effective } : {}),
+      ...(out.detected ? { detected: out.detected } : {}),
+    };
+  }
+  return out;
+}
 
 async function getSecondaryPricingCatalog(
   profilePricing = null,
@@ -267,37 +436,53 @@ async function getSecondaryPricingCatalog(
     return null;
   }
   try {
-    const discovered =
-      profilePricing?.autoDiscoverLocalGateway !== false
-        ? discoverLocalGatewayPricingTargets()
-        : [];
+    const autoDiscover = profilePricing?.autoDiscoverLocalGateway !== false;
+    const discovered = autoDiscover ? discoverLocalGatewayPricingTargets() : [];
     const explicitUrls = Array.isArray(profilePricing?.secondaryUrls)
       ? profilePricing.secondaryUrls.filter((u) => typeof u === "string" && u.trim())
       : [];
     const targets = [...(Array.isArray(discovered) ? discovered : []), ...explicitUrls];
-    const signature = JSON.stringify(targets);
+    const canonicalUrls = Array.from(
+      new Set(targets.map(secondaryPricingTargetKey).filter(Boolean))
+    ).sort();
+    const signature = JSON.stringify({ targets: canonicalUrls, autoDiscoverLocalGateway: autoDiscover });
     const now = Date.now();
     const hasFreshCache =
       secondaryPricingCache.signature === signature &&
       secondaryPricingCache.catalog !== null &&
       now - secondaryPricingCache.fetchedAtMs < SECONDARY_PRICING_TTL_MS;
     if (!forceRefresh && hasFreshCache) return secondaryPricingCache.catalog;
-    if (secondaryPricingCache.inFlight) return secondaryPricingCache.inFlight;
+    if (
+      secondaryPricingCache.inFlight &&
+      secondaryPricingCache.inFlight.signature === signature
+    ) {
+      return await secondaryPricingCache.inFlight.promise;
+    }
 
-  const fetchPromise = (async () => {
-    try {
-      const catalog = await fetchSecondaryModelsPricing(targets, {
-        timeoutMs: 3000,
-        env: process.env,
-        profilePricing,
-      });
-        if (catalog && typeof catalog === "object") {
-          secondaryPricingCache = {
-            signature,
-            fetchedAtMs: Date.now(),
-            catalog,
-            inFlight: null,
-          };
+    const myGeneration = (secondaryPricingCache.generation || 0) + 1;
+    secondaryPricingCache.generation = myGeneration;
+
+    const fetchPromise = (async () => {
+      try {
+        // Pass explicit secondaryUrls only once (via targets); omit them from
+        // profilePricing so fetchSecondaryModelsPricing cannot queue them twice.
+        const pricingOpts =
+          profilePricing && typeof profilePricing === "object"
+            ? { ...profilePricing, secondaryUrls: [] }
+            : profilePricing;
+        const catalog = await fetchSecondaryModelsPricing(targets, {
+          timeoutMs: 3000,
+          env: process.env,
+          profilePricing: pricingOpts,
+        });
+        if (
+          catalog &&
+          typeof catalog === "object" &&
+          secondaryPricingCache.generation === myGeneration
+        ) {
+          secondaryPricingCache.signature = signature;
+          secondaryPricingCache.fetchedAtMs = Date.now();
+          secondaryPricingCache.catalog = catalog;
           return catalog;
         }
         return secondaryPricingCache.signature === signature
@@ -308,14 +493,23 @@ async function getSecondaryPricingCatalog(
         return secondaryPricingCache.signature === signature
           ? secondaryPricingCache.catalog
           : null;
+      } finally {
+        if (
+          secondaryPricingCache.inFlight?.promise === fetchPromise &&
+          secondaryPricingCache.generation === myGeneration
+        ) {
+          secondaryPricingCache.inFlight = null;
+        }
       }
     })();
-    secondaryPricingCache.inFlight = fetchPromise;
+    secondaryPricingCache.inFlight = {
+      signature,
+      generation: myGeneration,
+      promise: fetchPromise,
+    };
     return await fetchPromise;
   } catch {
     return null;
-  } finally {
-    secondaryPricingCache.inFlight = null;
   }
 }
 try {
@@ -1292,6 +1486,11 @@ async function runAcp(args, hooks = {}) {
 }
 
 async function handleAcpRun(args = {}, onProgress = null) {
+  try {
+    loadCurrentProfile();
+  } catch (err) {
+    log(`acp_run profile reload warning: ${err?.message || err}`);
+  }
   return dispatchBackendTool({
     toolName: "acp_run",
     toolArgs: args,
@@ -1303,6 +1502,11 @@ async function handleAcpRun(args = {}, onProgress = null) {
 }
 
 async function handleAcpClose(args = {}) {
+  try {
+    loadCurrentProfile();
+  } catch (err) {
+    log(`acp_close profile reload warning: ${err?.message || err}`);
+  }
   const agent = typeof args?.agent === "string" ? args.agent.trim() : "";
   if (!agent) throw new Error("`agent` (string) is required for acp_close.");
   const sessionId = typeof args?.sessionId === "string" ? args.sessionId.trim() : "";
@@ -2073,6 +2277,11 @@ async function executeDagWorker(node, ctx = {}) {
       `DAG worker node "${node?.id}" has no resolved backend (expected dsh, zcode, codex, cc, or acp).`
     );
   }
+  if (backend === "acp" || backend.startsWith("acp:")) {
+    try {
+      loadCurrentProfile();
+    } catch {}
+  }
   const toolName = dagToolForBackend(backend);
   const { callArgs, telemetryArgs } = buildDagCallArgs(node, ctx, backend);
   // Validate and cooldown-check before consuming a backend turn. A blocked
@@ -2089,6 +2298,11 @@ async function executeDagReview(node, ctx = {}) {
     throw new Error(
       `DAG review node "${node?.id}" has no resolved backend (expected dsh, zcode, codex, cc, or acp).`
     );
+  }
+  if (backend === "acp" || backend.startsWith("acp:")) {
+    try {
+      loadCurrentProfile();
+    } catch {}
   }
   const toolName = dagToolForBackend(backend);
   // Reviews always use a fresh read-only context: no sessionId/threadId is
@@ -2166,7 +2380,16 @@ const dagExecutor = new DagExecutor({
   createWorktree: createDagWorktree,
   isBackendAvailable: isDagBackendAvailable,
   getCodexReviewModel: () => getRuntimeProfile().effective.codex.dailyModel,
-  getPoolFamilies: () => getPoolFamilyMap(getRuntimeProfile().effective),
+  getPoolFamilies: () => {
+    const effective = getRuntimeProfile().effective;
+    const map = { ...getPoolFamilyMap(effective) };
+    for (const [id, cfg] of Object.entries(effective?.acpAgents || {})) {
+      if (cfg && typeof cfg.family === "string" && cfg.family.trim()) {
+        map[`acp:${id}`] = cfg.family.trim().toLowerCase();
+      }
+    }
+    return map;
+  },
   spillOutput: spillLargeOutput,
 });
 
@@ -2992,7 +3215,7 @@ async function checkStatus(args = {}) {
       versionProbe: null,
       pool: ccPool.getPoolStats(),
     },
-    acp: { agents: acpPoolRegistry.listAgents() },
+    acp: { agents: [] },
     externalTelemetry: {
       scanLocalSessions: getRuntimeProfile().effective?.monitor?.scanLocalSessions !== false,
       sources: ["claude", "kimi", "dsh", "codex"],
@@ -3164,9 +3387,14 @@ async function checkStatus(args = {}) {
     (backend) => backend === "cc" || backend === "dsh" || backend === "zcode"
   );
   result.profile = {
-    ...runtimeProfile,
+    ...buildPublicRuntimeProfile(runtimeProfile),
     availableBackends,
     activeCodingPools,
+  };
+  result.acp = {
+    agents: acpPoolRegistry
+      .listAgents()
+      .map((a) => sanitizeAcpAgentPublic(a, runtimeProfile.effective?.acpAgents?.[a.id])),
   };
 
   const profilePricing = runtimeProfile.effective?.pricing || {};
@@ -3176,12 +3404,7 @@ async function checkStatus(args = {}) {
   result.pricing = pricingManager.getStatus(profilePricing);
   try {
     const now = Date.now();
-    const knownIds = new Set();
-    for (const j of collectMonitorRawJobs()) {
-      for (const s of [j?.result?.sessionId, j?.progress?.sessionId, j?.meta?.sessionId]) {
-        if (typeof s === "string" && s) knownIds.add(s);
-      }
-    }
+    const knownIds = collectKnownOrchestratedSessionIds(now);
     const scan = externalTelemetryScanner.scan({
       now,
       monitorConfig: runtimeProfile.effective?.monitor || {},
@@ -3566,8 +3789,10 @@ const DAG_NODE_PROPERTIES = {
   },
   prompt: { type: "string", description: "Worker/review prompt. Supports {{nodes.<id>.<field>}} interpolation." },
   backend: {
-    type: "string",
-    enum: ["auto", "dsh", "zcode", "codex", "cc", "acp"],
+    oneOf: [
+      { type: "string", enum: ["auto", "dsh", "zcode", "codex", "cc", "acp"] },
+      { type: "string", pattern: "^acp:[a-z0-9][a-z0-9._-]{0,63}$" },
+    ],
     description:
       "Worker backend (auto routes through weighted pool scoring; worker defaults to auto). Review backend accepts auto/codex/dsh/zcode/cc/acp. Also accepts 'acp:<agentId>' or 'acp' with `agent`.",
   },
@@ -4448,6 +4673,37 @@ function collectMonitorRawJobs() {
   return Array.from(merged.values());
 }
 
+function collectKnownOrchestratedSessionIds(now = Date.now()) {
+  const knownIds = new Set();
+  try {
+    const fromTelemetry = telemetry.getTodayOrchestratedSessionIds(now);
+    if (fromTelemetry && typeof fromTelemetry[Symbol.iterator] === "function") {
+      for (const id of fromTelemetry) {
+        if (typeof id === "string" && id) knownIds.add(id);
+      }
+    }
+  } catch (err) {
+    log(`telemetry orchestrated session lookup warning: ${err?.message || err}`);
+  }
+  let rawJobs = [];
+  try {
+    rawJobs = collectMonitorRawJobs();
+  } catch {}
+  for (const j of rawJobs) {
+    for (const id of [
+      j?.result?.sessionId,
+      j?.result?.threadId,
+      j?.progress?.sessionId,
+      j?.progress?.threadId,
+      j?.meta?.sessionId,
+      j?.meta?.threadId,
+    ]) {
+      if (typeof id === "string" && id) knownIds.add(id);
+    }
+  }
+  return knownIds;
+}
+
 function compactMonitorUsage(usage) {
   const normalized = normalizeTokenUsage(usage);
   if (!normalized) return null;
@@ -4777,7 +5033,15 @@ function normalizeMonitorJob(raw, now = Date.now(), pricingContext = null) {
     typeof value === "string" ? truncateHard(value, max) : value ?? null;
   const usage = compactMonitorUsage(result?.usage);
   if (usage) {
-    const pricingModelKey = meta.model || result?.model || activeModel || null;
+    const isAcpJob = raw.tool === "acp_run" || String(raw.tool || "").startsWith("acp:");
+    const confirmedAcpModel =
+      isAcpJob && typeof activeModel === "string" && activeModel
+        ? activeModel
+        : isAcpJob && typeof result?.selectedModel === "string" && result.selectedModel
+          ? result.selectedModel
+          : null;
+    const pricingModelKey =
+      confirmedAcpModel || meta.model || result?.model || activeModel || null;
     applyUsagePricing(
       usage,
       pricingModelKey,
@@ -5221,12 +5485,7 @@ async function buildMonitorSnapshot({
   };
 
   const rawJobs = collectMonitorRawJobs();
-  const knownOrchestratedSessionIds = new Set();
-  for (const j of rawJobs) {
-    for (const sid of [j?.result?.sessionId, j?.progress?.sessionId, j?.meta?.sessionId]) {
-      if (typeof sid === "string" && sid) knownOrchestratedSessionIds.add(sid);
-    }
-  }
+  const knownOrchestratedSessionIds = collectKnownOrchestratedSessionIds(now);
   let externalScan = { todayByModel: {}, todayCallsBySource: {}, sources: [] };
   try {
     externalScan =
@@ -5416,8 +5675,12 @@ async function buildMonitorSnapshot({
       }
     }
     if (costUsd === null && fallbackToCliCost) {
-      const cliCost = Number(row.cliCostUsd);
-      if (Number.isFinite(cliCost) && cliCost >= 0) {
+      const cliCost = row.cliCostUsd;
+      const hasValidCliCost =
+        typeof cliCost === "number" &&
+        Number.isFinite(cliCost) &&
+        (cliCost > 0 || (row.hasCliCost === true && cliCost === 0));
+      if (hasValidCliCost) {
         costUsd = cliCost;
         costSource = "cli";
       }
@@ -5568,7 +5831,11 @@ async function buildMonitorSnapshot({
       available: a.available,
       family: a.family || "unknown",
       version: null,
-      maxConcurrency: a.stats?.maxConcurrency ?? a.maxConcurrency ?? 3,
+      maxConcurrency:
+        a.maxConcurrency ??
+        a.stats?.maxConcurrency ??
+        effectiveProfile.acpAgents?.[a.id]?.maxConcurrency ??
+        3,
       busyWorkers: a.stats?.busyWorkers ?? 0,
       queuedWaiters: a.stats?.queuedWaiters ?? 0,
       boundSessions: a.stats?.boundSessions ?? 0,

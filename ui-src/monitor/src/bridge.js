@@ -3,7 +3,7 @@
 // auto-resize and message validation.
 import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 
-const APP_INFO = { name: "Trihelm Monitor", version: "1.11.0" };
+const APP_INFO = { name: "Trihelm Monitor", version: "1.12.0" };
 
 // Minimal Standard Schema (v1) passthrough used to type the result of the
 // Antigravity-specific `toggle-aux-pane` request (not part of the SDK schema).
