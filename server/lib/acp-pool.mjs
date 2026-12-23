@@ -1260,6 +1260,10 @@ export class GenericAcpClient {
           } else {
             activeModel = out || resolved.value;
           }
+          configOptions =
+            this.sessionConfigs.get(sessionId)?.configOptions ||
+            session.configOptions ||
+            configOptions;
         }
       }
 
@@ -1279,6 +1283,10 @@ export class GenericAcpClient {
         if (out && typeof out === "object" && out.warning && thinkingResolved.note) {
           modelSwitchNote = modelSwitchNote ? `${modelSwitchNote} ${out.warning}` : out.warning;
         }
+        configOptions =
+          this.sessionConfigs.get(sessionId)?.configOptions ||
+          session.configOptions ||
+          configOptions;
       } else if (thinkingResolved.note && requestedEffort && !thinkingResolved.matched) {
         this.log(`[${this.workerId}] ${thinkingResolved.note}`);
       }
@@ -1287,6 +1295,10 @@ export class GenericAcpClient {
       // forbiddenPaths scope enforcement, prefer interactive default/ask so
       // session/request_permission callbacks stay active; only unrestricted
       // allow_all may switch into unattended yolo/auto/bypass modes.
+      configOptions =
+        this.sessionConfigs.get(sessionId)?.configOptions ||
+        session.configOptions ||
+        configOptions;
       const restrictiveTurn = hasRestrictiveScope(args, effectiveScope, permissionPolicy);
       const modePolicy = restrictiveTurn ? "read_only" : permissionPolicy;
       const updateCachedMode = (targetModeId) => {
@@ -1305,7 +1317,9 @@ export class GenericAcpClient {
         }
       };
       const currentModeValue = () => {
-        const freshOpt = findModeOption(configOptions);
+        const latestOpts =
+          this.sessionConfigs.get(sessionId)?.configOptions || configOptions;
+        const freshOpt = findModeOption(latestOpts);
         return (
           freshOpt?.currentValue ??
           this.sessionConfigs.get(sessionId)?.modes?.currentModeId ??
@@ -1334,13 +1348,26 @@ export class GenericAcpClient {
           signal,
           "mode"
         );
+        configOptions =
+          this.sessionConfigs.get(sessionId)?.configOptions ||
+          session.configOptions ||
+          configOptions;
         if (out && typeof out === "object" && out.warning) {
           this.log(`[${this.workerId}] ${out.warning}`);
-          if (modePolicy === "read_only" && isUnattendedModeValue(currentModeValue())) {
+          if (modePolicy === "read_only") {
             throw failClosedError(out.warning);
           }
         } else {
           updateCachedMode(out || modeResolved.value);
+          if (
+            modePolicy === "read_only" &&
+            String(currentModeValue() || "").toLowerCase() !==
+              String(modeResolved.value).toLowerCase()
+          ) {
+            throw failClosedError(
+              `requested interactive mode '${modeResolved.value}' but session remained in '${currentModeValue()}'`
+            );
+          }
         }
       } else if (!modeOpt && (session.modes || this.sessionConfigs.get(sessionId)?.modes) && Array.isArray((this.sessionConfigs.get(sessionId)?.modes || session.modes).availableModes)) {
         // Legacy ACP `session/set_mode` fallback when modes are not in configOptions.
@@ -1359,12 +1386,8 @@ export class GenericAcpClient {
             updateCachedMode(legacyMode.value);
           } catch (err) {
             if (err?.name === "AbortError" || err?.timedOut) throw err;
-            const stillMode = currentModeValue();
-            if (modePolicy === "read_only" && (isUnattendedModeValue(stillMode) || isUnattendedModeValue(modesState.currentModeId))) {
-              throw failClosedError(err?.message || String(err));
-            }
             if (modePolicy === "read_only") {
-              this.log(`[${this.workerId}] Legacy session/set_mode failed: ${err?.message || err}`);
+              throw failClosedError(err?.message || String(err));
             }
           }
         }

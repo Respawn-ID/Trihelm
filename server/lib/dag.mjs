@@ -3308,13 +3308,22 @@ export class DagExecutor {
     const backends = [];
     for (const ancestorId of this._ancestorIds(state, nodeSpec.id)) {
       const ancestor = state.nodes[ancestorId];
-      if (
-        ancestor &&
-        ancestor.kind === "worker" &&
-        ancestor.backend &&
-        ancestor.backend !== "auto"
-      ) {
-        backends.push(ancestor.backend);
+      if (!ancestor || ancestor.kind !== "worker") continue;
+      const specNode = state.spec?.nodes?.find((n) => n.id === ancestorId) || null;
+      const rawResolved =
+        typeof ancestor.resolvedBackend === "string" && ancestor.resolvedBackend.trim()
+          ? ancestor.resolvedBackend.trim()
+          : null;
+      let candidate = rawResolved || ancestor.backend;
+      if (candidate === "acp") {
+        const agent =
+          (typeof ancestor.agent === "string" && ancestor.agent.trim()) ||
+          (typeof specNode?.agent === "string" && specNode.agent.trim()) ||
+          "";
+        if (agent) candidate = `acp:${agent}`;
+      }
+      if (candidate && candidate !== "auto") {
+        backends.push(candidate);
       }
     }
     return backends;

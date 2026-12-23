@@ -669,7 +669,17 @@ function dirExists(dirPath) {
 }
 
 function kimiSessionIdFromDir(filePath) {
-  let dir = path.dirname(filePath);
+  // Standard layout: <root>/.../sessions/<wd>/<sessionId>/agents/<agent>/wire.jsonl
+  const agentDir = path.dirname(filePath);
+  const agentsDir = path.dirname(agentDir);
+  if (path.basename(agentsDir) === "agents") {
+    const sessionDir = path.dirname(agentsDir);
+    const sessionName = path.basename(sessionDir);
+    if (sessionName && sessionName !== "." && sessionName !== path.sep) {
+      return sessionName;
+    }
+  }
+  let dir = agentDir;
   for (let i = 0; i < 6; i += 1) {
     const base = path.basename(dir);
     if (base.startsWith("session_")) return base;
@@ -677,7 +687,7 @@ function kimiSessionIdFromDir(filePath) {
     if (parent === dir) break;
     dir = parent;
   }
-  return path.basename(path.dirname(filePath));
+  return path.basename(agentDir);
 }
 
 function readFileContentSafe(filePath, maxBytes) {

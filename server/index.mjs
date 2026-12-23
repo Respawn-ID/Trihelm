@@ -162,7 +162,7 @@ async function readKimiPostTurnUsage({ sessionId, startedAt } = {}) {
     return null;
   }
   const startedMs = Number(startedAt);
-  const turnStartFloor = Number.isFinite(startedMs) && startedMs > 0 ? startedMs - 2000 : 0;
+  const turnStartFloor = Number.isFinite(startedMs) && startedMs > 0 ? startedMs : 0;
   try {
     const root = path.join(os.homedir(), ".kimi-code", "sessions");
     const candidates = [];
@@ -266,7 +266,7 @@ function loadCurrentProfile() {
     catalog: pricingManager?.getCatalog?.() || null,
   });
   try {
-    const rawAgents = profile.effective?.acpAgents || {};
+    const rawAgents = profile.runtimeAcpAgents || profile.effective?.acpAgents || {};
     const agentsForRegistry = {};
     for (const [id, cfg] of Object.entries(rawAgents)) {
       agentsForRegistry[id] = {
@@ -475,14 +475,12 @@ async function getSecondaryPricingCatalog(
           env: process.env,
           profilePricing: pricingOpts,
         });
-        if (
-          catalog &&
-          typeof catalog === "object" &&
-          secondaryPricingCache.generation === myGeneration
-        ) {
-          secondaryPricingCache.signature = signature;
-          secondaryPricingCache.fetchedAtMs = Date.now();
-          secondaryPricingCache.catalog = catalog;
+        if (catalog && typeof catalog === "object") {
+          if (secondaryPricingCache.generation === myGeneration) {
+            secondaryPricingCache.signature = signature;
+            secondaryPricingCache.fetchedAtMs = Date.now();
+            secondaryPricingCache.catalog = catalog;
+          }
           return catalog;
         }
         return secondaryPricingCache.signature === signature

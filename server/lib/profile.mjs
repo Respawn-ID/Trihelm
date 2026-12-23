@@ -675,6 +675,20 @@ function redactAcpArgs(args) {
       out.push(arg.replace(/((?:key|api[-_]?key|token|secret|password|passwd)\s*=\s*)([^\s,;]+)/gi, "$1[REDACTED]"));
       continue;
     }
+    // Authorization / Proxy-Authorization headers and Bearer/Basic tokens.
+    if (/^\s*(?:proxy-)?authorization\s*:/i.test(arg)) {
+      out.push(arg.replace(/^(\s*(?:proxy-)?authorization\s*:\s*)(.*)$/i, "$1[REDACTED]"));
+      continue;
+    }
+    if (/\b(?:bearer|basic)\s+\S+/i.test(arg)) {
+      out.push(arg.replace(/(\b(?:bearer|basic)\s+)(\S+)/gi, "$1[REDACTED]"));
+      continue;
+    }
+    // Credential-bearing URLs (userinfo or query parameters).
+    if (/^https?:\/\/[^/\s]+@/i.test(arg) || /^https?:\/\/\S+\?\S*(?:key|token|secret|auth|password)/i.test(arg)) {
+      out.push(sanitizeSecondaryUrl(arg) || "[REDACTED]");
+      continue;
+    }
     const flagMatch = SENSITIVE_FLAG_RE.exec(arg);
     if (flagMatch) {
       if (flagMatch[2] !== undefined) {
@@ -1214,33 +1228,46 @@ export function sanitizePublicProfile(input) {
   if (!input || typeof input !== "object") return input ?? null;
   const isWrapper =
     input.effective && typeof input.effective === "object" && !Array.isArray(input.effective);
+  const stripArgsFromAgents = (agentsMap) => {
+    if (!agentsMap || typeof agentsMap !== "object") return;
+    for (const agent of Object.values(agentsMap)) {
+      if (agent && typeof agent === "object") delete agent.args;
+    }
+  };
   const cleanEffective = (eff) => {
     if (!eff || typeof eff !== "object") return eff;
     const copy = JSON.parse(JSON.stringify(eff));
-    if (copy.acpAgents && typeof copy.acpAgents === "object") {
-      for (const agent of Object.values(copy.acpAgents)) {
-        if (agent && typeof agent === "object") delete agent.args;
+    stripArgsFromAgents(copy.acpAgents);
+    if (copy.pricing && typeof copy.pricing === "object") {
+      if (typeof copy.pricing.sourceUrl === "string") {
+        copy.pricing.sourceUrl = sanitizeSecondaryUrl(copy.pricing.sourceUrl);
+      }
+      if (Array.isArray(copy.pricing.secondaryUrls)) {
+        copy.pricing.secondaryUrls = copy.pricing.secondaryUrls
+          .map((u) => (typeof u === "string" ? sanitizeSecondaryUrl(u) : null))
+          .filter((u) => typeof u === "string" && u.length > 0);
       }
     }
-    if (Array.isArray(copy.pricing?.secondaryUrls)) {
-      copy.pricing.secondaryUrls = copy.pricing.secondaryUrls.map((u) =>
-        typeof u === "string" ? sanitizeSecondaryUrl(u) || u : u
-      );
-    }
+    return copy;
+  };
+  const cleanDetected = (det) => {
+    if (!det || typeof det !== "object") return det;
+    const copy = JSON.parse(JSON.stringify(det));
+    stripArgsFromAgents(copy.acpAgents);
     return copy;
   };
   if (!isWrapper) return cleanEffective(input);
   const out = JSON.parse(
-    JSON.stringify({ ...input, effective: undefined, resolved: undefined, detected: undefined })
+    JSON.stringify({ ...input, effective: undefined, resolved: undefined, detected: undefined, runtimeAcpAgents: undefined })
   );
   out.effective = cleanEffective(input.effective);
   if (input.detected && typeof input.detected === "object") {
-    const det = JSON.parse(JSON.stringify(input.detected));
-    out.detected = det;
+    out.detected = cleanDetected(input.detected);
   }
   if (input.resolved && typeof input.resolved === "object") {
     const res = { ...input.resolved };
     if (res.effective) res.effective = cleanEffective(res.effective);
+    if (res.detected) res.detected = cleanDetected(res.detected);
     delete res.runtimeAcpAgents;
     out.resolved = JSON.parse(JSON.stringify(res));
   }

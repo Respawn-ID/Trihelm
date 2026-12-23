@@ -259,7 +259,11 @@ export class WorkerPool {
     if (owners.length > 0) {
       // Prefer the slot that is actively leasing this session, then any owner.
       const owner = owners.find((slot) => slot.busy) || owners[0];
-      if (!owner.busy && !queuedForSession) {
+      let busyNow = 0;
+      for (const s of this.slots.values()) {
+        if (s.busy) busyNow += 1;
+      }
+      if (!owner.busy && !queuedForSession && busyNow < this.maxConcurrency) {
         owner.busy = true;
         owner.activeSessionId = sid;
         this.activeLeases.set(sid, owner.id);
@@ -511,6 +515,22 @@ export class WorkerPool {
       }
       chosenIndex = i;
       break;
+    }
+
+    let otherBusySlots = 0;
+    for (const s of this.slots.values()) {
+      if (s.id !== slot.id && s.busy) otherBusySlots += 1;
+    }
+
+    if (otherBusySlots >= this.maxConcurrency) {
+      // Concurrency cap was lowered while slots were busy: do NOT hand off this
+      // slot to a waiter while other busy workers already saturate the new cap.
+      slot.busy = false;
+      clearSlotLeases();
+      if (typeof this.retireExcessIdleSlots === "function") {
+        this.retireExcessIdleSlots();
+      }
+      return;
     }
 
     if (chosenIndex !== -1) {

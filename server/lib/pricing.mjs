@@ -317,21 +317,27 @@ function buildCandidateStems(rawModel) {
     if (stems.some((existing) => existing.toLowerCase() === trimmed.toLowerCase())) return;
     stems.push(trimmed);
   };
-  add(cleaned);
-  if (typeof rawModel === "string" && /:(?:free|plan)\b/i.test(rawModel)) {
+  // Prioritize original decoded tagged provider/model (e.g. `res/xyz:free` or
+  // `["res","xyz:free"]`) BEFORE the cleaned stem so exact-key lookup matches
+  // free/plan variants instead of falling back to a paid entry first.
+  if (typeof rawModel === "string") {
     const rawTrimmed = rawModel.trim();
-    if (rawTrimmed.toLowerCase() !== cleaned.toLowerCase()) add(rawTrimmed);
+    if (rawTrimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(rawTrimmed);
+        if (Array.isArray(parsed) && parsed.length >= 2) {
+          const p0 = String(parsed[0] || "").trim();
+          const p1 = String(parsed[1] || "").trim();
+          if (p0 && p1) add(`${p0}/${p1}`);
+          if (p1) add(p1);
+        }
+      } catch {}
+    } else if (/:(?:free|plan)\b/i.test(rawTrimmed)) {
+      const noBracket = rawTrimmed.replace(/\[[^\]]*\]/g, "").trim();
+      if (noBracket && noBracket.toLowerCase() !== cleaned.toLowerCase()) add(noBracket);
+    }
   }
-  // Also expose inner model segment of tuple-derived `provider/model` strings.
-  if (typeof rawModel === "string" && rawModel.trim().startsWith("[")) {
-    try {
-      const parsed = JSON.parse(rawModel.trim());
-      if (Array.isArray(parsed) && parsed.length >= 2) {
-        add(String(parsed[1] || ""));
-        add(`${parsed[0]}/${parsed[1]}`);
-      }
-    } catch {}
-  }
+  add(cleaned);
   add(stripGatewayPrefixes(cleaned));
   // Generate every trailing slash-separated suffix (for arbitrary multi-segment
   // gateway prefixes like `a/b/c/model-id`), plus gateway-prefix-stripped forms.
@@ -849,7 +855,13 @@ export function inferCatalogModelFamily(rawModel, catalog) {
     if (hit) {
       const provider = String(hit.entry.provider || "").trim().toLowerCase();
       if (CANONICAL_FAMILY_MAP[provider]) return CANONICAL_FAMILY_MAP[provider];
-      if (!GENERIC_PROVIDER_NAMES.has(provider)) return provider;
+      // For third-party resellers (e.g. opencode-go, openrouter), derive family
+      // from the model identifier/name rather than labeling the model by reseller.
+      const fromEntry = inferModelFamilyRegex(
+        `${hit.entry.canonicalId || ""} ${hit.entry.id || ""} ${hit.entry.name || ""} ${rawModel}`
+      );
+      if (fromEntry !== "unknown") return fromEntry;
+      if (provider && !GENERIC_PROVIDER_NAMES.has(provider)) return provider;
     }
   }
   return inferModelFamilyRegex(rawModel);
@@ -1183,7 +1195,7 @@ export function createPricingManager({
     const sourceUrl = resolveSourceUrl(pricing, defaultUrl, env);
     return {
       source: "models.dev",
-      sourceUrl,
+      sourceUrl: sanitizeSecondaryUrl(sourceUrl),
       cacheFile: cacheFile || null,
       autoSync: pricing.autoSync !== false,
       ttlHours: resolveTtlHours(pricing),
@@ -1562,30 +1574,121 @@ export function discoverLocalGatewayPricingTargets({
           const unquoted = v.split("#")[0].trim();
           return unquoted || null;
         };
+        const parseTomlTablePath = (rawHeader) => {
+          // Parse a TOML [table] header into distinct key segments without
+          // collapsing quoted key contents. Returns null on invalid syntax.
+          const s = rawHeader.trim();
+          const parts = [];
+          let i = 0;
+          while (i < s.length) {
+            while (i < s.length && (s[i] === " " || s[i] === "\t")) i += 1;
+            if (i >= s.length) return null;
+            let seg = "";
+            if (s[i] === '"') {
+              i += 1;
+              let buf = "";
+              let closed = false;
+              while (i < s.length) {
+                if (s[i] === "\\") {
+                  if (i + 1 >= s.length) return null;
+                  buf += s[i] + s[i + 1];
+                  i += 2;
+                  continue;
+                }
+                if (s[i] === '"') {
+                  i += 1;
+                  closed = true;
+                  break;
+                }
+                buf += s[i];
+                i += 1;
+              }
+              if (!closed) return null;
+              try {
+                seg = JSON.parse(`"${buf}"`);
+              } catch {
+                return null;
+              }
+            } else if (s[i] === "'") {
+              i += 1;
+              const start = i;
+              while (i < s.length && s[i] !== "'") i += 1;
+              if (i >= s.length) return null;
+              seg = s.slice(start, i);
+              i += 1;
+            } else {
+              const start = i;
+              while (i < s.length && /[A-Za-z0-9_-]/.test(s[i])) i += 1;
+              if (i === start) return null;
+              seg = s.slice(start, i);
+            }
+            parts.push(seg);
+            while (i < s.length && (s[i] === " " || s[i] === "\t")) i += 1;
+            if (i < s.length) {
+              if (s[i] !== ".") return null;
+              i += 1;
+            }
+          }
+          return parts.length > 0 ? parts : null;
+        };
+        let currentSectionKey = "__root__";
         for (const rawLine of content.split(/\r?\n/)) {
           const line = rawLine.trim();
           if (!line || line.startsWith("#")) continue;
-          const sectionMatch = /^\[\s*([^\]]+?)\s*\]\s*(?:#.*)?$/.exec(line);
-          if (sectionMatch) {
-            currentSection = sectionMatch[1].replace(/\s+/g, "").replace(/["']/g, "");
+          if (line.startsWith("[[")) {
+            // Array-of-tables boundary: never associate with a provider table.
+            currentSectionKey = null;
             continue;
           }
+          if (line.startsWith("[")) {
+            // Strip trailing comment outside quotes, then locate closing ].
+            let inQuote = null;
+            let closeIdx = -1;
+            for (let i = 1; i < line.length; i += 1) {
+              const ch = line[i];
+              if (inQuote) {
+                if (inQuote === '"' && ch === "\\") {
+                  i += 1;
+                  continue;
+                }
+                if (ch === inQuote) inQuote = null;
+              } else if (ch === '"' || ch === "'") {
+                inQuote = ch;
+              } else if (ch === "]") {
+                closeIdx = i;
+                break;
+              }
+            }
+            if (closeIdx === -1) {
+              currentSectionKey = null;
+              continue;
+            }
+            const trailing = line.slice(closeIdx + 1).trim();
+            if (trailing && !trailing.startsWith("#")) {
+              currentSectionKey = null;
+              continue;
+            }
+            const parts = parseTomlTablePath(line.slice(1, closeIdx));
+            if (parts && parts.length === 2 && parts[0].toLowerCase() === "providers") {
+              currentSectionKey = JSON.stringify(parts);
+            } else {
+              currentSectionKey = null;
+            }
+            continue;
+          }
+          if (!currentSectionKey) continue;
           const assignMatch = /^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/.exec(line);
           if (!assignMatch) continue;
           const key = assignMatch[1];
           const value = readTomlString(assignMatch[2]);
           if (!value) continue;
           if (key === "base_url" && /^https?:\/\//i.test(value)) {
-            getTable(currentSection).baseUrls.push(value);
+            getTable(currentSectionKey).baseUrls.push(value);
           } else if (key === "api_key") {
-            getTable(currentSection).apiKey = value;
+            getTable(currentSectionKey).apiKey = value;
           }
         }
-        for (const [sectionName, table] of tables.entries()) {
-          const isProviderOrRoot =
-            sectionName === "" || /^providers\.[^.]+$/i.test(sectionName);
-          const isValidTable = isProviderOrRoot || !/^providers\./i.test(sectionName) ? true : false;
-          if (!isValidTable) continue;
+        for (const table of tables.values()) {
           for (const baseUrl of table.baseUrls) {
             pushTarget(baseUrl, table.apiKey, "kimi-config");
           }
