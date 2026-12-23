@@ -15,6 +15,7 @@ import {
   DEFAULT_PRICING_TTL_HOURS,
   inferCatalogModelFamily,
   inferModelFamilyRegex,
+  sanitizeSecondaryUrl,
 } from "./pricing.mjs";
 
 export const PROFILE_SCHEMA_VERSION = 1;
@@ -588,6 +589,7 @@ export function discoverAcpAgents({
   platform = process.platform,
   homeDir = os.homedir(),
   existsSync = fs.existsSync,
+  catalog = null,
 } = {}) {
   const discovered = {};
   const home = homeDir || os.homedir();
@@ -633,8 +635,8 @@ export function discoverAcpAgents({
       detectedModel = readKimiDefaultModel(path.join(home, ".kimi-code", "config.toml"));
     }
     const family =
-      (detectedModel && inferModelFamily(detectedModel) !== "unknown"
-        ? inferModelFamily(detectedModel)
+      (detectedModel && inferModelFamily(detectedModel, catalog) !== "unknown"
+        ? inferModelFamily(detectedModel, catalog)
         : null) || def.familyHint || "unknown";
     discovered[def.id] = {
       id: def.id,
@@ -655,8 +657,41 @@ function sanitizeAcpAgentId(value) {
   return /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(trimmed) ? trimmed : null;
 }
 
+const SENSITIVE_FLAG_RE = /^(--?(?:key|api[-_]?key|token|auth[-_]?token|access[-_]?token|secret|password|passwd|credential|private[-_]?key))(?:=(.*))?$/i;
+
+function redactAcpArgs(args) {
+  if (!Array.isArray(args)) return [];
+  const out = [];
+  let redactNext = false;
+  for (const raw of args) {
+    const arg = String(raw ?? "");
+    if (redactNext) {
+      out.push("[REDACTED]");
+      redactNext = false;
+      continue;
+    }
+    // Inline key=value / token=value forms (also embedded inside headers/flags).
+    if (/(?:^|[\s,;:=])(?:key|api[-_]?key|token|secret|password|passwd)\s*=\s*\S+/i.test(arg)) {
+      out.push(arg.replace(/((?:key|api[-_]?key|token|secret|password|passwd)\s*=\s*)([^\s,;]+)/gi, "$1[REDACTED]"));
+      continue;
+    }
+    const flagMatch = SENSITIVE_FLAG_RE.exec(arg);
+    if (flagMatch) {
+      if (flagMatch[2] !== undefined) {
+        out.push(`${arg.slice(0, arg.length - flagMatch[2].length)}[REDACTED]`);
+      } else {
+        out.push(arg);
+        redactNext = true;
+      }
+      continue;
+    }
+    out.push(arg);
+  }
+  return out;
+}
+
 function sanitizeAcpArgs(args, fallback = []) {
-  if (!Array.isArray(args)) return [...fallback];
+  if (!Array.isArray(args)) return redactAcpArgs(fallback);
   const out = [];
   for (const arg of args) {
     if (typeof arg !== "string" || !arg || arg.length > 512) continue;
@@ -664,7 +699,7 @@ function sanitizeAcpArgs(args, fallback = []) {
     out.push(arg);
     if (out.length >= 32) break;
   }
-  return out;
+  return redactAcpArgs(out);
 }
 
 /**
@@ -672,16 +707,21 @@ function sanitizeAcpArgs(args, fallback = []) {
  * overrides/additions. Only non-secret scalar fields are retained (never URLs
  * or credential strings), and any entry with `enabled: false` is omitted.
  */
-export function resolveAcpAgents(autoDiscovered = {}, profileAcpAgents = {}) {
+export const RUNTIME_ACP_ARGS = Symbol.for("trihelm.runtimeAcpArgs");
+
+export function resolveAcpAgents(autoDiscovered = {}, profileAcpAgents = {}, catalog = null) {
   const merged = {};
+  const existingArgsById = new Map();
   for (const [rawId, raw] of Object.entries(autoDiscovered || {})) {
     const id = sanitizeAcpAgentId(rawId);
     if (!id || !raw || typeof raw !== "object") continue;
+    const autoArgs = Array.isArray(raw.args) ? raw.args.map((a) => String(a)) : [];
+    existingArgsById.set(id, autoArgs);
     merged[id] = {
       id,
       label: raw.label || id,
       command: raw.command,
-      args: [...(raw.args || [])],
+      args: redactAcpArgs(autoArgs),
       detectedModel: raw.detectedModel || null,
       model: null,
       defaultEffort: null,
@@ -690,6 +730,11 @@ export function resolveAcpAgents(autoDiscovered = {}, profileAcpAgents = {}) {
       enabled: true,
       source: raw.source || "auto",
     };
+    Object.defineProperty(merged[id], RUNTIME_ACP_ARGS, {
+      value: autoArgs,
+      enumerable: false,
+      configurable: true,
+    });
   }
 
   if (profileAcpAgents && typeof profileAcpAgents === "object" && !Array.isArray(profileAcpAgents)) {
@@ -716,9 +761,16 @@ export function resolveAcpAgents(autoDiscovered = {}, profileAcpAgents = {}) {
         (typeof rawCfg.defaultEffort === "string"
           ? sanitizeDetectedScalar(rawCfg.defaultEffort)
           : null) || null;
+      const explicitFamily =
+        typeof rawCfg.family === "string" ? sanitizeDetectedScalar(rawCfg.family) : null;
+      const catalogFamily =
+        cleanModel && catalog && inferModelFamily(cleanModel, catalog) !== "unknown"
+          ? inferModelFamily(cleanModel, catalog)
+          : null;
       const cleanFamily =
-        (typeof rawCfg.family === "string" ? sanitizeDetectedScalar(rawCfg.family) : null) ||
-        (cleanModel ? inferModelFamily(cleanModel) : null) ||
+        explicitFamily ||
+        catalogFamily ||
+        (cleanModel ? inferModelFamily(cleanModel, catalog) : null) ||
         existing?.family ||
         "unknown";
       const maxConcRaw = Number(rawCfg.maxConcurrency);
@@ -726,6 +778,10 @@ export function resolveAcpAgents(autoDiscovered = {}, profileAcpAgents = {}) {
         Number.isFinite(maxConcRaw) && maxConcRaw >= 1
           ? Math.min(16, Math.floor(maxConcRaw))
           : null;
+      const rawArgSource = Array.isArray(rawCfg.args)
+        ? rawCfg.args.filter((a) => typeof a === "string" && a && !/[\r\n\0]/.test(a)).slice(0, 32)
+        : existing ? (existingArgsById.get(id) || []) : [];
+      const runtimeArgs = rawArgSource.map((a) => String(a));
       merged[id] = {
         id,
         label: cleanLabel || existing?.label || id,
@@ -739,6 +795,11 @@ export function resolveAcpAgents(autoDiscovered = {}, profileAcpAgents = {}) {
         enabled: true,
         source: existing ? existing.source : "custom",
       };
+      Object.defineProperty(merged[id], RUNTIME_ACP_ARGS, {
+        value: runtimeArgs,
+        enumerable: false,
+        configurable: true,
+      });
     }
   }
 
@@ -1037,6 +1098,7 @@ export function loadTrihelmProfile({
   claudeSettingsPath,
   codexConfigPath,
   homeDir,
+  catalog = null,
 } = {}) {
   let exists = false;
   let parseError = null;
@@ -1068,23 +1130,25 @@ export function loadTrihelmProfile({
   const autoAcpAgents = discoverAcpAgents({
     env,
     homeDir: homeDir || os.homedir(),
+    catalog,
   });
   detected.acpAgents = autoAcpAgents;
 
   const ccFamilyConfigured = profile.pools.cc.family;
+  const ccCatalogModel = detected.cc?.model || null;
   const resolvedCcFamily = normalizePoolFamily(
     ccFamilyConfigured,
-    detected.cc.family,
+    (catalog && ccCatalogModel ? inferModelFamily(ccCatalogModel, catalog) : null) || detected.cc.family,
     "unknown"
   );
   const resolvedDshFamily = normalizePoolFamily(
     profile.pools.dsh.family,
-    inferModelFamily(envValue(env, "DSH_DEFAULT_MODEL")),
+    inferModelFamily(envValue(env, "DSH_DEFAULT_MODEL"), catalog),
     "deepseek"
   );
   const resolvedZcodeFamily = normalizePoolFamily(
     profile.pools.zcode.family,
-    inferModelFamily(envValue(env, "ZCODE_DEFAULT_MODEL")),
+    inferModelFamily(envValue(env, "ZCODE_DEFAULT_MODEL"), catalog),
     "glm"
   );
 
@@ -1117,10 +1181,18 @@ export function loadTrihelmProfile({
       secondaryUrls: [...profile.pricing.secondaryUrls],
       models: { ...profile.pricing.models },
     },
-    acpAgents: resolveAcpAgents(autoAcpAgents, profile.acpAgents),
+    acpAgents: resolveAcpAgents(autoAcpAgents, profile.acpAgents, catalog),
     monitor: mergeMonitorConfig(profile.monitor),
   };
   detected.acpAgents = { ...autoAcpAgents };
+
+  const runtimeAcpAgents = {};
+  for (const [id, agent] of Object.entries(effective.acpAgents)) {
+    runtimeAcpAgents[id] = {
+      ...agent,
+      args: Array.isArray(agent[RUNTIME_ACP_ARGS]) ? [...agent[RUNTIME_ACP_ARGS]] : [...(agent.args || [])],
+    };
+  }
 
   return {
     profilePath: profilePath || null,
@@ -1128,8 +1200,51 @@ export function loadTrihelmProfile({
     parseError: parseError || null,
     detected,
     effective,
-    resolved: { effective, detected },
+    resolved: { effective, detected, runtimeAcpAgents },
   };
+}
+
+/**
+ * Return a public-safe deep copy of a resolved profile (or bare effective
+ * profile) for MCP responses such as `orchestrator_status`: omits raw
+ * `acpAgents[].args` (credential-bearing CLI flags) and strips userinfo/query/
+ * hash from `pricing.secondaryUrls`. Never mutates the input.
+ */
+export function sanitizePublicProfile(input) {
+  if (!input || typeof input !== "object") return input ?? null;
+  const isWrapper =
+    input.effective && typeof input.effective === "object" && !Array.isArray(input.effective);
+  const cleanEffective = (eff) => {
+    if (!eff || typeof eff !== "object") return eff;
+    const copy = JSON.parse(JSON.stringify(eff));
+    if (copy.acpAgents && typeof copy.acpAgents === "object") {
+      for (const agent of Object.values(copy.acpAgents)) {
+        if (agent && typeof agent === "object") delete agent.args;
+      }
+    }
+    if (Array.isArray(copy.pricing?.secondaryUrls)) {
+      copy.pricing.secondaryUrls = copy.pricing.secondaryUrls.map((u) =>
+        typeof u === "string" ? sanitizeSecondaryUrl(u) || u : u
+      );
+    }
+    return copy;
+  };
+  if (!isWrapper) return cleanEffective(input);
+  const out = JSON.parse(
+    JSON.stringify({ ...input, effective: undefined, resolved: undefined, detected: undefined })
+  );
+  out.effective = cleanEffective(input.effective);
+  if (input.detected && typeof input.detected === "object") {
+    const det = JSON.parse(JSON.stringify(input.detected));
+    out.detected = det;
+  }
+  if (input.resolved && typeof input.resolved === "object") {
+    const res = { ...input.resolved };
+    if (res.effective) res.effective = cleanEffective(res.effective);
+    delete res.runtimeAcpAgents;
+    out.resolved = JSON.parse(JSON.stringify(res));
+  }
+  return out;
 }
 
 export function resolveCodexModelAlias(requestedModel, effectiveProfile) {
@@ -1173,10 +1288,19 @@ export function getPoolFamilyMap(effectiveProfile) {
   const dshRaw = typeof pools.dsh?.family === "string" ? pools.dsh.family.trim().toLowerCase() : "";
   const zcodeRaw =
     typeof pools.zcode?.family === "string" ? pools.zcode.family.trim().toLowerCase() : "";
-  return {
+  const out = {
     cc: ccFamily,
     dsh: dshRaw && dshRaw !== "auto" ? dshRaw : "deepseek",
     zcode: zcodeRaw && zcodeRaw !== "auto" ? zcodeRaw : "glm",
     codex: "openai",
   };
+  const acpAgents = effectiveProfile?.acpAgents;
+  if (acpAgents && typeof acpAgents === "object" && !Array.isArray(acpAgents)) {
+    for (const [id, agent] of Object.entries(acpAgents)) {
+      if (!id || !agent || typeof agent !== "object") continue;
+      if (agent.enabled === false || agent.disabled === true) continue;
+      out[`acp:${id}`] = agent.family || "unknown";
+    }
+  }
+  return out;
 }

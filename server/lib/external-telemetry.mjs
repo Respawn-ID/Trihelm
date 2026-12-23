@@ -352,24 +352,45 @@ export function parseCodexSessionJsonl(text, { sessionIdFallback = null } = {}) 
       const ts = parseTimestampMs(entry.timestamp ?? entry.time ?? payload.timestamp);
       if (ts === null) continue;
       const info = payload.info && typeof payload.info === "object" ? payload.info : payload;
-      const total = extractCodexTotals(info.total_token_usage || usageObj);
+      const hasTotal = Boolean(info.total_token_usage);
+      const total = hasTotal ? extractCodexTotals(info.total_token_usage) : extractCodexTotals(usageObj?.total_token_usage);
       const last = extractCodexTotals(info.last_token_usage);
+      const hasLastUsage = Boolean(last && (last.input > 0 || last.output > 0 || last.cached > 0));
       let delta = null;
-      if (last && (last.input > 0 || last.output > 0 || last.cached > 0)) {
-        delta = last;
-      } else if (total) {
+      if (total) {
         if (prevTotals) {
-          delta = {
-            input: Math.max(0, total.input - prevTotals.input),
-            cached: Math.max(0, total.cached - prevTotals.cached),
-            output: Math.max(0, total.output - prevTotals.output),
-            thinking: Math.max(0, total.thinking - prevTotals.thinking),
-          };
+          const noAdvance =
+            total.input <= prevTotals.input &&
+            total.output <= prevTotals.output &&
+            total.cached <= prevTotals.cached &&
+            total.thinking <= prevTotals.thinking;
+          const hasReset =
+            total.input < prevTotals.input || total.output < prevTotals.output;
+          if (noAdvance && !hasReset) {
+            // Duplicate / replayed cumulative snapshot: never re-emit even if
+            // a stale nonzero last_token_usage accompanies it.
+            prevTotals = total;
+            continue;
+          }
+          if (hasReset) {
+            delta = total;
+          } else if (hasLastUsage) {
+            delta = last;
+          } else {
+            delta = {
+              input: Math.max(0, total.input - prevTotals.input),
+              cached: Math.max(0, total.cached - prevTotals.cached),
+              output: Math.max(0, total.output - prevTotals.output),
+              thinking: Math.max(0, total.thinking - prevTotals.thinking),
+            };
+          }
         } else {
           delta = total;
         }
+        prevTotals = total;
+      } else if (hasLastUsage) {
+        delta = last;
       }
-      if (total) prevTotals = total;
       if (!delta) continue;
       if (delta.input === 0 && delta.output === 0 && delta.cached === 0) continue;
       const uncached = Math.max(0, delta.input - delta.cached);
@@ -548,17 +569,53 @@ function globToRegExp(pattern) {
   return new RegExp(`${out}$`, "i");
 }
 
-function walkFiles(rootDir, predicate, maxDepth = 10) {
+const DEFAULT_MAX_WALK_ENTRIES = 4000;
+const DEFAULT_MAX_WALK_DEPTH = 5;
+const OLD_DIR_SKIP_MS = 14 * DAY_MS;
+
+function isInsideRoot(realRoot, realTarget) {
+  return realTarget === realRoot || realTarget.startsWith(`${realRoot}${path.sep}`);
+}
+
+function isRealNonSymlinkDir(dirPath) {
+  try {
+    const st = fs.lstatSync(dirPath);
+    return st.isDirectory() && !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function walkFiles(
+  rootDir,
+  predicate,
+  maxDepth = DEFAULT_MAX_WALK_DEPTH,
+  { maxVisitedEntries = DEFAULT_MAX_WALK_ENTRIES, now = Date.now() } = {}
+) {
   const results = [];
   const visited = new Set();
+  let realRoot;
+  let rootStat;
+  try {
+    rootStat = fs.lstatSync(rootDir);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return [];
+    realRoot = fs.realpathSync(rootDir);
+  } catch {
+    return [];
+  }
+  let visitedCount = 0;
+
   const walk = (dir, depth) => {
-    if (depth > maxDepth) return;
+    if (depth > maxDepth || visitedCount >= maxVisitedEntries) return;
     let realDir;
     try {
+      const st = fs.lstatSync(dir);
+      if (!st.isDirectory() || st.isSymbolicLink()) return;
       realDir = fs.realpathSync(dir);
     } catch {
       return;
     }
+    if (!isInsideRoot(realRoot, realDir)) return;
     if (visited.has(realDir)) return;
     visited.add(realDir);
     let entries;
@@ -568,11 +625,29 @@ function walkFiles(rootDir, predicate, maxDepth = 10) {
       return;
     }
     for (const dirent of entries) {
+      if (visitedCount >= maxVisitedEntries) break;
+      visitedCount += 1;
       if (dirent.isSymbolicLink()) continue;
       const fullPath = path.join(dir, dirent.name);
       if (dirent.isDirectory()) {
+        try {
+          const dirStat = fs.lstatSync(fullPath);
+          if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+        } catch {
+          continue;
+        }
         walk(fullPath, depth + 1);
       } else if (dirent.isFile()) {
+        try {
+          const fileStat = fs.lstatSync(fullPath);
+          if (!fileStat.isFile() || fileStat.isSymbolicLink()) continue;
+          // Skip obviously old files early before predicate/realpath overhead.
+          if (Number.isFinite(fileStat.mtimeMs) && now - fileStat.mtimeMs > OLD_DIR_SKIP_MS) continue;
+          const realFile = fs.realpathSync(fullPath);
+          if (!isInsideRoot(realRoot, realFile)) continue;
+        } catch {
+          continue;
+        }
         if (predicate(fullPath, dirent.name, dir)) results.push(fullPath);
       }
     }
@@ -590,11 +665,7 @@ function expandHome(dir, homeDir) {
 }
 
 function dirExists(dirPath) {
-  try {
-    return fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory();
-  } catch {
-    return false;
-  }
+  return isRealNonSymlinkDir(dirPath);
 }
 
 function kimiSessionIdFromDir(filePath) {
@@ -639,11 +710,26 @@ export function createExternalTelemetryScanner({
   maxFileSizeBytes = DEFAULT_MAX_FILE_SIZE_BYTES,
 } = {}) {
   const home = homeDir || os.homedir();
-  const fileCache = new Map(); // filePath -> { mtimeMs, size, parsed }
+  const fileCache = new Map(); // `${parserKind}:${fingerprint}:${filePath}` -> { mtimeMs, size, parsed }
 
-  const scanBoundedFiles = (candidates, now, parseFn) => {
+  const buildCacheKey = (filePath, parserKind = "generic", sourceConfig = null) => {
+    const opts = sourceConfig && typeof sourceConfig === "object" ? sourceConfig : {};
+    const fingerprint = JSON.stringify([
+      parserKind || "generic",
+      opts.modelPath ?? null,
+      opts.usagePath ?? null,
+      opts.timestampPath ?? null,
+      opts.sessionIdPath ?? null,
+      opts.filterPath ?? null,
+      opts.filterValue !== undefined ? opts.filterValue : null,
+    ]);
+    return `${fingerprint}:${filePath}`;
+  };
+
+  const scanBoundedFiles = (candidates, now, parseFn, parserKind = "generic", sourceConfig = null) => {
     const statRows = [];
-    for (const filePath of candidates) {
+    const boundedCandidates = Array.isArray(candidates) ? candidates.slice(0, DEFAULT_MAX_WALK_ENTRIES) : [];
+    for (const filePath of boundedCandidates) {
       try {
         const stat = fs.lstatSync(filePath);
         if (!stat.isFile() || stat.isSymbolicLink()) continue;
@@ -664,15 +750,16 @@ export function createExternalTelemetryScanner({
     const results = [];
     const activePaths = new Set();
     for (const row of selected) {
-      activePaths.add(row.filePath);
-      const cached = fileCache.get(row.filePath);
+      const cacheKey = buildCacheKey(row.filePath, parserKind, sourceConfig);
+      activePaths.add(cacheKey);
+      const cached = fileCache.get(cacheKey);
       if (cached && cached.mtimeMs === row.mtimeMs && cached.size === row.size) {
         results.push(cached.parsed);
         continue;
       }
       const content = readFileContentSafe(row.filePath, maxFileSizeBytes);
       const parsed = content !== null ? parseFn(content, row.filePath) : [];
-      fileCache.set(row.filePath, { mtimeMs: row.mtimeMs, size: row.size, parsed });
+      fileCache.set(cacheKey, { mtimeMs: row.mtimeMs, size: row.size, parsed });
       results.push(parsed);
     }
     // Bound cache memory growth to recently relevant files (with generous cap).
@@ -724,7 +811,7 @@ export function createExternalTelemetryScanner({
           cacheCreationInputTokens: 0,
           outputTokens: 0,
           thinkingTokens: 0,
-          cliCostUsd: 0,
+          cliCostUsd: null,
           lastUsedAt: null,
           sessionCount: 0,
           _lastUsedMs: 0,
@@ -748,8 +835,11 @@ export function createExternalTelemetryScanner({
       bucket.cacheCreationInputTokens += nonNeg(rec.cacheCreationInputTokens);
       bucket.outputTokens += nonNeg(rec.outputTokens);
       bucket.thinkingTokens += nonNeg(rec.thinkingTokens);
-      if (rec.cliCostUsd !== null && rec.cliCostUsd !== undefined) {
-        bucket.cliCostUsd += nonNeg(rec.cliCostUsd);
+      if (rec.cliCostUsd !== null && rec.cliCostUsd !== undefined && rec.cliCostUsd !== "") {
+        const cliCost = Number(rec.cliCostUsd);
+        if (Number.isFinite(cliCost) && cliCost >= 0) {
+          bucket.cliCostUsd = (bucket.cliCostUsd === null ? 0 : bucket.cliCostUsd) + cliCost;
+        }
       }
       if (rec.ts > bucket._lastUsedMs) {
         bucket._lastUsedMs = rec.ts;
@@ -818,12 +908,22 @@ export function createExternalTelemetryScanner({
         parse: (content) => parseCodexSessionJsonl(content),
         candidates: () => {
           const root = path.join(home, ".codex", "sessions");
+          if (!isRealNonSymlinkDir(root)) return [];
           const dateKeys = [todayKey, localDateKey(now - DAY_MS)];
           const found = [];
           for (const key of dateKeys) {
             if (!key) continue;
             const [y, m, d] = key.split("-");
-            found.push(...walkFiles(path.join(root, y, m, d), (_f, name) => name.endsWith(".jsonl"), 2));
+            // Only traverse lstat-verified non-symlink date subdirectories.
+            const yDir = path.join(root, y);
+            const mDir = path.join(yDir, m);
+            const dDir = path.join(mDir, d);
+            if (!isRealNonSymlinkDir(yDir) || !isRealNonSymlinkDir(mDir) || !isRealNonSymlinkDir(dDir)) {
+              continue;
+            }
+            found.push(
+              ...walkFiles(dDir, (_f, name) => name.endsWith(".jsonl"), 2, { now })
+            );
           }
           return found;
         },
@@ -839,8 +939,8 @@ export function createExternalTelemetryScanner({
       }
       const candidates = item.candidates
         ? item.candidates()
-        : walkFiles(item.root, item.predicate);
-      const { groups, filesScanned } = scanBoundedFiles(candidates, now, item.parse);
+        : walkFiles(item.root, item.predicate, DEFAULT_MAX_WALK_DEPTH, { now });
+      const { groups, filesScanned } = scanBoundedFiles(candidates, now, item.parse, item.id);
       recordSourceSummary(item.id, item.label, "builtin", true, filesScanned);
       const summary = sourceSummaries.get(item.id);
       for (const recs of groups) {
@@ -919,10 +1019,16 @@ export function createExternalTelemetryScanner({
               return patternRe.test(rel);
             }
             return patternRe.test(name);
-          }
+          },
+          DEFAULT_MAX_WALK_DEPTH,
+          { now }
         );
-        const { groups, filesScanned } = scanBoundedFiles(candidates, now, (content) =>
-          parseCustomSourceJsonl(content, rawSource)
+        const { groups, filesScanned } = scanBoundedFiles(
+          candidates,
+          now,
+          (content) => parseCustomSourceJsonl(content, rawSource),
+          `custom:${id}:${rawSource.filePattern || "*.jsonl"}`,
+          rawSource
         );
         recordSourceSummary(id, label, "custom", true, filesScanned);
         const summary = sourceSummaries.get(id);

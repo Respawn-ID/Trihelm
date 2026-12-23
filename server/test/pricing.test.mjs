@@ -16,9 +16,11 @@ import {
   fetchSecondaryModelsPricing,
   inferCatalogModelFamily,
   matchCatalogEntry,
+  cleanModelIdentifier,
   normalizeTokenUsage,
   resolveModelPricing,
   resolveSafeRedirect,
+  sanitizeSecondaryUrl,
   splitModelKey,
 } from "../lib/pricing.mjs";
 import {
@@ -1514,4 +1516,137 @@ test("fetchSecondaryModelsPricing honors disable env, merges targets + secondary
   const onlySecondary = resolveModelPricing("paid-model", { catalog: mainCatalog, secondaryCatalog: merged });
   assert.equal(onlySecondary.source, "gateway");
   assert.equal(onlySecondary.rate.input, 1);
+});
+
+test("discoverLocalGatewayPricingTargets never pairs Kimi api_key across different providers tables", () => {
+  const home = makeTempDir("trihelm-kimi-toml-test-");
+  try {
+    fs.mkdirSync(path.join(home, ".kimi-code"), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, ".kimi-code", "config.toml"),
+      [
+        '[providers.keyed]',
+        'base_url = "http://127.0.0.1:18101/v1"',
+        'api_key = "key-only-for-provider-one"',
+        '',
+        '[providers.keyless]',
+        'base_url = "http://localhost:18102/v1"',
+        '# no api_key in this table!',
+        '',
+        '[other]',
+        'api_key = "unrelated-table-secret"',
+      ].join("\n")
+    );
+    const targets = discoverLocalGatewayPricingTargets({ homeDir: home, env: {} });
+    const t1 = targets.find((t) => t.url.includes("18101"));
+    const t2 = targets.find((t) => t.url.includes("18102"));
+    assert.ok(t1, "keyed provider URL discovered");
+    assert.equal(t1.token, "key-only-for-provider-one");
+    assert.ok(t2, "keyless provider URL still discovered");
+    assert.equal(t2.token, undefined, "keyless provider must NOT inherit another table's api_key");
+
+    // A nested [providers.keyed.extra] section key must also not leak.
+    fs.appendFileSync(
+      path.join(home, ".kimi-code", "config.toml"),
+      ['', '[providers.keyless.extra]', 'api_key = "nested-other-secret"'].join("\n")
+    );
+    const t2Again = discoverLocalGatewayPricingTargets({ homeDir: home, env: {} }).find((t) =>
+      t.url.includes("18102")
+    );
+    assert.equal(t2Again.token, undefined);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("fetchSecondaryModelsPricing enforces loopback-only, canonicalizes once, dedupes, and caps after combining", async () => {
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push({ url, headers: opts?.headers });
+    return {
+      status: 200,
+      ok: true,
+      headers: { get: () => null },
+      text: async () => JSON.stringify({ data: [] }),
+    };
+  };
+
+  const longSecondary = [];
+  for (let i = 0; i < 25; i += 1) longSecondary.push(`http://127.0.0.1:${19000 + i}/v1`);
+
+  await fetchSecondaryModelsPricing(
+    [
+      "http://127.0.0.1:18180",
+      "http://127.0.0.1:18180/v1/",
+      "http://127.0.0.1:18180/v1/models?foo=bar",
+      "https://evil.remote.example.com/v1",
+      "http://192.168.1.99:8080/v1",
+      "http://user:pass@localhost:18181",
+      "ftp://127.0.0.1:18182/v1",
+    ],
+    {
+      env: {},
+      fetchImpl,
+      profilePricing: {
+        secondaryUrls: [
+          "http://localhost:18180/v1/models",
+          "https://public.example.com/api/v1",
+          ...longSecondary,
+        ],
+      },
+    }
+  );
+
+  assert.ok(calls.length > 0, "some loopback targets fetched");
+  assert.ok(calls.length <= 16, `combined URL cap of 16 enforced (got ${calls.length})`);
+  for (const c of calls) {
+    const u = new URL(c.url);
+    assert.ok(["127.0.0.1", "localhost", "::1"].includes(u.hostname), `loopback only: ${c.url}`);
+    assert.ok(u.pathname.endsWith("/models"), `normalized to /models: ${c.url}`);
+    assert.equal(u.search, "", "query stripped");
+    assert.equal(u.username, "");
+    assert.equal(u.password, "");
+  }
+  const urls = calls.map((c) => c.url);
+  assert.equal(new Set(urls).size, urls.length, "canonical URLs deduplicated");
+  assert.ok(urls.includes("http://127.0.0.1:18180/v1/models"), "equivalent 18180 URLs deduplicated to one");
+  assert.ok(!urls.some((u) => u.includes("remote.example") || u.includes("192.168.1.99")));
+
+  assert.equal(sanitizeSecondaryUrl("http://user:secret@localhost:8080/v1/models?token=abc#frag"), "http://localhost:8080/v1/models");
+  assert.equal(sanitizeSecondaryUrl("not a url"), null);
+});
+
+test("matchCatalogEntry honours :free intent after cleaning and decodes JSON-tuple model identifiers", () => {
+  const catalog = compactModelsDevCatalog({
+    canonicalfree: {
+      id: "canonicalfree",
+      models: {
+        "xyz-free": { id: "xyz-free", name: "xyz-free", cost: { input: 0, output: 0 } },
+      },
+    },
+    paidreseller: {
+      id: "paidreseller",
+      models: {
+        xyz: { id: "xyz", name: "xyz", cost: { input: 1, output: 2 } },
+        "model-tuple": { id: "model-tuple", name: "model-tuple", cost: { input: 3, output: 6 } },
+      },
+    },
+  });
+  // Use a non-home, non-canonical provider pair so reseller fallback runs.
+  const resellerCatalog = {
+    entries: {
+      "res-a/xyz": { provider: "res-a", id: "xyz", name: "xyz", cost: { input: 1, output: 2 } },
+      "res-b/xyz:free": { provider: "res-b", id: "xyz:free", name: "xyz free", cost: { input: 0, output: 0 } },
+      "res-a/tuple-model": { provider: "res-a", id: "tuple-model", name: "tuple-model", cost: { input: 2, output: 4 } },
+    },
+  };
+  const paid = matchCatalogEntry("xyz", resellerCatalog);
+  assert.equal(paid.entryKey, "res-a/xyz");
+  const free = matchCatalogEntry("xyz:free", resellerCatalog);
+  assert.equal(free.entry.cost.input, 0, `expected $0 entry, got ${free?.entryKey}`);
+
+  assert.equal(cleanModelIdentifier('["res-a","tuple-model"]'), "res-a/tuple-model");
+  const tupleHit = matchCatalogEntry('["res-a","tuple-model"]', resellerCatalog);
+  assert.ok(tupleHit, "JSON-tuple model string matches catalog entry");
+  assert.equal(tupleHit.entryKey, "res-a/tuple-model");
 });
