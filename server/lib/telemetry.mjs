@@ -228,6 +228,17 @@ function aggregateTodayCallsByPool(state, now = Date.now()) {
   for (const [key, bucket] of Object.entries(buckets)) {
     const separator = key.indexOf(":");
     const prefix = separator >= 0 ? key.slice(0, separator) : key;
+    if (prefix === "acp") {
+      const rest = separator >= 0 ? key.slice(separator + 1) : "";
+      const agentEnd = rest.indexOf(":");
+      const agentId = (agentEnd >= 0 ? rest.slice(0, agentEnd) : rest).trim();
+      if (agentId && agentId !== "__proto__" && agentId !== "prototype" && agentId !== "constructor") {
+        const poolKey = `acp:${agentId}`;
+        if (!hasOwn(byPool, poolKey)) byPool[poolKey] = 0;
+        byPool[poolKey] += safeNonNegNumber(bucket?.calls);
+      }
+      continue;
+    }
     if (!TRACKED_POOL_PREFIXES.includes(prefix)) continue;
     byPool[prefix] += safeNonNegNumber(bucket?.calls);
   }
@@ -654,7 +665,19 @@ function pendingRejectionOf(task) {
 }
 
 export function resolveModelKey(tool, args = {}, result = null) {
-  const backend = tool === "cc" || tool?.startsWith("cc_")
+  const acpToolMatch =
+    typeof tool === "string" ? /^acp:([a-z0-9][a-z0-9_-]{0,63})$/i.exec(tool) : null;
+  const acpAgentArg =
+    tool === "acp_run" || tool?.startsWith("acp:")
+      ? typeof args?.agent === "string"
+        ? args.agent.trim()
+        : ""
+      : "";
+  const acpAgent = acpToolMatch ? acpToolMatch[1] : acpAgentArg;
+  const isAcpTool = Boolean(acpAgent) || tool === "acp_run" || tool === "acp";
+  const backend = isAcpTool
+    ? `acp:${acpAgent || "agent"}`
+    : tool === "cc" || tool?.startsWith("cc_")
     ? "cc"
     : tool?.startsWith("codex_")
     ? "codex"
@@ -1147,9 +1170,10 @@ export class TelemetryStore {
       : this.routingEmaAlpha;
     const verdictMode = Boolean(args?.verdictMode);
     const taskType = normalizeTaskType(args?.taskType, { tool, verdictMode });
-    const poolId = resolvePoolId(tool);
+    const poolId = resolvePoolId(tool) || (key.startsWith("acp:") ? dispatchKey.split(":").slice(0, 2).join(":") : null);
     const isReviewTurn = verdictMode || tool === "codex_review";
-    const isWorkerPool = poolId === "dsh" || poolId === "zcode" || poolId === "cc";
+    const isWorkerPool =
+      poolId === "dsh" || poolId === "zcode" || poolId === "cc" || Boolean(poolId?.startsWith("acp:"));
 
     if (!hasOwn(state.daily, day)) state.daily[day] = Object.create(null);
     const bucket = hasOwn(state.daily[day], key)

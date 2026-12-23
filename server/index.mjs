@@ -9,6 +9,11 @@ import { fileURLToPath } from "node:url";
 import { Codex } from "@openai/codex-sdk";
 import { ClaudeCodePool } from "./lib/cc-pool.mjs";
 import { DshAcpPool } from "./lib/dsh-pool.mjs";
+import { AcpPoolRegistry } from "./lib/acp-pool.mjs";
+import {
+  createExternalTelemetryScanner,
+  parseKimiWireJsonl,
+} from "./lib/external-telemetry.mjs";
 import { ZcodeAppServerPool } from "./lib/zcode-pool.mjs";
 import {
   classifyBackendError,
@@ -61,6 +66,8 @@ import {
 import {
   calculateUsageCost,
   createPricingManager,
+  discoverLocalGatewayPricingTargets,
+  fetchSecondaryModelsPricing,
   normalizeTokenUsage,
   resolveModelPricing,
 } from "./lib/pricing.mjs";
@@ -77,7 +84,7 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WAIT_JOB_SCRIPT = path.join(__dirname, "wait-job.mjs");
 
-const SERVER_VERSION = "1.11.0";
+const SERVER_VERSION = "1.12.0";
 const MONITOR_APP_URI = "ui://trihelm/monitor.html";
 const MONITOR_APP_MIME = "text/html;profile=mcp-app";
 const MONITOR_FALLBACK_HTML =
@@ -141,20 +148,179 @@ const METRICS_FILE =
 const DAGS_DIR = path.join(JOBS_DIR, "dags");
 const PROFILE_FILE =
   process.env.TRIHELM_PROFILE_FILE || path.join(path.dirname(JOBS_DIR), "profile.json");
-// Loaded fresh on every call so edits to profile.json hot-reload immediately
-// with zero MCP server restart.
-function getRuntimeProfile() {
-  return loadTrihelmProfile({ profilePath: PROFILE_FILE, env: process.env });
-}
 const DATA_DIR = path.dirname(JOBS_DIR);
+const PLUGIN_DATA_DIR = DATA_DIR;
+
+async function readKimiPostTurnUsage({ sessionId } = {}) {
+  if (typeof sessionId !== "string" || !sessionId.trim()) return null;
+  const cleanId = sessionId.trim();
+  if (cleanId.includes("/") || cleanId.includes("\\") || cleanId === "." || cleanId === "..") {
+    return null;
+  }
+  try {
+    const root = path.join(os.homedir(), ".kimi-code", "sessions");
+    const candidates = [];
+    const direct = path.join(root, cleanId, "agents", "main", "wire.jsonl");
+    candidates.push(direct);
+    for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      candidates.push(path.join(root, entry.name, cleanId, "agents", "main", "wire.jsonl"));
+    }
+    for (const wirePath of candidates) {
+      try {
+        if (!fs.existsSync(wirePath)) continue;
+        const records = parseKimiWireJsonl(fs.readFileSync(wirePath, "utf8"), {
+          sessionIdFallback: cleanId,
+        });
+        if (!records.length) continue;
+        const total = {
+          inputTokens: 0,
+          uncachedInputTokens: 0,
+          cachedInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          outputTokens: 0,
+          thinkingTokens: 0,
+          costUsd: 0,
+        };
+        let hasCost = false;
+        for (const rec of records) {
+          total.cachedInputTokens += Number(rec.cachedInputTokens) || 0;
+          total.cacheCreationInputTokens += Number(rec.cacheCreationInputTokens) || 0;
+          total.uncachedInputTokens += Number(rec.inputTokens) || 0;
+          total.outputTokens += Number(rec.outputTokens) || 0;
+          total.thinkingTokens += Number(rec.thinkingTokens) || 0;
+          if (typeof rec.cliCostUsd === "number" && Number.isFinite(rec.cliCostUsd)) {
+            total.costUsd += rec.cliCostUsd;
+            hasCost = true;
+          }
+        }
+        total.inputTokens =
+          total.uncachedInputTokens + total.cachedInputTokens + total.cacheCreationInputTokens;
+        if (!hasCost) delete total.costUsd;
+        return total;
+      } catch {}
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const acpPoolRegistry = new AcpPoolRegistry({
+  env: process.env,
+  resolveCwd,
+  resolveTimeoutMs,
+  truncate,
+  log,
+  postTurnUsageReader: async ({ sessionId } = {}) => {
+    if (!sessionId) return null;
+    try {
+      return await readKimiPostTurnUsage({ sessionId });
+    } catch {
+      return null;
+    }
+  },
+});
+const externalTelemetryScanner = createExternalTelemetryScanner({
+  dataDir: PLUGIN_DATA_DIR,
+});
+
+function loadCurrentProfile() {
+  const profile = loadTrihelmProfile({
+    profilePath: PROFILE_FILE,
+    env: process.env,
+    catalog: pricingManager?.getCatalog?.() || null,
+  });
+  try {
+    acpPoolRegistry.syncAgents(profile.effective?.acpAgents || {});
+  } catch (err) {
+    log(`acpPoolRegistry.syncAgents warning: ${err?.message || err}`);
+  }
+  return profile;
+}
+function getRuntimeProfile() {
+  return loadCurrentProfile();
+}
+
 const PRICING_CACHE_FILE =
   process.env.TRIHELM_PRICING_CACHE_FILE ||
   path.join(DATA_DIR, "models-dev-pricing.json");
+
 const pricingManager = createPricingManager({
   cacheFile: PRICING_CACHE_FILE,
   env: process.env,
 });
-const telemetry = new TelemetryStore(METRICS_FILE);
+
+const SECONDARY_PRICING_TTL_MS = 300_000;
+let secondaryPricingCache = {
+  signature: null,
+  fetchedAtMs: 0,
+  catalog: null,
+  inFlight: null,
+};
+
+async function getSecondaryPricingCatalog(
+  profilePricing = null,
+  { forceRefresh = false } = {}
+) {
+  if (String(process.env.TRIHELM_PRICING_DISABLE_FETCH || "").trim() === "1") {
+    return null;
+  }
+  try {
+    const discovered =
+      profilePricing?.autoDiscoverLocalGateway !== false
+        ? discoverLocalGatewayPricingTargets()
+        : [];
+    const explicitUrls = Array.isArray(profilePricing?.secondaryUrls)
+      ? profilePricing.secondaryUrls.filter((u) => typeof u === "string" && u.trim())
+      : [];
+    const targets = [...(Array.isArray(discovered) ? discovered : []), ...explicitUrls];
+    const signature = JSON.stringify(targets);
+    const now = Date.now();
+    const hasFreshCache =
+      secondaryPricingCache.signature === signature &&
+      secondaryPricingCache.catalog !== null &&
+      now - secondaryPricingCache.fetchedAtMs < SECONDARY_PRICING_TTL_MS;
+    if (!forceRefresh && hasFreshCache) return secondaryPricingCache.catalog;
+    if (secondaryPricingCache.inFlight) return secondaryPricingCache.inFlight;
+
+  const fetchPromise = (async () => {
+    try {
+      const catalog = await fetchSecondaryModelsPricing(targets, {
+        timeoutMs: 3000,
+        env: process.env,
+        profilePricing,
+      });
+        if (catalog && typeof catalog === "object") {
+          secondaryPricingCache = {
+            signature,
+            fetchedAtMs: Date.now(),
+            catalog,
+            inFlight: null,
+          };
+          return catalog;
+        }
+        return secondaryPricingCache.signature === signature
+          ? secondaryPricingCache.catalog
+          : null;
+      } catch (err) {
+        log(`secondary pricing fetch warning: ${err?.message || err}`);
+        return secondaryPricingCache.signature === signature
+          ? secondaryPricingCache.catalog
+          : null;
+      }
+    })();
+    secondaryPricingCache.inFlight = fetchPromise;
+    return await fetchPromise;
+  } catch {
+    return null;
+  } finally {
+    secondaryPricingCache.inFlight = null;
+  }
+}
+try {
+  loadCurrentProfile();
+} catch {}const telemetry = new TelemetryStore(METRICS_FILE);
 const workerProfiles = resolveWorkerProfiles(WORKER_PROFILES, process.env);
 // `resolveWorkerProfiles` embeds each pool's soft budget on its profile; expose
 // the flat `{ poolId: budget }` shape the router also accepts so callers can
@@ -1078,6 +1244,106 @@ async function runDsh(args, hooks = {}) {
   });
 }
 
+function validateAcpArgs(args = {}) {
+  const agent =
+    typeof args?.agent === "string" && args.agent.trim() ? args.agent.trim() : null;
+  if (!agent || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(agent)) {
+    throw new Error("`agent` (non-empty string id, e.g. 'kimi') is required for acp_run.");
+  }
+  if (!args?.prompt || typeof args.prompt !== "string") {
+    throw new Error("`prompt` (string) is required.");
+  }
+  validateTaskType(args.taskType);
+  validateCheckpointControlArgs(args, "acp_run");
+  validateOptionalBoolean(args.verdictMode, "verdictMode for acp_run");
+  if (args.sessionId !== undefined && typeof args.sessionId !== "string") {
+    throw new Error("`sessionId` must be a string when provided.");
+  }
+  const reasoningEffort = validateReasoningEffort(args.reasoningEffort, "acp_run");
+  resolveCwd(args.cwd);
+  // Confirm the agent is configured before consuming a turn; throws with the
+  // list of available agents when unknown/disabled.
+  acpPoolRegistry.getPool(agent);
+  const effectiveArgs = {
+    ...args,
+    agent,
+    ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    prompt: applyAcceptanceToPrompt(args.prompt, args.acceptance),
+  };
+  return {
+    ...prepareVerdictArgs("acp", effectiveArgs),
+    reasoningEffort,
+  };
+}
+
+async function runAcp(args, hooks = {}) {
+  const agent = String(args?.agent || "").trim();
+  const pool = acpPoolRegistry.getPool(agent);
+  return runPooledBackend({
+    backend: `acp:${agent}`,
+    pool,
+    args: { ...args, agent },
+    hooks,
+    toolCallsPrefix: `acp-${agent}-tool-calls`,
+    spillPrefix: `acp-${agent}-run`,
+    toolLabel: "acp_run",
+    validate: validateAcpArgs,
+  });
+}
+
+async function handleAcpRun(args = {}, onProgress = null) {
+  return dispatchBackendTool({
+    toolName: "acp_run",
+    toolArgs: args,
+    validate: validateAcpArgs,
+    runner: runAcp,
+    onProgress,
+    includeUsage: true,
+  });
+}
+
+async function handleAcpClose(args = {}) {
+  const agent = typeof args?.agent === "string" ? args.agent.trim() : "";
+  if (!agent) throw new Error("`agent` (string) is required for acp_close.");
+  const sessionId = typeof args?.sessionId === "string" ? args.sessionId.trim() : "";
+  if (sessionId) {
+    return acpPoolRegistry.closeSession(agent, sessionId);
+  }
+  const pool = acpPoolRegistry.pools.get(agent);
+  if (!pool) {
+    return {
+      closed: false,
+      agent,
+      closedCount: 0,
+      reason: `No active ACP pool for agent '${agent}'.`,
+    };
+  }
+  const sids = new Set();
+  for (const slot of pool.slots?.values?.() || []) {
+    if (slot.activeSessionId) sids.add(slot.activeSessionId);
+    for (const sid of slot.boundSessions || []) sids.add(sid);
+  }
+  if (sids.size === 0) {
+    return {
+      closed: false,
+      agent,
+      closedCount: 0,
+      reason: `No bound ACP sessions for agent '${agent}'.`,
+    };
+  }
+  const results = [];
+  for (const sid of sids) {
+    try {
+      results.push(await acpPoolRegistry.closeSession(agent, sid));
+    } catch (err) {
+      results.push({ closed: false, sessionId: sid, error: err?.message || String(err) });
+    }
+  }
+  const closedCount = results.filter((r) => r?.closed === true).length;
+  return { closed: closedCount > 0, agent, closedCount, results };
+}
+
+
 // ---------------------------------------------------------------------------
 // 3. ZCode App-Server Pool (`zcode app-server --stdio`, NDJSON without jsonrpc)
 // ---------------------------------------------------------------------------
@@ -1451,9 +1717,15 @@ async function runPooledBackend({
   hooks = {},
   toolCallsPrefix = null,
   spillPrefix,
+  toolLabel = null,
+  validate = null,
 }) {
-  const verdictPrep =
-    backend === "zcode" ? validateZcodeArgs(args) : validateDshArgs(args);
+  const verdictPrep = validate
+    ? validate(args)
+    : backend === "zcode"
+      ? validateZcodeArgs(args)
+      : validateDshArgs(args);
+  const runToolLabel = toolLabel || `${backend}_run`;
   const cwd = resolveCwd(args.cwd);
   const permissionPolicy = verdictPrep.active
     ? verdictPrep.permissionPolicy
@@ -1510,9 +1782,9 @@ async function runPooledBackend({
               if (shouldAuditScope) beforeSnapshot = captureGitSnapshot(cwd);
               if (autoCheckpointRequested && !preTurnCheckpointId && !checkpointAttempted) {
                 checkpointAttempted = true;
-                const cp = createPreTurnCheckpoint(cwd, `${backend}_run pre-turn`, {
+                const cp = createPreTurnCheckpoint(cwd, `${runToolLabel} pre-turn`, {
                   rollbackOnScopeViolation,
-                  toolLabel: `${backend}_run`,
+                  toolLabel: runToolLabel,
                 });
                 preTurnCheckpointId = cp.checkpointId;
                 checkpointError = cp.checkpointError;
@@ -1620,9 +1892,14 @@ async function runPooledBackend({
 // 3b. Lightweight dynamic DAG orchestration (v1.8)
 // ---------------------------------------------------------------------------
 
-function normalizeDagBackend(raw) {
+function normalizeDagBackend(raw, agent = null) {
   const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
   if (value === "dsh" || value === "zcode" || value === "codex" || value === "cc") return value;
+  if (value === "acp") {
+    const cleanAgent = typeof agent === "string" ? agent.trim() : "";
+    return cleanAgent ? `acp:${cleanAgent}` : "acp";
+  }
+  if (/^acp:[a-z0-9][a-z0-9_-]{0,63}$/i.test(value)) return `acp:${value.slice(4)}`;
   return null;
 }
 
@@ -1631,7 +1908,13 @@ function dagToolForBackend(backend) {
   if (backend === "dsh") return "dsh_run";
   if (backend === "zcode") return "zcode_run";
   if (backend === "cc") return "cc_run";
+  if (backend === "acp" || backend?.startsWith("acp:")) return "acp_run";
   return null;
+}
+
+function acpAgentForDagBackend(backend, node = {}) {
+  if (typeof backend === "string" && backend.startsWith("acp:")) return backend.slice(4);
+  return typeof node?.agent === "string" && node.agent.trim() ? node.agent.trim() : "";
 }
 
 function buildDagCallArgs(node, ctx, backend, { verdictMode = false } = {}) {
@@ -1678,6 +1961,9 @@ function buildDagCallArgs(node, ctx, backend, { verdictMode = false } = {}) {
     callArgs.reasoningEffort = validateReasoningEffort(node.reasoningEffort, "dag");
   }
   if (verdictMode) callArgs.verdictMode = true;
+  if (backend === "acp" || backend?.startsWith("acp:")) {
+    callArgs.agent = acpAgentForDagBackend(backend, node);
+  }
   if (backend === "codex") {
     callArgs.sandboxMode = verdictMode
       ? "read-only"
@@ -1695,6 +1981,7 @@ function validateDagCallArgs(backend, callArgs) {
   else if (backend === "dsh") validateDshArgs(callArgs);
   else if (backend === "zcode") validateZcodeArgs(callArgs);
   else if (backend === "cc") validateCcArgs(callArgs);
+  else if (backend === "acp" || backend?.startsWith("acp:")) validateAcpArgs(callArgs);
   else throw new Error(`Unsupported DAG backend: ${backend}`);
 }
 
@@ -1728,7 +2015,9 @@ async function runDagBackend({ backend, callArgs, ctx, toolName, telemetryArgs =
         ? await runCodex(effectiveCallArgs, hooks)
         : backend === "cc"
           ? await runCcTurn(effectiveCallArgs, hooks)
-          : await runPooledBackend({
+          : backend === "acp" || backend?.startsWith("acp:")
+            ? await runAcp(effectiveCallArgs, hooks)
+            : await runPooledBackend({
               backend,
               pool: backend === "dsh" ? dshPool : zcodePool,
               args: effectiveCallArgs,
@@ -1778,10 +2067,10 @@ async function runDagBackend({ backend, callArgs, ctx, toolName, telemetryArgs =
 }
 
 async function executeDagWorker(node, ctx = {}) {
-  const backend = normalizeDagBackend(node?.backend || ctx.backend);
+  const backend = normalizeDagBackend(node?.backend || ctx.backend, node?.agent);
   if (!backend) {
     throw new Error(
-      `DAG worker node "${node?.id}" has no resolved backend (expected dsh, zcode, codex, or cc).`
+      `DAG worker node "${node?.id}" has no resolved backend (expected dsh, zcode, codex, cc, or acp).`
     );
   }
   const toolName = dagToolForBackend(backend);
@@ -1795,10 +2084,10 @@ async function executeDagWorker(node, ctx = {}) {
 }
 
 async function executeDagReview(node, ctx = {}) {
-  const backend = normalizeDagBackend(node?.backend || ctx.backend);
+  const backend = normalizeDagBackend(node?.backend || ctx.backend, node?.agent);
   if (!backend) {
     throw new Error(
-      `DAG review node "${node?.id}" has no resolved backend (expected dsh, zcode, codex, or cc).`
+      `DAG review node "${node?.id}" has no resolved backend (expected dsh, zcode, codex, cc, or acp).`
     );
   }
   const toolName = dagToolForBackend(backend);
@@ -1852,12 +2141,20 @@ function createDagWorktree({ repoCwd, name, symlinkDirs, copyEnv }, ctx = {}) {
   );
 }
 
-function isDagBackendAvailable(backend) {
-  const normalized = normalizeDagBackend(backend);
+function isDagBackendAvailable(backend, agent = null) {
+  const normalized = normalizeDagBackend(backend, agent);
   if (normalized === "codex") return fs.existsSync(CODEX_BIN);
   if (normalized === "dsh") return isDshAvailable();
   if (normalized === "zcode") return isZcodeAvailable();
   if (normalized === "cc") return isCcAvailable();
+  if (normalized?.startsWith("acp:")) {
+    try {
+      acpPoolRegistry.getPool(normalized.slice(4));
+      return true;
+    } catch {
+      return false;
+    }
+  }
   return false;
 }
 
@@ -2277,6 +2574,7 @@ class JobManager {
       cancelRequested: false,
       meta: {
         cwd: args?.cwd || process.cwd(),
+        agent: args?.agent || null,
         taskId: args?.taskId || null,
         acceptance: typeof args?.acceptance === "string" ? truncate(args.acceptance, 200) : null,
         model: args?.model || null,
@@ -2694,6 +2992,11 @@ async function checkStatus(args = {}) {
       versionProbe: null,
       pool: ccPool.getPoolStats(),
     },
+    acp: { agents: acpPoolRegistry.listAgents() },
+    externalTelemetry: {
+      scanLocalSessions: getRuntimeProfile().effective?.monitor?.scanLocalSessions !== false,
+      sources: ["claude", "kimi", "dsh", "codex"],
+    },
     jobs: {
       dir: JOBS_DIR,
       waitScript: WAIT_JOB_SCRIPT,
@@ -2871,6 +3174,28 @@ async function checkStatus(args = {}) {
     await pricingManager.ensureFresh(profilePricing, { force: false, wait: false });
   } catch {}
   result.pricing = pricingManager.getStatus(profilePricing);
+  try {
+    const now = Date.now();
+    const knownIds = new Set();
+    for (const j of collectMonitorRawJobs()) {
+      for (const s of [j?.result?.sessionId, j?.progress?.sessionId, j?.meta?.sessionId]) {
+        if (typeof s === "string" && s) knownIds.add(s);
+      }
+    }
+    const scan = externalTelemetryScanner.scan({
+      now,
+      monitorConfig: runtimeProfile.effective?.monitor || {},
+      knownOrchestratedSessionIds: knownIds,
+    });
+    result.externalTelemetry = {
+      scanLocalSessions: runtimeProfile.effective?.monitor?.scanLocalSessions !== false,
+      sources: scan.sources,
+      totalCallsToday: Object.values(scan.todayByModel || {}).reduce(
+        (sum, row) => sum + (Number(row?.calls) || 0),
+        0
+      ),
+    };
+  } catch {}
 
   return result;
 }
@@ -2886,7 +3211,12 @@ function shouldRunAsync(toolName, toolArgs) {
   if (toolArgs?.verdictMode === true) return false;
 
   if (toolArgs?.async === undefined) {
-    if (toolName === "dsh_run" || toolName === "zcode_run" || toolName === "cc_run") {
+    if (
+      toolName === "dsh_run" ||
+      toolName === "zcode_run" ||
+      toolName === "cc_run" ||
+      toolName === "acp_run"
+    ) {
       return toolArgs?.permissionPolicy === "allow_all";
     }
     if (toolName === "codex_run") {
@@ -3237,9 +3567,13 @@ const DAG_NODE_PROPERTIES = {
   prompt: { type: "string", description: "Worker/review prompt. Supports {{nodes.<id>.<field>}} interpolation." },
   backend: {
     type: "string",
-    enum: ["auto", "dsh", "zcode", "codex", "cc"],
+    enum: ["auto", "dsh", "zcode", "codex", "cc", "acp"],
     description:
-      "Worker backend (auto routes through weighted pool scoring; worker defaults to auto). Review backend accepts auto/codex/dsh/zcode/cc.",
+      "Worker backend (auto routes through weighted pool scoring; worker defaults to auto). Review backend accepts auto/codex/dsh/zcode/cc/acp. Also accepts 'acp:<agentId>' or 'acp' with `agent`.",
+  },
+  agent: {
+    type: "string",
+    description: "ACP agent id when backend is 'acp' (for example 'kimi').",
   },
   command: { type: "string", description: "Shell command to run through the platform shell (shell nodes)." },
   argv: {
@@ -3611,6 +3945,64 @@ const TOOLS = [
         sessionId: { type: "string", description: "ACP sessionId to close." },
       },
       required: ["sessionId"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "acp_run",
+    description:
+      "Send a prompt to any registered universal ACP v1 agent (e.g. 'kimi' or custom profile acpAgents) through a pooled ACP server. Defaults to permissionPolicy='read_only'; supports verdictMode=true (fresh read-only JSON verdict), allowedPaths/forbiddenPaths scope enforcement, and async=true.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        agent: {
+          type: "string",
+          description: "ACP agent id from profile acpAgents (e.g. 'kimi'). Required.",
+        },
+        prompt: { type: "string", description: "Task or review prompt for the ACP agent." },
+        cwd: { type: "string", description: "Absolute working directory path." },
+        sessionId: { type: "string", description: "Optional ACP sessionId to continue an existing conversation (forbidden when verdictMode=true)." },
+        permissionPolicy: {
+          type: "string",
+          enum: ["read_only", "allow_all"],
+          description: "Tool permission policy during this turn. Default: 'read_only'.",
+        },
+        model: { type: "string", description: "Optional model id override." },
+        reasoningEffort: {
+          type: "string",
+          description: "Optional reasoning effort hint (e.g. 'low', 'medium', 'high', 'xhigh', 'max').",
+        },
+        verdictMode: {
+          type: "boolean",
+          description:
+            "If true, enforces read_only permission + fresh session (no sessionId) + structured Verdict JSON response parsing.",
+        },
+        ...SCOPE_PROPERTIES,
+        ...CHECKPOINT_CONTROL_PROPERTIES,
+        ...TASK_CONTROL_PROPERTIES,
+        async: {
+          type: "boolean",
+          description: "If true, launch in background and immediately return a jobId (30 min timeout). Defaults to true for write turns and false for read-only/verdictMode turns. Poll via job_status.",
+        },
+        timeoutMs: {
+          type: "number",
+          description: "Timeout in milliseconds (default 150000 for sync, 1800000 for async).",
+        },
+      },
+      required: ["agent", "prompt"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "acp_close",
+    description: "Close an ACP agent session. Omit sessionId to close active sessions for that agent.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        agent: { type: "string", description: "ACP agent id (e.g. 'kimi')." },
+        sessionId: { type: "string", description: "Optional ACP sessionId to close." },
+      },
+      required: ["agent"],
       additionalProperties: false,
     },
   },
@@ -4085,11 +4477,21 @@ function compactMonitorUsage(usage) {
 
 function monitorBackendForTool(tool) {
   if (typeof tool !== "string") return null;
+  if (tool === "acp_run") return "acp";
+  if (tool.startsWith("acp:")) return tool;
   if (tool === "cc" || tool.startsWith("cc_")) return "cc";
   if (tool.startsWith("codex_")) return "codex";
   if (tool.startsWith("dsh_")) return "dsh";
   if (tool.startsWith("zcode_")) return "zcode";
   return null;
+}
+
+function normalizeCostSource(source) {
+  if (source === "models.dev") return "models.dev";
+  if (source === "gateway") return "gateway";
+  if (source === "cli") return "cli";
+  if (source === "custom" || source === "custom-alias" || source === "custom-free") return "custom";
+  return source ? String(source) : null;
 }
 
 function applyUsagePricing(usage, modelKey, backend, pricingContext) {
@@ -4106,6 +4508,7 @@ function applyUsagePricing(usage, modelKey, backend, pricingContext) {
   const resolved = modelKey
     ? resolveModelPricing(modelKey, {
         catalog: pricingContext?.catalog || null,
+        secondaryCatalog: pricingContext?.secondaryCatalog || null,
         profilePricing,
         backend,
       })
@@ -4114,7 +4517,7 @@ function applyUsagePricing(usage, modelKey, backend, pricingContext) {
     const cost = calculateUsageCost(usage, resolved.rate);
     if (cost !== null) {
       usage.costUsd = cost;
-      usage.costSource = resolved.source === "models.dev" ? "models.dev" : "custom";
+      usage.costSource = normalizeCostSource(resolved.source);
       usage.pricingMatch = resolved.matchedId || null;
       return usage;
     }
@@ -4795,8 +5198,12 @@ async function buildMonitorSnapshot({
       wait: refreshPricingRequested,
     });
   } catch {}
+  const secondaryCatalog = await getSecondaryPricingCatalog(profilePricing, {
+    forceRefresh: refreshPricingRequested,
+  });
   const pricingContext = {
     catalog: pricingManager.getCatalog() || null,
+    secondaryCatalog,
     profilePricing,
   };
   const pricingStatus = pricingManager.getStatus(profilePricing);
@@ -4807,12 +5214,30 @@ async function buildMonitorSnapshot({
     stale: pricingStatus.stale,
     syncing: pricingStatus.syncing,
     modelCount: pricingStatus.modelCount,
+    secondaryModelCount: Number(secondaryCatalog?.modelCount) || 0,
     customOverrideCount: pricingStatus.customOverrideCount,
     lastError: pricingStatus.lastError,
     lastSyncOutcome: pricingStatus.lastSyncOutcome,
   };
 
   const rawJobs = collectMonitorRawJobs();
+  const knownOrchestratedSessionIds = new Set();
+  for (const j of rawJobs) {
+    for (const sid of [j?.result?.sessionId, j?.progress?.sessionId, j?.meta?.sessionId]) {
+      if (typeof sid === "string" && sid) knownOrchestratedSessionIds.add(sid);
+    }
+  }
+  let externalScan = { todayByModel: {}, todayCallsBySource: {}, sources: [] };
+  try {
+    externalScan =
+      externalTelemetryScanner.scan({
+        now,
+        monitorConfig: effectiveProfile.monitor || {},
+        knownOrchestratedSessionIds,
+      }) || externalScan;
+  } catch (err) {
+    log(`external telemetry scan warning: ${err?.message || err}`);
+  }
   const sortedRawJobs = rawJobs.slice().sort((a, b) => {
     const aStart = parseMonitorTime(a?.startedAt) || 0;
     const bStart = parseMonitorTime(b?.startedAt) || 0;
@@ -4882,6 +5307,7 @@ async function buildMonitorSnapshot({
       const bucketCliCost = Number(bucket?.cliCostUsd) || 0;
       const resolved = resolveModelPricing(key, {
         catalog: pricingContext.catalog,
+        secondaryCatalog,
         profilePricing,
       });
       let costUsd = null;
@@ -4900,7 +5326,7 @@ async function buildMonitorSnapshot({
         );
         if (computed !== null) {
           costUsd = computed;
-          costSource = resolved.source === "models.dev" ? "models.dev" : "custom";
+          costSource = normalizeCostSource(resolved.source);
           pricingMatch = resolved.matchedId || null;
         }
       }
@@ -4920,6 +5346,14 @@ async function buildMonitorSnapshot({
       }
       return {
         key,
+        origin: "orchestrated",
+        source: key.startsWith("acp:")
+          ? key.split(":").slice(0, 2).join(":")
+          : key.includes(":")
+            ? key.split(":")[0]
+            : "unknown",
+        sourceLabel: null,
+        model: bucket?.model || null,
         calls,
         succeeded,
         failed: Number(bucket?.failed) || 0,
@@ -4941,13 +5375,89 @@ async function buildMonitorSnapshot({
       };
     }
   );
+
+  let orchestratedCallsToday = 0;
+  for (const row of todayByModel) orchestratedCallsToday += row.calls;
+
+  for (const [extKey, row] of Object.entries(externalScan.todayByModel || {})) {
+    if (!row || typeof row !== "object") continue;
+    const calls = Number(row.calls) || 0;
+    const succeeded = Number(row.succeeded) || 0;
+    const failed = Number(row.failed) || 0;
+    const inputTokens = Number(row.inputTokens) || 0;
+    const cachedInputTokens = Number(row.cachedInputTokens) || 0;
+    const cacheCreationInputTokens = Number(row.cacheCreationInputTokens) || 0;
+    const outputTokens = Number(row.outputTokens) || 0;
+    const thinkingTokens = Number(row.thinkingTokens) || 0;
+    let costUsd = null;
+    let costSource = null;
+    let pricingMatch = null;
+    const resolved = resolveModelPricing(row.model, {
+      catalog: pricingContext.catalog,
+      secondaryCatalog,
+      profilePricing,
+      backend: row.source,
+    });
+    if (resolved) {
+      const computed = calculateUsageCost(
+        {
+          inputTokens,
+          cachedInputTokens,
+          cacheCreationInputTokens,
+          outputTokens,
+          thinkingTokens,
+        },
+        resolved.rate
+      );
+      if (computed !== null) {
+        costUsd = computed;
+        costSource = normalizeCostSource(resolved.source);
+        pricingMatch = resolved.matchedId || null;
+      }
+    }
+    if (costUsd === null && fallbackToCliCost) {
+      const cliCost = Number(row.cliCostUsd);
+      if (Number.isFinite(cliCost) && cliCost >= 0) {
+        costUsd = cliCost;
+        costSource = "cli";
+      }
+    }
+    todayByModel.push({
+      key: extKey || row.key || `local:${row.source}:${row.model}`,
+      model: row.model || null,
+      origin: "external",
+      source: row.source,
+      sourceLabel: row.sourceLabel || row.source,
+      calls,
+      succeeded,
+      failed,
+      successRatePct: calls > 0 ? monitorRound((succeeded / calls) * 100, 1) : 0,
+      avgDurationMs: Number(row.avgDurationMs) || 0,
+      inputTokens,
+      cachedInputTokens,
+      cacheHitRatePct:
+        inputTokens > 0 ? monitorRound((cachedInputTokens / inputTokens) * 100, 1) : 0,
+      outputTokens,
+      costUsd: costUsd !== null ? monitorRound(costUsd, 6) : null,
+      costSource,
+      pricingMatch,
+      reworkCalls: 0,
+      verdictRejections: 0,
+      quotaErrors: 0,
+      rateLimitErrors: 0,
+      lastUsedAt: row.lastUsedAt || null,
+    });
+  }
+
   todayByModel.sort((a, b) => b.calls - a.calls || a.key.localeCompare(b.key));
 
+  let externalCallsToday = 0;
   let totalInputTokensToday = 0;
   let totalCachedTokensToday = 0;
   let totalOutputTokensToday = 0;
   let totalCostUsdToday = 0;
   for (const bucket of todayByModel) {
+    if (bucket.origin === "external") externalCallsToday += bucket.calls;
     totalInputTokensToday += bucket.inputTokens;
     totalCachedTokensToday += bucket.cachedInputTokens;
     totalOutputTokensToday += bucket.outputTokens;
@@ -4993,6 +5503,7 @@ async function buildMonitorSnapshot({
   const pools = [
     {
       id: "cc",
+      kind: "builtin",
       label: "Claude Code",
       enabled: probes.cc.enabled,
       available: probes.cc.available,
@@ -5006,6 +5517,7 @@ async function buildMonitorSnapshot({
     },
     {
       id: "codex",
+      kind: "builtin",
       label: "Codex",
       enabled: probes.codex.enabled,
       available: probes.codex.available,
@@ -5019,6 +5531,7 @@ async function buildMonitorSnapshot({
     },
     {
       id: "dsh",
+      kind: "builtin",
       label: "DeepSeek Harness",
       enabled: probes.dsh.enabled,
       available: probes.dsh.available,
@@ -5032,6 +5545,7 @@ async function buildMonitorSnapshot({
     },
     {
       id: "zcode",
+      kind: "builtin",
       label: "ZCode",
       enabled: probes.zcode.enabled,
       available: probes.zcode.available,
@@ -5044,6 +5558,25 @@ async function buildMonitorSnapshot({
       todayCalls: Number(todayCallsByPool.zcode) || 0,
     },
   ];
+  const acpAgentsList = acpPoolRegistry.listAgents();
+  for (const a of acpAgentsList) {
+    pools.push({
+      id: "acp:" + a.id,
+      kind: "acp",
+      label: a.label,
+      enabled: a.enabled,
+      available: a.available,
+      family: a.family || "unknown",
+      version: null,
+      maxConcurrency: a.stats?.maxConcurrency ?? a.maxConcurrency ?? 3,
+      busyWorkers: a.stats?.busyWorkers ?? 0,
+      queuedWaiters: a.stats?.queuedWaiters ?? 0,
+      boundSessions: a.stats?.boundSessions ?? 0,
+      todayCalls:
+        (Number(todayCallsByPool["acp:" + a.id]) || 0) +
+        (Number(externalScan.todayCallsBySource?.[a.id]) || 0),
+    });
+  }
 
   const routingStats = [];
   for (const [taskType, poolMap] of Object.entries(telemetrySummary.routingStats || {})) {
@@ -5098,7 +5631,9 @@ async function buildMonitorSnapshot({
       failedJobs,
       cancelledJobs,
       totalJobs: rawJobs.length,
-      totalCallsToday: Number(telemetrySummary.totalCallsToday) || 0,
+      totalCallsToday: orchestratedCallsToday + externalCallsToday,
+      orchestratedCallsToday,
+      externalCallsToday,
       reworkCallsToday: Number(telemetrySummary.reworkCallsToday) || 0,
       verdictRejectionsToday: Number(telemetrySummary.verdictRejectionsToday) || 0,
       totalCostUsdToday: monitorRound(totalCostUsdToday, 6),
@@ -5119,10 +5654,24 @@ async function buildMonitorSnapshot({
     worktrees,
     worktreesProbeStatus,
     pricing: pricingSnapshot,
+    externalTelemetry: {
+      scanLocalSessions: effectiveProfile.monitor?.scanLocalSessions !== false,
+      sources: externalScan.sources || [],
+      totalCallsToday: externalCallsToday,
+    },
     profile: {
       primaryCodingPool: effectiveProfile.primaryCodingPool ?? null,
       availableBackends,
       activeCodingPools,
+      acpAgents: acpAgentsList.map((a) => ({
+        id: a.id,
+        label: a.label,
+        enabled: a.enabled,
+        available: a.available,
+        model: a.model || null,
+        family: a.family || "unknown",
+        source: a.source || effectiveProfile.acpAgents?.[a.id]?.source || "auto",
+      })),
       codexDailyModel: codexProfile.resolvedDailyModel ?? codexProfile.dailyModel ?? null,
       codexDailyEffort: codexProfile.dailyEffort ?? null,
       codexHeavyModel: codexProfile.resolvedHeavyModel ?? codexProfile.heavyModel ?? null,
@@ -5371,6 +5920,10 @@ async function handleMcpRequest(msg) {
         } else {
           payload = await dshPool.closeSession(toolArgs.sessionId);
         }
+      } else if (name === "acp_run") {
+        payload = await handleAcpRun(toolArgs, onProgress);
+      } else if (name === "acp_close") {
+        payload = await handleAcpClose(toolArgs);
       } else if (name === "zcode_close") {
         if (ZCODE_DISABLED) {
           payload = { closed: false, disabled: true, sessionId: toolArgs.sessionId };
@@ -5503,6 +6056,9 @@ function cleanup() {
     } catch {}
     try {
       zcodePool.dispose();
+    } catch {}
+    try {
+      acpPoolRegistry.disposeAll();
     } catch {}
     try {
       await Promise.resolve(ccPool.dispose());

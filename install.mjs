@@ -405,7 +405,7 @@ function install(opts) {
     env: envBlock,
   };
 
-  console.log(`\nTrihelm (Antigravity Multi-Model Orchestrator) — Installer`);
+  console.log(`\nTrihelm v1.12.0 (Antigravity Multi-Model Orchestrator) — Installer`);
   console.log(`  Source repo : ${__dirname}`);
   console.log(`  Plugin dir  : ${opts.pluginDir}`);
   console.log(`  MCP config  : ${opts.mcpConfig}`);
@@ -474,7 +474,7 @@ function install(opts) {
   console.log(`[3/3] Registered "${PLUGIN_ID}" in ${opts.mcpConfig}`);
 
   console.log(`\nDone! Next steps:`);
-  console.log(`  1. Restart Antigravity (or reload MCP servers) to activate Trihelm v1.11.0.`);
+  console.log(`  1. Restart Antigravity (or reload MCP servers) to activate Trihelm v1.12.0.`);
   console.log(`  2. Verify inside Antigravity by asking: "检查编排器状态" (runs orchestrator_status).`);
   if (!codexFound) {
     console.log(`  - Optional: install Codex CLI and sign in to enable GPT-6.2 Sol / GPT-6.3 Astra & ChatGPT image_gen.`);
