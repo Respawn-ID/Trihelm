@@ -1,6 +1,6 @@
 {
   "name": "trihelm-monitor-ui",
-  "version": "1.11.0",
+  "version": "1.12.0",
   "private": true,
   "type": "module",
   "description": "Trihelm Live Monitor — Antigravity MCP App UI source (bundled into server/ui/monitor.html).",

@@ -41,6 +41,7 @@ const state = {
   narrowTab: "jobs", // "jobs" | "telemetry" | "infra"
   narrowInspect: false,
   jobFilter: "all", // "all" | "running" | "completed" | "failed"
+  modelOriginFilter: "all", // "all" | "orchestrated" | "external"
   jobQuery: "",
   selectedJobId: null,
   inspectorTab: "overview", // "overview" | "metrics" | "scope" | "output"
@@ -633,6 +634,12 @@ function bindEvents() {
         state.jobFilter = btn.getAttribute("data-filter") || "all";
         render();
         break;
+      case "set-model-origin": {
+        const origin = btn.getAttribute("data-origin");
+        state.modelOriginFilter = origin === "orchestrated" || origin === "external" ? origin : "all";
+        render();
+        break;
+      }
       case "clear-search":
         state.jobQuery = "";
         dom.jobSearch.value = "";

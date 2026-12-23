@@ -134,12 +134,27 @@ export function prettyPath(p) {
   return String(p).replace(/^\/Users\/[^/]+/, "~").replace(/^\/home\/[^/]+/, "~");
 }
 
-/** "cc:group/auto-deepseek" → { backend: "cc", model: "group/auto-deepseek" } */
+/**
+ * Structured telemetry key → { backend, model, origin }:
+ * - "local:<source>:<model>" → { backend: source, model, origin: "external" }
+ * - "acp:<agent>:<model>"    → { backend: "acp:" + agent, model, origin: "orchestrated" }
+ * - "<backend>:<model>"      → { backend, model, origin: "orchestrated" }
+ */
 export function splitKey(key) {
   const s = String(key ?? "");
+  if (s.startsWith("local:")) {
+    const rest = s.slice(6);
+    const j = rest.indexOf(":");
+    if (j > 0) return { backend: rest.slice(0, j), model: rest.slice(j + 1), origin: "external" };
+  }
+  if (s.startsWith("acp:")) {
+    const rest = s.slice(4);
+    const j = rest.indexOf(":");
+    if (j > 0) return { backend: `acp:${rest.slice(0, j)}`, model: rest.slice(j + 1), origin: "orchestrated" };
+  }
   const i = s.indexOf(":");
-  if (i <= 0) return { backend: "", model: s };
-  return { backend: s.slice(0, i), model: s.slice(i + 1) };
+  if (i <= 0) return { backend: "", model: s, origin: "orchestrated" };
+  return { backend: s.slice(0, i), model: s.slice(i + 1), origin: "orchestrated" };
 }
 
 export function clamp(v, lo, hi) {
