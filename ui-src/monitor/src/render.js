@@ -27,9 +27,12 @@ import { t } from "./i18n.js";
 const POOL_ORDER = ["cc", "codex", "dsh", "zcode"];
 
 function poolBadgeClass(pool) {
-  const p = String(pool || "").toLowerCase();
-  if (p === "cc" || p === "codex" || p === "dsh" || p === "zcode") return `badge-pool-${p}`;
-  return "";
+  const raw = String(pool || "").toLowerCase();
+  if (raw === "cc" || raw === "codex" || raw === "dsh" || raw === "zcode") return `badge-pool-${raw}`;
+  if (raw === "acp" || raw.startsWith("acp:")) return "badge-pool-acp";
+  if (raw === "kimi" || raw.includes("kimi")) return "badge-pool-kimi";
+  if (raw === "claude" || raw === "claude-code") return "badge-pool-claude";
+  return raw ? "badge-pool-custom" : "";
 }
 
 function statusMeta(status, lang = "en") {
@@ -108,7 +111,7 @@ export function jobCounts(jobs) {
 /* ==================== TOP BAR ==================== */
 export function renderTopbar(state) {
   const lang = state.lang || "en";
-  const ver = state.snapshot?.version ? `v${state.snapshot.version}` : "v1.11.0";
+  const ver = state.snapshot?.version ? `v${state.snapshot.version}` : "v1.12.0";
   const pillCls = state.pollError ? "is-err" : state.paused ? "is-paused" : "is-live";
   const pillLabel = state.pollError
     ? t(lang, "topbar.error")
@@ -244,7 +247,12 @@ export function renderKpis(snap, lang = "en") {
   const cachePct = isNum(s.cacheHitRatePct) ? clamp(s.cacheHitRatePct, 0, 100) : null;
   const cooldowns = num(s.activeCooldownCount, arr(snap?.cooldowns).length);
 
+  const externalCalls = num(s.externalCallsToday, 0);
   const callSubParts = [];
+  if (externalCalls > 0) {
+    const mcpCalls = num(s.orchestratedCallsToday, Math.max(0, calls - externalCalls));
+    callSubParts.push(t(lang, "kpi.originSplit", { mcp: fmtInt(mcpCalls), ext: fmtInt(externalCalls) }));
+  }
   if (rework > 0) callSubParts.push(t(lang, "kpi.rework", { n: rework }));
   if (rejects > 0) callSubParts.push(t(lang, "kpi.reject", { n: rejects }));
   const callSub = callSubParts.length ? callSubParts.join(" · ") : t(lang, "kpi.cleanToday");
@@ -299,13 +307,17 @@ export function renderPools(snap, lang = "en") {
   const sorted = [...pools].sort((a, b) => {
     const ia = POOL_ORDER.indexOf(a.id);
     const ib = POOL_ORDER.indexOf(b.id);
-    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+    if (ia >= 0 || ib >= 0) return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
+    const la = String(a.label || a.id || "");
+    const lb = String(b.label || b.id || "");
+    return la.localeCompare(lb) || String(a.id || "").localeCompare(String(b.id || ""));
   });
 
   return sorted
     .map((p) => {
       const enabled = Boolean(p.enabled);
       const avail = Boolean(p.available);
+      const isAcp = p.kind === "acp" || String(p.id || "").startsWith("acp:");
       const max = Math.max(0, num(p.maxConcurrency, 0));
       const busy = Math.max(0, num(p.busyWorkers, 0));
       const queued = Math.max(0, num(p.queuedWaiters, 0));
@@ -344,11 +356,12 @@ export function renderPools(snap, lang = "en") {
       }
 
       return `
-        <div class="pool-card${!enabled || !avail ? " is-off" : ""}" data-pool="${esc(p.id)}">
+        <div class="pool-card${!enabled || !avail ? " is-off" : ""}${isAcp ? " is-acp" : ""}" data-pool="${esc(p.id)}">
           <div class="pool-top">
             <div class="pool-name">
-              <span class="pool-id trunc">${esc(p.label || p.id)}</span>
-              ${p.family ? `<span class="badge ${poolBadgeClass(p.id)}">${esc(p.family)}</span>` : ""}
+              <span class="pool-id trunc" title="${esc(p.label && p.label !== p.id ? `${p.label} (${p.id})` : p.id)}">${esc(p.label || p.id)}</span>
+              ${isAcp ? `<span class="badge badge-acp-kind">ACP</span>` : ""}
+              ${p.family ? `<span class="badge ${poolBadgeClass(p.family)}">${esc(p.family)}</span>` : ""}
             </div>
             <span class="pool-status ${stCls}">${esc(stLabel)}</span>
           </div>
@@ -975,6 +988,9 @@ function costSourceMeta(source, match, lang) {
   if (raw === "cli") {
     kind = "cli";
     key = "pricing.srcCli";
+  } else if (raw === "gateway") {
+    kind = "gateway";
+    key = "pricing.srcGateway";
   } else if (raw !== "models.dev") {
     kind = "custom";
     key = "pricing.srcCustom";
@@ -991,15 +1007,46 @@ export function renderModelTelemetry(snap, lang = "en", state = null) {
   const rows = arr(snap?.todayByModel);
   const syncing = Boolean(state?.syncingPricing || snap?.pricing?.syncing);
   const syncDisabled = syncing || (state ? !state.canCallTools : false);
+  const originFilter = state?.modelOriginFilter || "all";
+
+  const originOf = (m) => {
+    if (m.origin === "external" || m.origin === "orchestrated") return m.origin;
+    return splitKey(m.key).origin === "external" ? "external" : "orchestrated";
+  };
+  let extCount = 0;
+  let mcpCount = 0;
+  for (const m of rows) {
+    if (originOf(m) === "external") extCount++;
+    else mcpCount++;
+  }
+  const hasBoth = extCount > 0 && mcpCount > 0;
+  const showOriginBadges = originFilter === "all" && extCount > 0;
+
+  const segBtn = (id, labelKey, n) => {
+    const active = originFilter === id;
+    return `<button class="seg-btn${active ? " is-active" : ""}" data-act="set-model-origin" data-origin="${id}" aria-pressed="${active}">
+        <span>${esc(t(lang, labelKey))}</span><span class="seg-cnt">${n}</span>
+      </button>`;
+  };
+  const originFilterHtml =
+    rows.length > 0
+      ? `<div class="seg-control" role="group" title="${esc(t(lang, "telemetry.filterOriginTitle"))}" aria-label="${esc(t(lang, "telemetry.filterOriginTitle"))}">
+          ${segBtn("all", "telemetry.filterAll", rows.length)}
+          ${segBtn("orchestrated", "telemetry.filterMcp", mcpCount)}
+          ${segBtn("external", "telemetry.filterLocal", extCount)}
+        </div>`
+      : "";
   const syncBtn = `<button class="btn btn-sm btn-sync-pricing" data-act="sync-pricing" title="${esc(t(lang, "pricing.syncTitle"))}" ${syncDisabled ? "disabled" : ""}>
       ${icon("refresh", syncing ? "ic-sm spin" : "ic-sm")}
       <span>${esc(t(lang, syncing ? "pricing.syncing" : "pricing.sync"))}</span>
     </button>`;
+  const hdActions = `<div class="telemetry-hd-actions">${originFilterHtml}${syncBtn}</div>`;
+
   if (rows.length === 0) {
     return `
       <div class="panel-hd">
         <div class="panel-title">${icon("gauge", "ic-sm")} ${esc(t(lang, "telemetry.title"))} <span class="panel-sub">${esc(t(lang, "telemetry.today"))}</span></div>
-        ${syncBtn}
+        ${hdActions}
       </div>
       <div class="empty">
         <div class="empty-title">${esc(t(lang, "telemetry.emptyTitle"))}</div>
@@ -1008,10 +1055,16 @@ export function renderModelTelemetry(snap, lang = "en", state = null) {
     `;
   }
 
-  const sorted = [...rows].sort((a, b) => num(b.calls, 0) - num(a.calls, 0));
+  const visibleRows = rows.filter((m) => originFilter === "all" || originOf(m) === originFilter);
+  const sorted = [...visibleRows].sort((a, b) => num(b.calls, 0) - num(a.calls, 0));
   const body = sorted
     .map((m) => {
-      const { backend, model } = splitKey(m.key);
+      const parsed = splitKey(m.key);
+      const origin = originOf(m);
+      const rawSource = m.source ? String(m.source) : "";
+      const backend = rawSource || parsed.backend;
+      const sourceLabel = m.sourceLabel || backend || parsed.backend;
+      const model = m.model || parsed.model || m.key;
       const sr = clamp(num(m.successRatePct, 0), 0, 100);
       const srBar = sr >= 90 ? "bar-ok" : sr >= 70 ? "bar-warn" : "bar-err";
       const ch = isNum(m.cacheHitRatePct) ? clamp(m.cacheHitRatePct, 0, 100) : null;
@@ -1026,9 +1079,16 @@ export function renderModelTelemetry(snap, lang = "en", state = null) {
       return `
         <tr>
           <td>
-            <div style="display:flex;align-items:center;gap:5px;min-width:0">
-              ${backend ? `<span class="badge ${poolBadgeClass(backend)}">${esc(backend)}</span>` : ""}
-              <span class="mono trunc model-name-cell" title="${esc(m.key)}">${esc(model || m.key)}</span>
+            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;min-width:0">
+              ${sourceLabel ? `<span class="badge ${poolBadgeClass(backend || sourceLabel)}" title="${esc(backend)}">${esc(sourceLabel)}</span>` : ""}
+              ${
+                origin === "external" && (showOriginBadges || hasBoth)
+                  ? `<span class="badge badge-origin-ext">${esc(t(lang, "telemetry.originLocal"))}</span>`
+                  : origin !== "external" && showOriginBadges
+                    ? `<span class="badge">${esc(t(lang, "telemetry.originMcp"))}</span>`
+                    : ""
+              }
+              <span class="mono trunc model-name-cell" title="${esc(m.key || model)}">${esc(model)}</span>
             </div>
             ${flags.length ? `<div style="display:flex;gap:3px;margin-top:3px;flex-wrap:wrap">${flags.join("")}</div>` : ""}
           </td>
@@ -1067,11 +1127,7 @@ export function renderModelTelemetry(snap, lang = "en", state = null) {
     })
     .join("");
 
-  return `
-    <div class="panel-hd">
-      <div class="panel-title">${icon("gauge", "ic-sm")} ${esc(t(lang, "telemetry.title"))} <span class="panel-sub">${esc(t(lang, "telemetry.activeToday", { n: sorted.length }))}</span></div>
-      ${syncBtn}
-    </div>
+  const tableHtml = `
     <div class="tbl-wrap">
       <table class="tbl">
         <thead>
@@ -1088,6 +1144,21 @@ export function renderModelTelemetry(snap, lang = "en", state = null) {
         <tbody>${body}</tbody>
       </table>
     </div>
+  `;
+
+  return `
+    <div class="panel-hd">
+      <div class="panel-title">${icon("gauge", "ic-sm")} ${esc(t(lang, "telemetry.title"))} <span class="panel-sub">${esc(t(lang, "telemetry.activeToday", { n: sorted.length }))}</span></div>
+      ${hdActions}
+    </div>
+    ${
+      sorted.length > 0
+        ? tableHtml
+        : `<div class="empty">
+            <div class="empty-title">${esc(t(lang, "telemetry.emptyFilter"))}</div>
+            <button class="btn btn-sm" data-act="set-model-origin" data-origin="all">${esc(t(lang, "telemetry.resetFilter"))}</button>
+          </div>`
+    }
   `;
 }
 
@@ -1247,6 +1318,13 @@ export function renderProfile(snap, lang = "en", state = null) {
   const syncDisabled = syncing || (state ? !state.canCallTools : false);
   const modelCount = num(pr.modelCount, 0);
   const customCount = num(pr.customOverrideCount, 0);
+  const secondaryCount = num(pr.secondaryModelCount, 0);
+  const acpAgents = arr(p.acpAgents);
+  const extTel = snap?.externalTelemetry;
+  const scanOn = Boolean(extTel?.scanLocalSessions);
+  const extSources = arr(extTel?.sources);
+  const activeSources = extSources.filter((s) => s && s.active !== false).length;
+  const scanSourceCount = activeSources > 0 || scanOn ? activeSources || extSources.length : extSources.length;
   const syncedMs = toMs(pr.fetchedAt);
   const syncedLabel = syncedMs !== null ? fmtAgo(syncedMs, Date.now(), lang) : t(lang, "pricing.notSynced");
 
@@ -1263,6 +1341,7 @@ export function renderProfile(snap, lang = "en", state = null) {
             <span class="badge">${esc(t(lang, "pricing.srcModelsDev"))}</span>
             <span class="mono pricing-meta">${esc(t(lang, "pricing.modelsCount", { n: modelCount }))}</span>
             ${customCount > 0 ? `<span class="badge">${esc(t(lang, "pricing.customCount", { n: customCount }))}</span>` : ""}
+            ${secondaryCount > 0 ? `<span class="badge badge-info">${esc(t(lang, "pricing.gatewayCount", { n: secondaryCount }))}</span>` : ""}
             <span class="pricing-meta">· ${esc(syncedLabel)}</span>
             ${pr.stale ? `<span class="badge badge-warn">${esc(t(lang, "pricing.stale"))}</span>` : ""}
             ${pr.lastError ? `<span class="badge badge-err trunc" title="${esc(pr.lastError)}">${esc(pr.lastError)}</span>` : ""}
@@ -1301,6 +1380,38 @@ export function renderProfile(snap, lang = "en", state = null) {
           <span class="kv-v mono">${esc(p.uiModel || "—")}</span>
         </div>
         ${
+          acpAgents.length > 0 || extTel
+            ? `<div class="kv${acpAgents.length > 0 && extTel ? "" : " span-2"}">
+                <span class="kv-k">${esc(t(lang, "profile.acpAgents"))}</span>
+                <div class="pill-list">${
+                  acpAgents.length
+                    ? acpAgents
+                        .map((a) => {
+                          const name = a.label || a.id || "agent";
+                          const label = a.id && a.label && a.label !== a.id ? `${name} (${a.id})` : name;
+                          const off = a.enabled === false || a.available === false;
+                          const tip = [a.id ? `id: ${a.id}` : "", a.model ? `model: ${a.model}` : "", a.family ? `family: ${a.family}` : "", a.source ? `source: ${a.source}` : ""]
+                            .filter(Boolean)
+                            .join(" · ");
+                          return `<span class="badge ${off ? "" : "badge-pool-acp"}"${off ? ' style="opacity:0.6"' : ""} title="${esc(tip)}">${esc(label)}</span>`;
+                        })
+                        .join("")
+                    : `<span style="color:var(--tx-3)">${esc(t(lang, "profile.none"))}</span>`
+                }</div>
+              </div>`
+            : ""
+        }
+        ${
+          extTel
+            ? `<div class="kv${acpAgents.length > 0 ? "" : " span-2"}">
+                <span class="kv-k">${esc(t(lang, "profile.localScan"))}</span>
+                <span class="kv-v">
+                  ${extTel.scanLocalSessions ? `<span class="badge badge-ok">${esc(t(lang, "profile.scanOn", { n: scanSourceCount }))}</span>` : `<span class="badge">${esc(t(lang, "profile.scanOff"))}</span>`}
+                </span>
+              </div>`
+            : ""
+        }
+        ${
           p.profilePath
             ? `<div class="kv span-2">
                 <span class="kv-k">${esc(t(lang, "profile.profilePath"))}</span>
@@ -1318,7 +1429,7 @@ export function buildMarkdownSummary(snap, now = Date.now(), receivedAt = now, l
   if (!snap) return t(lang, "summary.noSnapshot");
   const s = snap.summary || {};
   const lines = [
-    t(lang, "summary.title", { ver: snap.version || "1.11.0" }),
+    t(lang, "summary.title", { ver: snap.version || "1.12.0" }),
     t(lang, "summary.jobs", {
       running: num(s.runningJobs, 0),
       completed: num(s.completedJobs, 0),
@@ -1334,9 +1445,22 @@ export function buildMarkdownSummary(snap, now = Date.now(), receivedAt = now, l
     }),
   ];
 
+  const externalCalls = num(s.externalCallsToday, 0);
+  if (externalCalls > 0) {
+    lines.push(
+      t(lang, "summary.origins", {
+        mcp: fmtInt(num(s.orchestratedCallsToday, Math.max(0, num(s.totalCallsToday, 0) - externalCalls))),
+        ext: fmtInt(externalCalls),
+      }),
+    );
+  }
+
   const pools = arr(snap.pools)
     .filter((p) => p.enabled)
-    .map((p) => `${p.id} ${num(p.busyWorkers, 0)}/${num(p.maxConcurrency, 0)}${p.queuedWaiters ? ` (+${p.queuedWaiters}q)` : ""}`);
+    .map((p) => {
+      const tag = p.label && p.label !== p.id ? `${p.label} [${p.id}]` : p.id;
+      return `${tag} ${num(p.busyWorkers, 0)}/${num(p.maxConcurrency, 0)}${p.queuedWaiters ? ` (+${p.queuedWaiters}q)` : ""}`;
+    });
   if (pools.length) lines.push(t(lang, "summary.pools", { list: pools.join(" | ") }));
 
   const cds = arr(snap.cooldowns).filter((c) => liveCooldownMs(c, now, receivedAt) > 0);

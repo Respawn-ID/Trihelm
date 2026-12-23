@@ -42,6 +42,7 @@
   --pool-codex: #7c3aed;
   --pool-dsh: #d97706;
   --pool-zcode: #059669;
+  --pool-acp: #0d9488;
 
   --accent: #0284c7;
   --accent-soft: rgba(2, 132, 199, 0.1);
@@ -92,6 +93,7 @@
     --pool-codex: #a48bfa;
     --pool-dsh: #f8b73e;
     --pool-zcode: #34d399;
+    --pool-acp: #2dd4bf;
 
     --accent: #38c6f4;
     --accent-soft: rgba(56, 198, 244, 0.12);
@@ -676,6 +678,8 @@ button:disabled {
 .pool-card[data-pool="codex"] { --pool-accent: var(--pool-codex); }
 .pool-card[data-pool="dsh"] { --pool-accent: var(--pool-dsh); }
 .pool-card[data-pool="zcode"] { --pool-accent: var(--pool-zcode); }
+.pool-card.is-acp,
+.pool-card[data-pool^="acp:"] { --pool-accent: var(--pool-acp); }
 
 .pool-top {
   display: flex;
@@ -1179,6 +1183,75 @@ button:disabled {
 .badge-pool-codex { color: var(--pool-codex); border-color: color-mix(in srgb, var(--pool-codex) 35%, transparent); background: color-mix(in srgb, var(--pool-codex) 11%, transparent); }
 .badge-pool-dsh { color: var(--pool-dsh); border-color: color-mix(in srgb, var(--pool-dsh) 35%, transparent); background: color-mix(in srgb, var(--pool-dsh) 11%, transparent); }
 .badge-pool-zcode { color: var(--pool-zcode); border-color: color-mix(in srgb, var(--pool-zcode) 35%, transparent); background: color-mix(in srgb, var(--pool-zcode) 11%, transparent); }
+.badge-pool-acp { color: var(--pool-acp); border-color: color-mix(in srgb, var(--pool-acp) 38%, transparent); background: color-mix(in srgb, var(--pool-acp) 12%, transparent); }
+.badge-pool-custom { color: var(--tx-2); border-color: color-mix(in srgb, var(--pool-acp) 28%, var(--bd-1)); background: color-mix(in srgb, var(--pool-acp) 7%, transparent); }
+.badge-pool-kimi { color: var(--pool-codex); border-color: color-mix(in srgb, var(--pool-codex) 32%, transparent); background: color-mix(in srgb, var(--pool-codex) 10%, transparent); }
+.badge-pool-claude { color: var(--pool-dsh); border-color: color-mix(in srgb, var(--pool-dsh) 32%, transparent); background: color-mix(in srgb, var(--pool-dsh) 10%, transparent); }
+
+.badge-acp-kind {
+  height: 14px;
+  padding: 0 4px;
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--pool-acp);
+  background: color-mix(in srgb, var(--pool-acp) 12%, transparent);
+  border-color: color-mix(in srgb, var(--pool-acp) 32%, transparent);
+}
+
+.badge-origin-ext {
+  color: var(--pool-codex);
+  background: color-mix(in srgb, var(--pool-codex) 10%, transparent);
+  border-color: color-mix(in srgb, var(--pool-codex) 28%, transparent);
+}
+
+/* Compact segmented origin filter in telemetry panel header */
+.seg-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  background: var(--bg-2);
+  border: 1px solid var(--bd-1);
+}
+
+.seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--tx-3);
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s;
+}
+
+.seg-btn:hover {
+  color: var(--tx-1);
+}
+
+.seg-btn.is-active {
+  background: var(--bg-1);
+  color: var(--tx-1);
+  box-shadow: var(--shadow-sm);
+}
+
+.seg-btn .seg-cnt {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  color: var(--tx-3);
+}
+
+.telemetry-hd-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
 
 /* ==================== JOB INSPECTOR ==================== */
 .inspector {
@@ -1490,8 +1563,25 @@ button:disabled {
   white-space: nowrap;
 }
 
+.cost-src-gateway {
+  display: inline-block;
+  margin-top: 1px;
+  padding: 0 5px;
+  border-radius: 99px;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 14px;
+  color: var(--pool-codex);
+  background: color-mix(in srgb, var(--pool-codex) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--pool-codex) 28%, transparent);
+}
+
 .pricing-row .badge-err {
   max-width: 100%;
+}
+
+.stat-tile-sub.cost-src-gateway {
+  display: inline-block;
 }
 
 /* Diffstat & file list */
