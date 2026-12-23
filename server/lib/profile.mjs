@@ -10,7 +10,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { DEFAULT_MODELS_DEV_URL, DEFAULT_PRICING_TTL_HOURS } from "./pricing.mjs";
+import {
+  DEFAULT_MODELS_DEV_URL,
+  DEFAULT_PRICING_TTL_HOURS,
+  inferCatalogModelFamily,
+  inferModelFamilyRegex,
+} from "./pricing.mjs";
 
 export const PROFILE_SCHEMA_VERSION = 1;
 
@@ -39,7 +44,15 @@ export const DEFAULT_PROFILE = {
     autoSync: true,
     ttlHours: DEFAULT_PRICING_TTL_HOURS,
     fallbackToCliCost: true,
+    secondaryUrls: [],
+    autoDiscoverLocalGateway: true,
     models: {},
+  },
+  acpAgents: {},
+  monitor: {
+    scanLocalSessions: true,
+    ingestFile: null,
+    externalSources: [],
   },
 };
 
@@ -71,23 +84,22 @@ function cloneDefaultProfile() {
       autoSync: DEFAULT_PROFILE.pricing.autoSync,
       ttlHours: DEFAULT_PROFILE.pricing.ttlHours,
       fallbackToCliCost: DEFAULT_PROFILE.pricing.fallbackToCliCost,
+      secondaryUrls: [],
+      autoDiscoverLocalGateway: DEFAULT_PROFILE.pricing.autoDiscoverLocalGateway,
       models: {},
+    },
+    acpAgents: {},
+    monitor: {
+      scanLocalSessions: DEFAULT_PROFILE.monitor.scanLocalSessions,
+      ingestFile: DEFAULT_PROFILE.monitor.ingestFile,
+      externalSources: [],
     },
   };
 }
 
-export function inferModelFamily(modelName) {
-  if (typeof modelName !== "string") return "unknown";
-  const name = modelName.trim();
-  if (!name) return "unknown";
-  if (/deepseek/i.test(name)) return "deepseek";
-  if (/claude|sonnet|opus|haiku/i.test(name)) return "claude";
-  if (/glm|zhipu/i.test(name)) return "glm";
-  if (/qwen/i.test(name)) return "qwen";
-  if (/kimi|moonshot/i.test(name)) return "kimi";
-  if (/gemini/i.test(name)) return "gemini";
-  if (/gpt|o1|o3|o4|codex|astra|sol/i.test(name)) return "openai";
-  return "unknown";
+export function inferModelFamily(modelName, catalog = null) {
+  if (catalog) return inferCatalogModelFamily(modelName, catalog);
+  return inferModelFamilyRegex(modelName);
 }
 
 function readJsonSafe(filePath) {
@@ -498,6 +510,292 @@ function sanitizeNonEmptyString(value, fallback) {
   return trimmed ? trimmed : fallback;
 }
 
+const ACP_AUTO_DEFINITIONS = [
+  {
+    id: "kimi",
+    label: "Kimi Code",
+    binary: "kimi",
+    extraPaths: (home) => [
+      path.join(home, ".kimi-code", "bin", "kimi"),
+      path.join(home, ".local", "bin", "kimi"),
+      "/opt/homebrew/bin/kimi",
+      "/usr/local/bin/kimi",
+    ],
+    args: ["acp"],
+    familyHint: "kimi",
+  },
+  {
+    id: "opencode",
+    label: "OpenCode",
+    binary: "opencode",
+    extraPaths: (home) => [
+      path.join(home, ".opencode", "bin", "opencode"),
+      path.join(home, ".local", "bin", "opencode"),
+      "/opt/homebrew/bin/opencode",
+      "/usr/local/bin/opencode",
+    ],
+    args: ["acp"],
+    familyHint: "openai",
+  },
+  {
+    id: "gemini",
+    label: "Gemini CLI",
+    binary: "gemini",
+    extraPaths: (home) => [
+      path.join(home, ".local", "bin", "gemini"),
+      "/opt/homebrew/bin/gemini",
+      "/usr/local/bin/gemini",
+    ],
+    args: ["--acp"],
+    familyHint: "gemini",
+  },
+  {
+    id: "goose",
+    label: "Goose",
+    binary: "goose",
+    extraPaths: (home) => [
+      path.join(home, ".local", "bin", "goose"),
+      "/opt/homebrew/bin/goose",
+      "/usr/local/bin/goose",
+    ],
+    args: ["acp"],
+    familyHint: null,
+  },
+];
+
+function readKimiDefaultModel(configPath) {
+  try {
+    if (!fs.existsSync(configPath)) return null;
+    const content = fs.readFileSync(configPath, "utf8");
+    // Prefer a root-level default_model assignment (before any [section] table).
+    const rootPart = content.split(/^\s*\[/m)[0];
+    const re = /(?:^|\n)\s*default_model\s*=\s*["']([^"']+)["']/m;
+    const match = re.exec(rootPart) || re.exec(content);
+    if (!match) return null;
+    return sanitizeDetectedScalar(match[1]);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Auto-discover installed ACP-capable CLIs from PATH and standard install paths.
+ * Pure with respect to `env`, `platform`, and `homeDir` (no system fallbacks when
+ * PATH is empty), returning `{}` cleanly when nothing is installed.
+ */
+export function discoverAcpAgents({
+  env = process.env,
+  platform = process.platform,
+  homeDir = os.homedir(),
+  existsSync = fs.existsSync,
+} = {}) {
+  const discovered = {};
+  const home = homeDir || os.homedir();
+
+  const checkExists = (candidate) => {
+    try {
+      return Boolean(existsSync(candidate)) && fs.statSync(candidate).isFile();
+    } catch {
+      try {
+        return Boolean(existsSync(candidate));
+      } catch {
+        return false;
+      }
+    }
+  };
+
+  for (const def of ACP_AUTO_DEFINITIONS) {
+    const pathValue = typeof env?.PATH === "string" ? env.PATH : "";
+    const delimiter = platform === "win32" ? ";" : ":";
+    const exts = platform === "win32" ? [".cmd", ".exe", ".bat", ""] : [""];
+    const dirs = pathValue
+      .split(delimiter)
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    const candidates = [];
+    for (const dir of dirs) {
+      for (const ext of exts) candidates.push(path.join(dir, `${def.binary}${ext}`));
+    }
+    for (const base of def.extraPaths(home)) {
+      for (const ext of exts) candidates.push(`${base}${ext}`);
+    }
+    let command = null;
+    for (const candidate of candidates) {
+      if (checkExists(candidate)) {
+        command = candidate;
+        break;
+      }
+    }
+    if (!command) continue;
+
+    let detectedModel = null;
+    if (def.id === "kimi") {
+      detectedModel = readKimiDefaultModel(path.join(home, ".kimi-code", "config.toml"));
+    }
+    const family =
+      (detectedModel && inferModelFamily(detectedModel) !== "unknown"
+        ? inferModelFamily(detectedModel)
+        : null) || def.familyHint || "unknown";
+    discovered[def.id] = {
+      id: def.id,
+      label: def.label,
+      command,
+      args: [...def.args],
+      detectedModel: detectedModel || null,
+      family,
+      source: "auto",
+    };
+  }
+  return discovered;
+}
+
+function sanitizeAcpAgentId(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(trimmed) ? trimmed : null;
+}
+
+function sanitizeAcpArgs(args, fallback = []) {
+  if (!Array.isArray(args)) return [...fallback];
+  const out = [];
+  for (const arg of args) {
+    if (typeof arg !== "string" || !arg || arg.length > 512) continue;
+    if (/[\r\n\0]/.test(arg)) continue;
+    out.push(arg);
+    if (out.length >= 32) break;
+  }
+  return out;
+}
+
+/**
+ * Merge auto-discovered ACP agents with user `profile.json` `acpAgents`
+ * overrides/additions. Only non-secret scalar fields are retained (never URLs
+ * or credential strings), and any entry with `enabled: false` is omitted.
+ */
+export function resolveAcpAgents(autoDiscovered = {}, profileAcpAgents = {}) {
+  const merged = {};
+  for (const [rawId, raw] of Object.entries(autoDiscovered || {})) {
+    const id = sanitizeAcpAgentId(rawId);
+    if (!id || !raw || typeof raw !== "object") continue;
+    merged[id] = {
+      id,
+      label: raw.label || id,
+      command: raw.command,
+      args: [...(raw.args || [])],
+      detectedModel: raw.detectedModel || null,
+      model: null,
+      defaultEffort: null,
+      family: raw.family || "unknown",
+      maxConcurrency: null,
+      enabled: true,
+      source: raw.source || "auto",
+    };
+  }
+
+  if (profileAcpAgents && typeof profileAcpAgents === "object" && !Array.isArray(profileAcpAgents)) {
+    for (const [rawId, rawCfg] of Object.entries(profileAcpAgents)) {
+      const id = sanitizeAcpAgentId(rawId);
+      if (!id || !rawCfg || typeof rawCfg !== "object" || Array.isArray(rawCfg)) continue;
+      if (rawCfg.enabled === false) {
+        delete merged[id];
+        continue;
+      }
+      const existing = merged[id];
+      const cleanLabel =
+        typeof rawCfg.label === "string" ? sanitizeDetectedScalar(rawCfg.label) : null;
+      const cleanCommand =
+        typeof rawCfg.command === "string" ? sanitizeDetectedScalar(rawCfg.command) : null;
+      const command = cleanCommand || existing?.command || null;
+      if (!command) continue;
+      const cleanModel =
+        (typeof rawCfg.model === "string" ? sanitizeDetectedScalar(rawCfg.model) : null) ||
+        existing?.model ||
+        existing?.detectedModel ||
+        null;
+      const cleanEffort =
+        (typeof rawCfg.defaultEffort === "string"
+          ? sanitizeDetectedScalar(rawCfg.defaultEffort)
+          : null) || null;
+      const cleanFamily =
+        (typeof rawCfg.family === "string" ? sanitizeDetectedScalar(rawCfg.family) : null) ||
+        (cleanModel ? inferModelFamily(cleanModel) : null) ||
+        existing?.family ||
+        "unknown";
+      const maxConcRaw = Number(rawCfg.maxConcurrency);
+      const maxConcurrency =
+        Number.isFinite(maxConcRaw) && maxConcRaw >= 1
+          ? Math.min(16, Math.floor(maxConcRaw))
+          : null;
+      merged[id] = {
+        id,
+        label: cleanLabel || existing?.label || id,
+        command,
+        args: sanitizeAcpArgs(rawCfg.args, existing?.args || []),
+        detectedModel: existing?.detectedModel || null,
+        model: cleanModel,
+        defaultEffort: cleanEffort,
+        family: cleanFamily === "unknown" ? existing?.family || "unknown" : cleanFamily,
+        maxConcurrency,
+        enabled: true,
+        source: existing ? existing.source : "custom",
+      };
+    }
+  }
+
+  // Drop `null` optional placeholders for cleaner compact snapshots.
+  for (const agent of Object.values(merged)) {
+    for (const key of ["model", "defaultEffort", "maxConcurrency", "detectedModel"]) {
+      if (agent[key] === null || agent[key] === undefined) delete agent[key];
+    }
+  }
+  return merged;
+}
+
+function sanitizeMonitorExternalSource(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const id = typeof raw.id === "string" ? sanitizeAcpAgentId(raw.id) : null;
+  const dir = typeof raw.dir === "string" && raw.dir.trim() ? raw.dir.trim() : null;
+  if (!id || !dir) return null;
+  const entry = { id, dir };
+  const strFields = [
+    "label",
+    "filePattern",
+    "modelPath",
+    "usagePath",
+    "timestampPath",
+    "sessionIdPath",
+    "filterPath",
+  ];
+  for (const field of strFields) {
+    if (typeof raw[field] === "string" && raw[field].trim()) {
+      entry[field] = raw[field].trim().slice(0, 256);
+    }
+  }
+  if ("filterValue" in raw && (typeof raw.filterValue === "string" || typeof raw.filterValue === "number")) {
+    entry.filterValue = raw.filterValue;
+  }
+  if (typeof raw.enabled === "boolean") entry.enabled = raw.enabled;
+  return entry;
+}
+
+function mergeMonitorConfig(raw) {
+  const out = {
+    scanLocalSessions: true,
+    ingestFile: null,
+    externalSources: [],
+  };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  if (typeof raw.scanLocalSessions === "boolean") out.scanLocalSessions = raw.scanLocalSessions;
+  if ("ingestFile" in raw) out.ingestFile = sanitizeNullableString(raw.ingestFile);
+  if (Array.isArray(raw.externalSources)) {
+    out.externalSources = raw.externalSources
+      .slice(0, 64)
+      .map(sanitizeMonitorExternalSource)
+      .filter(Boolean);
+  }
+  return out;
+}
+
 function sanitizePricingOverride(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const out = {};
@@ -604,6 +902,19 @@ function mergeProfileFromObject(base, raw) {
     if (typeof pricing.fallbackToCliCost === "boolean") {
       base.pricing.fallbackToCliCost = pricing.fallbackToCliCost;
     }
+    if (typeof pricing.autoDiscoverLocalGateway === "boolean") {
+      base.pricing.autoDiscoverLocalGateway = pricing.autoDiscoverLocalGateway;
+    }
+    if (Array.isArray(pricing.secondaryUrls)) {
+      base.pricing.secondaryUrls = [
+        ...new Set(
+          pricing.secondaryUrls
+            .filter((u) => typeof u === "string")
+            .map((u) => u.trim())
+            .filter((u) => /^https?:\/\/\S+$/i.test(u))
+        ),
+      ].slice(0, 32);
+    }
     if (pricing.models && typeof pricing.models === "object" && !Array.isArray(pricing.models)) {
       for (const [rawKey, rawValue] of Object.entries(pricing.models)) {
         if (typeof rawKey !== "string") continue;
@@ -618,6 +929,48 @@ function mergeProfileFromObject(base, raw) {
         }
       }
     }
+  }
+  if (raw.acpAgents && typeof raw.acpAgents === "object" && !Array.isArray(raw.acpAgents)) {
+    const clean = {};
+    for (const [rawKey, rawVal] of Object.entries(raw.acpAgents)) {
+      const id = sanitizeAcpAgentId(rawKey);
+      if (!id || !rawVal || typeof rawVal !== "object" || Array.isArray(rawVal)) continue;
+      const entry = {};
+      if (rawVal.enabled === false) {
+        clean[id] = { enabled: false };
+        continue;
+      }
+      if (typeof rawVal.label === "string" && rawVal.label.trim()) {
+        entry.label = rawVal.label.trim().slice(0, 128);
+      }
+      if (typeof rawVal.command === "string" && rawVal.command.trim()) {
+        entry.command = rawVal.command.trim().slice(0, 256);
+      }
+      if (Array.isArray(rawVal.args)) {
+        entry.args = rawVal.args
+          .filter((a) => typeof a === "string" && a && !/[\r\n\0]/.test(a))
+          .slice(0, 32);
+      }
+      if (typeof rawVal.model === "string" && rawVal.model.trim()) {
+        entry.model = rawVal.model.trim();
+      }
+      if (typeof rawVal.defaultEffort === "string" && rawVal.defaultEffort.trim()) {
+        entry.defaultEffort = rawVal.defaultEffort.trim();
+      }
+      if (typeof rawVal.family === "string" && rawVal.family.trim()) {
+        entry.family = rawVal.family.trim();
+      }
+      const maxConc = Number(rawVal.maxConcurrency);
+      if (Number.isFinite(maxConc) && maxConc >= 1) {
+        entry.maxConcurrency = Math.min(16, Math.floor(maxConc));
+      }
+      entry.enabled = rawVal.enabled !== false;
+      clean[id] = entry;
+    }
+    base.acpAgents = clean;
+  }
+  if (raw.monitor && typeof raw.monitor === "object" && !Array.isArray(raw.monitor)) {
+    base.monitor = mergeMonitorConfig(raw.monitor);
   }
   return base;
 }
@@ -712,6 +1065,11 @@ export function loadTrihelmProfile({
   applyEnvOverrides(profile, env);
 
   const detected = detectLocalCliModels({ claudeSettingsPath, codexConfigPath, homeDir });
+  const autoAcpAgents = discoverAcpAgents({
+    env,
+    homeDir: homeDir || os.homedir(),
+  });
+  detected.acpAgents = autoAcpAgents;
 
   const ccFamilyConfigured = profile.pools.cc.family;
   const resolvedCcFamily = normalizePoolFamily(
@@ -756,9 +1114,13 @@ export function loadTrihelmProfile({
     },
     pricing: {
       ...profile.pricing,
+      secondaryUrls: [...profile.pricing.secondaryUrls],
       models: { ...profile.pricing.models },
     },
+    acpAgents: resolveAcpAgents(autoAcpAgents, profile.acpAgents),
+    monitor: mergeMonitorConfig(profile.monitor),
   };
+  detected.acpAgents = { ...autoAcpAgents };
 
   return {
     profilePath: profilePath || null,
@@ -766,6 +1128,7 @@ export function loadTrihelmProfile({
     parseError: parseError || null,
     detected,
     effective,
+    resolved: { effective, detected },
   };
 }
 

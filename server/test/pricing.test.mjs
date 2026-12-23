@@ -10,11 +10,16 @@ import {
   DEFAULT_PRICING_TTL_HOURS,
   calculateUsageCost,
   compactModelsDevCatalog,
+  compactOpenAiModelsPricing,
   createPricingManager,
+  discoverLocalGatewayPricingTargets,
+  fetchSecondaryModelsPricing,
+  inferCatalogModelFamily,
   matchCatalogEntry,
   normalizeTokenUsage,
   resolveModelPricing,
   resolveSafeRedirect,
+  splitModelKey,
 } from "../lib/pricing.mjs";
 import {
   baseEnv,
@@ -1229,4 +1234,284 @@ test("MCP E2E: daily telemetry pricing parity with distinct output and reasoning
     await closeHttpServer(pricingHttp);
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("multi-segment unknown gateway prefixes and tags are stripped in catalog and profile lookups", () => {
+  const catalog = compactModelsDevCatalog({
+    moonshotai: {
+      id: "moonshotai",
+      models: {
+        "kimi-k3.2-flash": {
+          id: "kimi-k3.2-flash",
+          name: "Kimi K3.2 Flash",
+          cost: { input: 0.3, output: 1.2 },
+        },
+      },
+    },
+  });
+  const hit = matchCatalogEntry("proxy-a/sub-b/kimi-k3.2-flash[1m]", catalog);
+  assert.ok(hit);
+  assert.equal(hit.entryKey, "moonshotai/kimi-k3.2-flash");
+  assert.equal(
+    matchCatalogEntry("x/y/z/claude-sonnet-4-5:latest", compactModelsDevCatalog({
+      anthropic: {
+        id: "anthropic",
+        models: { "claude-sonnet-4-5": { id: "claude-sonnet-4-5", cost: { input: 3, output: 15 } } },
+      },
+    }))?.entryKey,
+    "anthropic/claude-sonnet-4-5"
+  );
+
+  const profileHit = resolveModelPricing("proxy-a/sub-b/kimi-k3.2-flash[1m]", {
+    catalog,
+    profilePricing: { models: { "kimi-k3.2-flash": { input: 1, output: 2 } } },
+  });
+  assert.equal(profileHit.source, "custom");
+  assert.equal(profileHit.rate.input, 1);
+});
+
+test("non-zero paid reseller rates are preferred over $0 plan rows unless query asks for plan/free", () => {
+  const catalog = compactModelsDevCatalog({
+    "kimi-code-plan-cn": {
+      id: "kimi-code-plan-cn",
+      models: {
+        "k3.2-flash": { id: "k3.2-flash", name: "k3.2-flash", cost: { input: 0, output: 0 } },
+      },
+    },
+    "opencode-go": {
+      id: "opencode-go",
+      models: {
+        "kimi-k3.2-flash": { id: "kimi-k3.2-flash", name: "Kimi K3.2 Flash", cost: { input: 0.3, output: 1.2 } },
+      },
+    },
+  });
+  const normal = matchCatalogEntry("kimi-k3.2-flash", catalog);
+  assert.equal(normal.entryKey, "opencode-go/kimi-k3.2-flash");
+  assert.deepEqual(normal.entry.cost, { input: 0.3, output: 1.2 });
+
+  // Exact provider/id match still wins (step 1).
+  const exact = matchCatalogEntry("kimi-code-plan-cn/k3.2-flash", catalog);
+  assert.equal(exact.entryKey, "kimi-code-plan-cn/k3.2-flash");
+
+  // Explicit plan query still resolves plan rows.
+  const planCatalog = compactModelsDevCatalog({
+    resellerx: {
+      id: "resellerx",
+      models: {
+        "k3.2-flash-plan": { id: "k3.2-flash-plan", name: "k3.2-flash-plan", cost: { input: 0, output: 0 } },
+        "k3.2-flash-paid": { id: "k3.2-flash-paid", name: "k3.2-flash-paid", cost: { input: 0.3, output: 1.2 } },
+      },
+    },
+  });
+  assert.equal(matchCatalogEntry("k3.2-flash-plan", planCatalog).entryKey, "resellerx/k3.2-flash-plan");
+});
+
+test("splitModelKey handles built-in, structured acp/local/ext, pool keys, and URL/tag exclusions", () => {
+  assert.deepEqual(splitModelKey("cc:claude-sonnet-4-5"), { backend: "cc", model: "claude-sonnet-4-5" });
+  assert.deepEqual(splitModelKey("acp:my-agent:model-x"), { backend: "acp:my-agent", model: "model-x" });
+  assert.deepEqual(splitModelKey("local:kimi:kimi-k3"), { backend: "local:kimi", model: "kimi-k3" });
+  assert.deepEqual(splitModelKey("ext:custom:foo"), { backend: "ext:custom", model: "foo" });
+  assert.deepEqual(splitModelKey("pool9:model-a"), { backend: "pool9", model: "model-a" });
+  assert.deepEqual(splitModelKey("claude-3:free"), { backend: null, model: "claude-3:free" });
+  assert.deepEqual(splitModelKey("http://127.0.0.1:8080/v1"), { backend: null, model: "http://127.0.0.1:8080/v1" });
+  assert.deepEqual(splitModelKey("plain-model", "custompool"), { backend: "custompool", model: "plain-model" });
+
+  const secondary = compactOpenAiModelsPricing(
+    { data: [{ id: "kimi-k3.2-flash", pricing: { prompt: "0.0000003", completion: "0.0000012" } }] },
+    { sourceUrl: "http://127.0.0.1:8080/v1/models" }
+  );
+  const priced = resolveModelPricing("local:kimi:kimi-k3.2-flash", { secondaryCatalog: secondary });
+  assert.equal(priced.source, "gateway");
+  assert.equal(priced.rate.input, 0.3);
+  assert.equal(priced.rate.output, 1.2);
+});
+
+test("inferCatalogModelFamily maps canonical providers to clean families and falls back safely", () => {
+  const catalog = compactModelsDevCatalog({
+    moonshotai: {
+      id: "moonshotai",
+      models: { "some-id-123": { id: "some-id-123", cost: { input: 1, output: 2 } } },
+    },
+    zhipuai: {
+      id: "zhipuai",
+      models: { "z-code-900": { id: "z-code-900", cost: { input: 1, output: 2 } } },
+    },
+    acmeprov: {
+      id: "acmeprov",
+      models: { "acme-bot": { id: "acme-bot", cost: { input: 1, output: 2 } } },
+    },
+  });
+  assert.equal(inferCatalogModelFamily("some-id-123", catalog), "kimi");
+  assert.equal(inferCatalogModelFamily("z-code-900", catalog), "glm");
+  assert.equal(inferCatalogModelFamily("acme-bot", catalog), "acmeprov");
+  // Regex fallback when nothing matches catalog.
+  assert.equal(inferCatalogModelFamily("unmatched-claude-thing", catalog), "claude");
+  assert.equal(inferCatalogModelFamily("unmatched-thing", null), "unknown");
+});
+
+test("compactOpenAiModelsPricing handles per-token strings and per-1M numbers", () => {
+  const compact = compactOpenAiModelsPricing(
+    {
+      data: [
+        {
+          id: "model-a",
+          name: "Model A",
+          owned_by: "moonshotai",
+          pricing: {
+            prompt: "0.0000003",
+            completion: "0.0000012",
+            input_cache_read: "0.00000003",
+            reasoning: 0.000002,
+          },
+        },
+        {
+          id: "model-b",
+          owned_by: "gateway",
+          pricing: { prompt: 0.5, completion: 1.5, input_cache_write: 0.625 },
+        },
+        { id: "unpriced" },
+      ],
+    },
+    { sourceUrl: "http://127.0.0.1:3000/v1/models" }
+  );
+  assert.equal(compact.modelCount, 2);
+  assert.equal(compact.sourceUrl, "http://127.0.0.1:3000/v1/models");
+  assert.deepEqual(compact.entries["moonshotai/model-a"].cost, {
+    input: 0.3,
+    output: 1.2,
+    cache_read: 0.03,
+    reasoning: 2,
+  });
+  assert.deepEqual(compact.entries["gateway/model-b"].cost, {
+    input: 0.5,
+    output: 1.5,
+    cache_write: 0.625,
+  });
+  assert.equal(
+    matchCatalogEntry("gateway/model-b", compact)?.entryKey,
+    "gateway/model-b"
+  );
+});
+
+test("discoverLocalGatewayPricingTargets enforces loopback-only guard and keeps tokens in memory", () => {
+  const home = makeTempDir("trihelm-pricing-gw-");
+  try {
+    fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, ".claude", "settings.json"),
+      JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: "http://127.0.0.1:8787/anthropic",
+          ANTHROPIC_AUTH_TOKEN: "local-secret-token-abc",
+        },
+      })
+    );
+    fs.mkdirSync(path.join(home, ".dsh"), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, ".dsh", "settings.yaml"),
+      [
+        "llm:",
+        "  baseURL: http://localhost:9999/v1",
+        "  other: https://remote.external.example.com/v1",
+        "  bad: http://192.168.1.50:8000/v1",
+      ].join("\n")
+    );
+    fs.mkdirSync(path.join(home, ".kimi-code"), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, ".kimi-code", "config.toml"),
+      ['base_url = "http://[::1]:7777"', 'api_key = "kimi-local-key-xyz"'].join("\n")
+    );
+    fs.appendFileSync(
+      path.join(home, ".claude", "settings.json"),
+      ""
+    );
+    const targets = discoverLocalGatewayPricingTargets({ homeDir: home, env: {} });
+    const urls = targets.map((t) => t.url);
+    assert.ok(urls.includes("http://127.0.0.1:8787/anthropic/v1/models"), `got ${urls.join(", ")}`);
+    assert.ok(urls.includes("http://localhost:9999/v1/models"));
+    assert.ok(urls.some((u) => u.includes("7777") && u.endsWith("/v1/models")));
+    // Never auto-probe remote or LAN hosts.
+    assert.ok(!urls.some((u) => u.includes("remote.external") || u.includes("192.168.")));
+    const claudeTarget = targets.find((t) => t.url.includes("8787"));
+    assert.equal(claudeTarget.token, "local-secret-token-abc");
+
+    // Remote hosts in Claude settings are rejected too.
+    fs.writeFileSync(
+      path.join(home, ".claude", "settings.json"),
+      JSON.stringify({ env: { ANTHROPIC_BASE_URL: "https://api.remote-gateway.example.com" } })
+    );
+    const noneTargets = discoverLocalGatewayPricingTargets({ homeDir: home, env: {} });
+    assert.ok(!noneTargets.some((t) => t.url.includes("remote-gateway")));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("fetchSecondaryModelsPricing honors disable env, merges targets + secondaryUrls, and fails gracefully", async () => {
+  const disabledCalls = [];
+  const disabled = await fetchSecondaryModelsPricing(
+    [{ url: "http://127.0.0.1:8080/v1/models" }],
+    {
+      env: { TRIHELM_PRICING_DISABLE_FETCH: "1" },
+      fetchImpl: async (...args) => {
+        disabledCalls.push(args);
+        throw new Error("should not fetch");
+      },
+    }
+  );
+  assert.equal(disabled.modelCount, 0);
+  assert.equal(disabledCalls.length, 0);
+
+  const calls = [];
+  const fetchImpl = async (url, opts) => {
+    calls.push({ url, headers: opts?.headers });
+    if (String(url).includes("9999")) throw new Error("ECONNREFUSED");
+    if (String(url).includes("8888")) {
+      return {
+        status: 200,
+        ok: true,
+        headers: { get: () => null },
+        text: async () => JSON.stringify({ data: [{ id: "paid-model", owned_by: "gatewayb", pricing: { prompt: "0.000001", completion: "0.000003" } }] }),
+      };
+    }
+    return {
+      status: 200,
+      ok: true,
+      headers: { get: () => null },
+      text: async () => JSON.stringify({ data: [{ id: "flash-1", owned_by: "moonshotai", pricing: { prompt: "0.0000003", completion: "0.0000012" } }] }),
+    };
+  };
+  const merged = await fetchSecondaryModelsPricing(
+    [
+      { url: "http://127.0.0.1:8080/v1/models", token: "in-memory-token" },
+      { url: "http://127.0.0.1:9999/v1/models" },
+    ],
+    {
+      env: {},
+      fetchImpl,
+      profilePricing: { secondaryUrls: ["http://localhost:8888", "not-a-url"] },
+    }
+  );
+  assert.equal(merged.modelCount, 2);
+  assert.ok(merged.entries["moonshotai/flash-1"]);
+  assert.ok(merged.entries["gatewayb/paid-model"]);
+  assert.equal(merged.entries["moonshotai/flash-1"].cost.input, 0.3);
+  // Token only sent as Authorization header, never in catalog or URLs.
+  assert.ok(!JSON.stringify(merged).includes("in-memory-token"));
+  const authCall = calls.find((c) => c.url.includes("8080"));
+  assert.equal(authCall.headers.Authorization, "Bearer in-memory-token");
+
+  // Secondary catalog priority: models.dev wins over secondaryCatalog; secondary wins over null.
+  const mainCatalog = compactModelsDevCatalog({
+    moonshotai: {
+      id: "moonshotai",
+      models: { "flash-1": { id: "flash-1", cost: { input: 0.2, output: 0.8 } } },
+    },
+  });
+  const both = resolveModelPricing("flash-1", { catalog: mainCatalog, secondaryCatalog: merged });
+  assert.equal(both.source, "models.dev");
+  assert.equal(both.rate.input, 0.2);
+  const onlySecondary = resolveModelPricing("paid-model", { catalog: mainCatalog, secondaryCatalog: merged });
+  assert.equal(onlySecondary.source, "gateway");
+  assert.equal(onlySecondary.rate.input, 1);
 });
