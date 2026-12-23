@@ -37,9 +37,24 @@ export const VALID_NODE_KINDS = ["worker", "shell", "review"];
 
 const NODE_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
 const DANGEROUS_NODE_IDS = new Set(["__proto__", "prototype", "constructor"]);
-const VALID_BACKENDS = new Set(["auto", "dsh", "zcode", "codex", "cc"]);
-const WORKER_BACKENDS = new Set(["auto", "dsh", "zcode", "codex", "cc"]);
-const REVIEW_BACKENDS = new Set(["auto", "codex", "dsh", "zcode", "cc"]);
+const VALID_BACKENDS = new Set(["auto", "dsh", "zcode", "codex", "cc", "acp"]);
+const WORKER_BACKENDS = new Set(["auto", "dsh", "zcode", "codex", "cc", "acp"]);
+const REVIEW_BACKENDS = new Set(["auto", "codex", "dsh", "zcode", "cc", "acp"]);
+const ACP_AGENT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+
+function isAcpBackendSpec(value) {
+  if (typeof value !== "string") return false;
+  const clean = value.trim();
+  if (clean.toLowerCase() === "acp") return true;
+  const match = /^acp:([^:]+)$/i.exec(clean);
+  return Boolean(match && ACP_AGENT_ID_RE.test(match[1]));
+}
+
+function isAllowedBackend(value, allowedSet) {
+  if (typeof value !== "string") return false;
+  if (allowedSet.has(value)) return true;
+  return isAcpBackendSpec(value);
+}
 const VALID_PERMISSION_POLICIES = new Set(["allow_all", "read_only"]);
 const VALID_NODE_STATUSES = new Set([
   "pending",
@@ -171,6 +186,7 @@ const RESUME_PATCH_FIELDS = [
   "prompt",
   "backend",
   "model",
+  "agent",
   "reasoningEffort",
   "command",
   "argv",
@@ -328,6 +344,7 @@ function normalizeBackendName(value) {
   if (clean === "zcode" || clean.startsWith("zcode-") || clean.startsWith("zcode_")) {
     return "zcode";
   }
+  if (clean === "acp" || clean.startsWith("acp:")) return clean;
   return clean;
 }
 
@@ -337,8 +354,12 @@ function backendToolName(backend) {
   if (normalized === "dsh") return "dsh_run";
   if (normalized === "zcode") return "zcode_run";
   if (normalized === "cc") return "cc_run";
+  if (normalized === "acp" || normalized?.startsWith("acp:")) return "acp_run";
   return "worker_run";
 }
+
+const backendToToolName = backendToolName;
+export { normalizeBackendName, backendToolName, backendToToolName };
 
 function isQuotaLikeInfo(info, extra = {}) {
   if (!info || typeof info !== "object") {
@@ -683,9 +704,13 @@ function normalizeNode(rawNode, index, baseCwd) {
   if (kind === "worker") {
     assertNonEmptyPrompt(rawNode, `Worker node "${id}"`);
     const backend = rawNode.backend === undefined ? "auto" : rawNode.backend;
-    if (typeof backend !== "string" || !WORKER_BACKENDS.has(backend)) {
+    if (
+      !isAllowedBackend(backend, WORKER_BACKENDS) ||
+      (backend === "acp" &&
+        (typeof rawNode.agent !== "string" || !ACP_AGENT_ID_RE.test(rawNode.agent.trim())))
+    ) {
       throw validationError(
-        `Worker node "${id}" has invalid \`backend\` ${JSON.stringify(backend)}; expected auto, dsh, zcode, codex, or cc.`
+        `Worker node "${id}" has invalid \`backend\` ${JSON.stringify(backend)}; expected auto, dsh, zcode, codex, cc, acp (with agent), or acp:<agentId>.`
       );
     }
     const permissionPolicy =
@@ -772,9 +797,13 @@ function normalizeNode(rawNode, index, baseCwd) {
   } else if (kind === "review") {
     assertNonEmptyPrompt(rawNode, `Review node "${id}"`);
     const backend = rawNode.backend === undefined ? "auto" : rawNode.backend;
-    if (typeof backend !== "string" || !REVIEW_BACKENDS.has(backend)) {
+    if (
+      !isAllowedBackend(backend, REVIEW_BACKENDS) ||
+      (backend === "acp" &&
+        (typeof rawNode.agent !== "string" || !ACP_AGENT_ID_RE.test(rawNode.agent.trim())))
+    ) {
       throw validationError(
-        `Review node "${id}" has invalid \`backend\` ${JSON.stringify(backend)}; expected auto, codex, dsh, zcode, or cc.`
+        `Review node "${id}" has invalid \`backend\` ${JSON.stringify(backend)}; expected auto, codex, dsh, zcode, cc, acp (with agent), or acp:<agentId>.`
       );
     }
     normalized.backend = backend;
@@ -782,6 +811,10 @@ function normalizeNode(rawNode, index, baseCwd) {
     const reasoningEffort = normalizeNodeReasoningEffort(rawNode, id);
     if (reasoningEffort !== undefined) normalized.reasoningEffort = reasoningEffort;
     else delete normalized.reasoningEffort;
+  }
+
+  if (typeof rawNode.agent === "string" && rawNode.agent.trim()) {
+    normalized.agent = rawNode.agent.trim();
   }
 
   // Preserve array fields without sharing the caller's mutable arrays.
