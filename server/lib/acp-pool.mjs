@@ -11,6 +11,27 @@ const INVALID_SESSION_RE =
 const THINKING_ID_RE = /^(thinking|thought_level|reasoning_effort|reasoning|effort)$/i;
 const UNATTENDED_MODES = ["auto", "yolo", "bypass", "bypassPermissions", "allow_all"];
 const INTERACTIVE_MODES = ["default", "ask"];
+const RUNTIME_ACP_ARGS = Symbol.for("trihelm.runtimeAcpArgs");
+const terminatedChildren = new WeakSet();
+const childKillTimers = new WeakMap();
+
+function isUnattendedModeValue(value) {
+  const v = String(value || "").trim().toLowerCase();
+  if (!v) return false;
+  return (
+    UNATTENDED_MODES.some((m) => m.toLowerCase() === v) ||
+    /^(bypass[-_]?permissions|allow[-_]?all|full[-_]?auto|yolo[-_]?(?:mode)?)$/.test(v)
+  );
+}
+
+function hasRestrictiveScope(args, scopeConfig, permissionPolicy) {
+  if (permissionPolicy === "read_only") return true;
+  if (scopeConfig?.hasExplicitScope) return true;
+  return (
+    (Array.isArray(args?.allowedPaths) && args.allowedPaths.length > 0) ||
+    (Array.isArray(args?.forbiddenPaths) && args.forbiddenPaths.length > 0)
+  );
+}
 
 function toRegExp(pattern) {
   if (!pattern) return null;
@@ -681,6 +702,59 @@ export class GenericAcpClient {
     }
   }
 
+  /**
+   * Idempotent child teardown: closes stdio pipes, sends SIGTERM, and escalates
+   * to SIGKILL via an unref()'d timer cleared on exit/close. Safe to call
+   * multiple times for the same child process.
+   */
+  terminateChild(proc, { graceMs = 500 } = {}) {
+    if (!proc) return;
+    if (terminatedChildren.has(proc)) return;
+    terminatedChildren.add(proc);
+
+    const existingTimer = childKillTimers.get(proc);
+    if (existingTimer) clearTimeout(existingTimer);
+    childKillTimers.delete(proc);
+
+    const closePipe = (stream) => {
+      if (!stream) return;
+      try { stream.on("error", () => {}); } catch {}
+      try { stream.end?.(); } catch {}
+      try { stream.destroy?.(); } catch {}
+    };
+
+    try {
+      proc.stdout?.removeAllListeners?.("data");
+      proc.stderr?.removeAllListeners?.("data");
+    } catch {}
+
+    closePipe(proc.stdin);
+    closePipe(proc.stdout);
+    closePipe(proc.stderr);
+
+    const stillRunning = () => proc.exitCode === null && proc.signalCode === null;
+    if (stillRunning()) {
+      try { proc.kill("SIGTERM"); } catch {}
+      const ms = Number.isFinite(Number(graceMs)) && Number(graceMs) >= 0 ? Number(graceMs) : 500;
+      const killTimer = setTimeout(() => {
+        childKillTimers.delete(proc);
+        if (stillRunning()) {
+          try { proc.kill("SIGKILL"); } catch {}
+        }
+      }, ms);
+      if (typeof killTimer.unref === "function") killTimer.unref();
+      childKillTimers.set(proc, killTimer);
+      const disarm = () => {
+        clearTimeout(killTimer);
+        childKillTimers.delete(proc);
+      };
+      try {
+        proc.once("exit", disarm);
+        proc.once("close", disarm);
+      } catch {}
+    }
+  }
+
   handleProcessFailure(proc, err, { source = "process", kill = true } = {}) {
     if (this.proc !== proc) return;
     this.log(`[${this.workerId}] ${this.label} ACP ${source} failure: ${err?.message || err}`);
@@ -690,7 +764,7 @@ export class GenericAcpClient {
     }
     this.pending.clear();
     const rl = this.rl;
-    this.proc = null;
+    if (this.proc === proc) this.proc = null;
     this.rl = null;
     this.initPromise = null;
     this.activeTurn = null;
@@ -702,11 +776,7 @@ export class GenericAcpClient {
         rl.close();
       } catch {}
     }
-    if (kill) {
-      try {
-        if (!proc.killed) proc.kill("SIGTERM");
-      } catch {}
-    }
+    this.terminateChild(proc, { graceMs: kill ? (this.killGraceMs || 500) : 0 });
     if (this.onExit) this.onExit(this.workerId);
   }
 
@@ -1164,7 +1234,7 @@ export class GenericAcpClient {
         onSessionInvalidated
       );
       const { sessionId, createdNew } = session;
-      const configOptions = session.configOptions || [];
+      let configOptions = session.configOptions || this.sessionConfigs.get(sessionId)?.configOptions || [];
       let activeModel = null;
       let modelSwitchNote = null;
 
@@ -1213,9 +1283,48 @@ export class GenericAcpClient {
         this.log(`[${this.workerId}] ${thinkingResolved.note}`);
       }
 
-      // 3. Permission mode switching
-      const modeOpt = findConfigOption(configOptions, { category: "mode", idPattern: /^mode$/i });
-      const modeResolved = resolveAcpModeOption(modeOpt || configOptions, permissionPolicy);
+      // 3. Permission mode switching. For read_only or explicit allowedPaths/
+      // forbiddenPaths scope enforcement, prefer interactive default/ask so
+      // session/request_permission callbacks stay active; only unrestricted
+      // allow_all may switch into unattended yolo/auto/bypass modes.
+      const restrictiveTurn = hasRestrictiveScope(args, effectiveScope, permissionPolicy);
+      const modePolicy = restrictiveTurn ? "read_only" : permissionPolicy;
+      const updateCachedMode = (targetModeId) => {
+        const snapshot = this.sessionConfigs.get(sessionId);
+        if (!snapshot) return;
+        if (!snapshot.modes) snapshot.modes = { availableModes: [], currentModeId: targetModeId };
+        snapshot.modes.currentModeId = targetModeId;
+        if (Array.isArray(snapshot.configOptions)) {
+          snapshot.configOptions = snapshot.configOptions.map((opt) =>
+            opt && (opt.category === "mode" || opt.id === "mode")
+              ? { ...opt, currentValue: targetModeId }
+              : opt
+          );
+          session.configOptions = snapshot.configOptions;
+          configOptions = snapshot.configOptions;
+        }
+      };
+      const currentModeValue = () => {
+        const freshOpt = findModeOption(configOptions);
+        return (
+          freshOpt?.currentValue ??
+          this.sessionConfigs.get(sessionId)?.modes?.currentModeId ??
+          session.modes?.currentModeId ??
+          null
+        );
+      };
+
+      const failClosedError = (detail) => {
+        const err = new Error(
+          `${this.label} refusing to run ${restrictiveTurn && permissionPolicy === "allow_all" ? "scope-restricted" : "read_only"} turn in unattended ACP mode${detail ? `: ${detail}` : ""}`
+        );
+        err.code = "ACP_PERMISSION_MODE_UNSAFE";
+        err.sessionId = sessionId;
+        return err;
+      };
+
+      const modeOpt = findModeOption(configOptions);
+      const modeResolved = resolveAcpModeOption(modeOpt || configOptions, modePolicy);
       if (modeResolved.configId && modeResolved.value && modeResolved.needsSwitch) {
         const out = await this.applyConfigOption(
           sessionId,
@@ -1226,14 +1335,19 @@ export class GenericAcpClient {
           "mode"
         );
         if (out && typeof out === "object" && out.warning) {
-          // Non-fatal: permission callback still enforces policy.
           this.log(`[${this.workerId}] ${out.warning}`);
+          if (modePolicy === "read_only" && isUnattendedModeValue(currentModeValue())) {
+            throw failClosedError(out.warning);
+          }
+        } else {
+          updateCachedMode(out || modeResolved.value);
         }
-      } else if (!modeOpt && session.modes && Array.isArray(session.modes.availableModes)) {
+      } else if (!modeOpt && (session.modes || this.sessionConfigs.get(sessionId)?.modes) && Array.isArray((this.sessionConfigs.get(sessionId)?.modes || session.modes).availableModes)) {
         // Legacy ACP `session/set_mode` fallback when modes are not in configOptions.
-        const avail = session.modes.availableModes.map((m) => ({ value: m.id, name: m.name || m.id }));
-        const synthetic = { id: "mode", category: "mode", currentValue: session.modes.currentModeId, options: avail };
-        const legacyMode = resolveAcpModeOption(synthetic, permissionPolicy);
+        const modesState = this.sessionConfigs.get(sessionId)?.modes || session.modes;
+        const avail = modesState.availableModes.map((m) => ({ value: m.id, name: m.name || m.id }));
+        const synthetic = { id: "mode", category: "mode", currentValue: currentModeValue(), options: avail };
+        const legacyMode = resolveAcpModeOption(synthetic, modePolicy);
         if (legacyMode.value && legacyMode.needsSwitch) {
           try {
             await this.request(
@@ -1242,10 +1356,24 @@ export class GenericAcpClient {
               remainingMs(15_000),
               signal
             );
+            updateCachedMode(legacyMode.value);
           } catch (err) {
             if (err?.name === "AbortError" || err?.timedOut) throw err;
+            const stillMode = currentModeValue();
+            if (modePolicy === "read_only" && (isUnattendedModeValue(stillMode) || isUnattendedModeValue(modesState.currentModeId))) {
+              throw failClosedError(err?.message || String(err));
+            }
+            if (modePolicy === "read_only") {
+              this.log(`[${this.workerId}] Legacy session/set_mode failed: ${err?.message || err}`);
+            }
           }
         }
+      }
+
+      // Final fail-closed guard: never start a restrictive turn while the session
+      // is still known to be in an unattended mode that skips permission prompts.
+      if (modePolicy === "read_only" && isUnattendedModeValue(currentModeValue())) {
+        throw failClosedError(`current mode is '${currentModeValue()}'`);
       }
 
       const turn = {
@@ -1422,7 +1550,7 @@ export class GenericAcpClient {
   dispose() {
     const proc = this.proc;
     const rl = this.rl;
-    this.proc = null;
+    if (this.proc && proc) this.proc = null;
     this.rl = null;
     this.initPromise = null;
     this.activeTurn = null;
@@ -1444,39 +1572,9 @@ export class GenericAcpClient {
     }
     if (proc) {
       try {
-        proc.removeAllListeners("exit");
-        proc.removeAllListeners("error");
         proc.on("error", () => {});
-        proc.stderr?.removeAllListeners("data");
-        proc.stdout?.removeAllListeners("data");
       } catch {}
-      if (!proc.killed) {
-        try {
-          proc.kill("SIGTERM");
-        } catch {}
-      }
-
-      const closePipe = (stream) => {
-        if (!stream) return;
-        try { stream.on("error", () => {}); } catch {}
-        try { stream.end(); } catch {}
-        try { stream.destroy(); } catch {}
-      };
-      closePipe(proc.stdin);
-      closePipe(proc.stdout);
-      closePipe(proc.stderr);
-
-      if (proc.exitCode === null && proc.signalCode === null) {
-        const killTimer = setTimeout(() => {
-          if (proc.exitCode === null && proc.signalCode === null) {
-            try { proc.kill("SIGKILL"); } catch {}
-          }
-        }, this.killGraceMs);
-        if (typeof killTimer.unref === "function") killTimer.unref();
-        const disarm = () => clearTimeout(killTimer);
-        proc.once("exit", disarm);
-        proc.once("close", disarm);
-      }
+      this.terminateChild(proc, { graceMs: this.killGraceMs ?? 500 });
     }
   }
 }
@@ -1565,7 +1663,11 @@ export class GenericAcpPool extends WorkerPool {
     }
     if (patch.defaultModel !== undefined) this.defaultModel = patch.defaultModel;
     if (patch.defaultEffort !== undefined) this.defaultEffort = patch.defaultEffort;
-    if (patch.maxConcurrency !== undefined) this.maxConcurrency = Math.max(1, Number(patch.maxConcurrency) || 1);
+    if (patch.maxConcurrency !== undefined) {
+      const nextCap = Math.max(1, Number(patch.maxConcurrency) || 1);
+      this.maxConcurrency = nextCap;
+      this.retireExcessIdleSlots();
+    }
 
     for (const slot of this.slots.values()) {
       const c = slot.client;
@@ -1574,6 +1676,38 @@ export class GenericAcpPool extends WorkerPool {
       }
     }
     return true;
+  }
+
+  pickIdleSlot() {
+    let busyCount = 0;
+    for (const slot of this.slots.values()) {
+      if (slot.busy) busyCount += 1;
+    }
+    if (busyCount >= this.maxConcurrency) return null;
+    return super.pickIdleSlot();
+  }
+
+  /**
+   * Retire unbound idle slots above the current maxConcurrency cap so a reduced
+   * cap takes effect immediately and queued/idle capacity never exceeds it.
+   */
+  retireExcessIdleSlots() {
+    const keep = new Set();
+    const sorted = Array.from(this.slots.values()).sort((a, b) => {
+      if (a.busy !== b.busy) return a.busy ? -1 : 1;
+      return (b.lastUsedAt || 0) - (a.lastUsedAt || 0);
+    });
+    for (const slot of sorted) {
+      if (keep.size < this.maxConcurrency || slot.busy) {
+        keep.add(slot.id);
+      }
+    }
+    for (const [id, slot] of Array.from(this.slots.entries())) {
+      if (keep.has(id) || slot.busy) continue;
+      slot.client.dispose();
+      this.handleWorkerExit(id);
+      this.slots.delete(id);
+    }
   }
 
   getStats() {
@@ -1604,7 +1738,9 @@ function normalizeAgentEntries(effectiveAcpAgents) {
     if (!raw || typeof raw !== "object") continue;
     const id = String(raw.id || raw.agentId || key || "").trim();
     if (!id) continue;
-    out.push([id, { ...raw, id }]);
+    const entry = { ...raw, id };
+    if (Array.isArray(raw[RUNTIME_ACP_ARGS])) entry[RUNTIME_ACP_ARGS] = raw[RUNTIME_ACP_ARGS];
+    out.push([id, entry]);
   }
   return out;
 }
@@ -1647,20 +1783,21 @@ export class AcpPoolRegistry {
       const prevPool = this.pools.get(id);
       this.agentConfigs.set(id, { ...cfg, enabled: true });
 
+      const effectiveArgs = cfg[RUNTIME_ACP_ARGS] || cfg.args;
       if (prevPool) {
         const commandChanged = prevPool.command !== command;
         const argsChanged =
-          cfg.args !== undefined &&
-          JSON.stringify(prevPool.args) !== JSON.stringify(cfg.args);
+          effectiveArgs !== undefined &&
+          JSON.stringify(prevPool.args) !== JSON.stringify(effectiveArgs);
         if (commandChanged || argsChanged || !prevCfg || prevCfg.command !== command) {
           prevPool.dispose();
           this.pools.delete(id);
         } else {
           prevPool.updateConfig({
             label: cfg.label,
-            defaultModel: cfg.model ?? cfg.defaultModel ?? undefined,
-            defaultEffort: cfg.defaultEffort ?? cfg.effort ?? undefined,
-            maxConcurrency: cfg.maxConcurrency,
+            defaultModel: cfg.model ?? cfg.defaultModel ?? null,
+            defaultEffort: cfg.defaultEffort ?? cfg.effort ?? "high",
+            maxConcurrency: cfg.maxConcurrency ?? this.defaults.maxConcurrency ?? 3,
             env: cfg.env,
             postTurnUsageReader: cfg.postTurnUsageReader ?? undefined,
           });
@@ -1703,7 +1840,7 @@ export class AcpPoolRegistry {
       agentId: id,
       label: cfg.label || id,
       command: cfg.command || cfg.bin,
-      args: Array.isArray(cfg.args) ? cfg.args : ["acp"],
+      args: Array.isArray(cfg[RUNTIME_ACP_ARGS]) ? cfg[RUNTIME_ACP_ARGS] : Array.isArray(cfg.args) ? cfg.args : ["acp"],
       env: cfg.env || this.defaults.env || process.env,
       maxConcurrency: cfg.maxConcurrency ?? this.defaults.maxConcurrency ?? 3,
       defaultSyncTimeoutMs: cfg.defaultSyncTimeoutMs ?? this.defaults.defaultSyncTimeoutMs ?? 150_000,
@@ -1729,17 +1866,25 @@ export class AcpPoolRegistry {
     for (const [id, cfg] of this.agentConfigs.entries()) {
       const enabled = cfg.enabled !== false && Boolean(cfg.command);
       const pool = this.pools.get(id) || null;
+      const rawMaxConcurrency = cfg.maxConcurrency ?? this.defaults.maxConcurrency ?? 3;
+      const maxConcurrency = Math.max(1, Number(rawMaxConcurrency) || 3);
+      const rawStats = pool ? pool.getStats() : null;
+      let stats = rawStats;
+      if (rawStats && typeof rawStats === "object") {
+        const { args: _omitArgs, ...rest } = rawStats;
+        stats = rest;
+      }
       out.push({
         id,
         label: cfg.label || id,
         command: cfg.command || null,
-        args: Array.isArray(cfg.args) ? cfg.args : ["acp"],
         enabled,
         available: enabled,
         family: cfg.family || null,
         model: cfg.model ?? cfg.defaultModel ?? null,
         defaultEffort: cfg.defaultEffort ?? this.defaults.defaultEffort ?? "high",
-        stats: pool ? pool.getStats() : null,
+        maxConcurrency: pool ? pool.maxConcurrency : maxConcurrency,
+        stats,
       });
     }
     return out;

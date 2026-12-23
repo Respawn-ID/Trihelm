@@ -275,6 +275,16 @@ export function getCatalogIndex(catalog) {
 export function cleanModelIdentifier(rawModel) {
   let value = typeof rawModel === "string" ? rawModel.trim() : "";
   if (!value) return "";
+  if (value.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(value);
+      if (Array.isArray(parsed) && parsed.length >= 2) {
+        const provider = String(parsed[0] || "").trim();
+        const model = String(parsed[1] || "").trim();
+        value = provider && model ? `${provider}/${model}` : model || provider;
+      }
+    } catch {}
+  }
   value = value.replace(/\[[^\]]*\]/g, "");
   value = value.replace(/:(?:free|beta|alpha|latest|nitro|preview)\b/gi, "");
   return value.trim();
@@ -308,6 +318,20 @@ function buildCandidateStems(rawModel) {
     stems.push(trimmed);
   };
   add(cleaned);
+  if (typeof rawModel === "string" && /:(?:free|plan)\b/i.test(rawModel)) {
+    const rawTrimmed = rawModel.trim();
+    if (rawTrimmed.toLowerCase() !== cleaned.toLowerCase()) add(rawTrimmed);
+  }
+  // Also expose inner model segment of tuple-derived `provider/model` strings.
+  if (typeof rawModel === "string" && rawModel.trim().startsWith("[")) {
+    try {
+      const parsed = JSON.parse(rawModel.trim());
+      if (Array.isArray(parsed) && parsed.length >= 2) {
+        add(String(parsed[1] || ""));
+        add(`${parsed[0]}/${parsed[1]}`);
+      }
+    } catch {}
+  }
   add(stripGatewayPrefixes(cleaned));
   // Generate every trailing slash-separated suffix (for arbitrary multi-segment
   // gateway prefixes like `a/b/c/model-id`), plus gateway-prefix-stripped forms.
@@ -359,7 +383,9 @@ export function matchCatalogEntry(rawModel, catalog, indexInput = null) {
     for (const token of tokenize(stem)) allQueryTokens.add(token);
   }
   const queryLower = stems.join(" ").toLowerCase();
-  const queryWantsPlanOrFree = /\b(plan|free)\b/i.test(queryLower);
+  const rawQuery = typeof rawModel === "string" ? rawModel : "";
+  const queryWantsPlanOrFree =
+    /\b(plan|free)\b/i.test(queryLower) || /[:/_-](?:free|plan)\b/i.test(rawQuery) || /\b(?:free|plan)\b/i.test(rawQuery);
   const isZeroCost = (entry) => {
     const cost = entry?.cost;
     return Boolean(cost) && !(Number(cost.input) > 0 || Number(cost.output) > 0);
@@ -380,11 +406,12 @@ export function matchCatalogEntry(rawModel, catalog, indexInput = null) {
     );
     if (filtered.length === 0) return null;
     const preferPaid = preferNonZero && !queryWantsPlanOrFree;
+    const preferFree = preferNonZero && queryWantsPlanOrFree;
     filtered.sort((a, b) => {
-      if (preferPaid) {
+      if (preferPaid || preferFree) {
         const za = isZeroCost(entries[a]) ? 1 : 0;
         const zb = isZeroCost(entries[b]) ? 1 : 0;
-        if (za !== zb) return za - zb;
+        if (za !== zb) return preferFree ? zb - za : za - zb;
       }
       const pa = providerRank(entries[a].provider);
       const pb = providerRank(entries[b].provider);
@@ -482,11 +509,12 @@ export function matchCatalogEntry(rawModel, catalog, indexInput = null) {
     }
     if (candidates.length === 0) return null;
     const preferPaid = preferNonZero && !queryWantsPlanOrFree;
+    const preferFree = preferNonZero && queryWantsPlanOrFree;
     candidates.sort((a, b) => {
-      if (preferPaid) {
+      if (preferPaid || preferFree) {
         const za = isZeroCost(entries[a.key]) ? 1 : 0;
         const zb = isZeroCost(entries[b.key]) ? 1 : 0;
-        if (za !== zb) return za - zb;
+        if (za !== zb) return preferFree ? zb - za : za - zb;
       }
       const pa = providerRank(entries[a.key].provider);
       const pb = providerRank(entries[b.key].provider);
@@ -1419,8 +1447,8 @@ function toLoopbackModelsUrl(rawUrl) {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
   if (!isLocalhostHost(parsed.hostname)) return null;
   let pathname = parsed.pathname.replace(/\/+$/, "");
-  if (pathname.endsWith("/v1/models")) {
-    // already normalized
+  if (pathname.endsWith("/models")) {
+    // already normalized (e.g. /v1/models)
   } else if (pathname.endsWith("/v1")) {
     pathname = `${pathname}/models`;
   } else if (pathname === "") {
@@ -1429,6 +1457,23 @@ function toLoopbackModelsUrl(rawUrl) {
     pathname = `${pathname}/v1/models`;
   }
   return `${parsed.origin}${pathname}`;
+}
+
+/**
+ * Strip credentials (userinfo), query, and hash from a secondary URL for safe
+ * public display. Returns a clean `<origin><pathname>` string or null when the
+ * input is not a valid http(s) URL.
+ */
+export function sanitizeSecondaryUrl(url) {
+  if (typeof url !== "string" || !url.trim()) return null;
+  try {
+    const parsed = new URL(url.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.origin}${pathname || ""}`;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -1482,17 +1527,68 @@ export function discoverLocalGatewayPricingTargets({
       }
     } catch {}
 
-    // 3. Kimi Code config.toml (base_url = "..." + sibling api_key)
+    // 3. Kimi Code config.toml: pair base_url and api_key ONLY within the exact
+    // same TOML table (`[providers.<name>]` or root table). Never leak a key
+    // from one provider section into another provider's base_url.
     try {
       const kimiPath = path.join(home, ".kimi-code", "config.toml");
       if (fs.existsSync(kimiPath)) {
         const content = fs.readFileSync(kimiPath, "utf8");
-        const keyMatch = /(?:^|\n)[ \t]*api_key[ \t]*=[ \t]*["']([^"']+)["']/m.exec(content);
-        const apiKey = keyMatch ? keyMatch[1] : null;
-        const re = /(?:^|\n)[ \t]*base_url[ \t]*=[ \t]*["'](https?:\/\/[^"']+)["']/gi;
-        let match;
-        while ((match = re.exec(content)) !== null) {
-          pushTarget(match[1], apiKey, "kimi-config");
+        const tables = new Map();
+        const getTable = (name) => {
+          let t = tables.get(name);
+          if (!t) {
+            t = { baseUrls: [], apiKey: null };
+            tables.set(name, t);
+          }
+          return t;
+        };
+        let currentSection = "";
+        const readTomlString = (rawValue) => {
+          const v = String(rawValue || "").trim();
+          if (v.startsWith('"')) {
+            const m = /^"((?:\\.|[^"\\])*)"/.exec(v);
+            if (!m) return null;
+            try {
+              return JSON.parse(`"${m[1]}"`);
+            } catch {
+              return m[1];
+            }
+          }
+          if (v.startsWith("'")) {
+            const m = /^'([^']*)'/.exec(v);
+            return m ? m[1] : null;
+          }
+          const unquoted = v.split("#")[0].trim();
+          return unquoted || null;
+        };
+        for (const rawLine of content.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (!line || line.startsWith("#")) continue;
+          const sectionMatch = /^\[\s*([^\]]+?)\s*\]\s*(?:#.*)?$/.exec(line);
+          if (sectionMatch) {
+            currentSection = sectionMatch[1].replace(/\s+/g, "").replace(/["']/g, "");
+            continue;
+          }
+          const assignMatch = /^([A-Za-z0-9_.-]+)\s*=\s*(.+)$/.exec(line);
+          if (!assignMatch) continue;
+          const key = assignMatch[1];
+          const value = readTomlString(assignMatch[2]);
+          if (!value) continue;
+          if (key === "base_url" && /^https?:\/\//i.test(value)) {
+            getTable(currentSection).baseUrls.push(value);
+          } else if (key === "api_key") {
+            getTable(currentSection).apiKey = value;
+          }
+        }
+        for (const [sectionName, table] of tables.entries()) {
+          const isProviderOrRoot =
+            sectionName === "" || /^providers\.[^.]+$/i.test(sectionName);
+          const isValidTable = isProviderOrRoot || !/^providers\./i.test(sectionName) ? true : false;
+          if (!isValidTable) continue;
+          for (const baseUrl of table.baseUrls) {
+            pushTarget(baseUrl, table.apiKey, "kimi-config");
+          }
         }
       }
     } catch {}
@@ -1534,11 +1630,15 @@ export async function fetchSecondaryModelsPricing(
   const requestList = [];
   const seen = new Set();
   const addRequest = (url, token, label) => {
-    if (typeof url !== "string" || !/^https?:\/\/\S+$/i.test(url.trim())) return;
-    const trimmed = url.trim();
-    if (seen.has(trimmed)) return;
-    seen.add(trimmed);
-    requestList.push({ url: trimmed, token: token || null, source: label || "secondary" });
+    // Canonical loopback-only validator applied to ALL secondary sources.
+    const canonical = toLoopbackModelsUrl(url);
+    if (!canonical || seen.has(canonical)) return;
+    seen.add(canonical);
+    requestList.push({
+      url: canonical,
+      token: typeof token === "string" && token.trim() ? token.trim() : null,
+      source: label || "secondary",
+    });
   };
 
   const list = Array.isArray(targets) ? targets : [];
@@ -1550,18 +1650,13 @@ export async function fetchSecondaryModelsPricing(
     }
   }
   if (isPlainObject(profilePricing) && Array.isArray(profilePricing.secondaryUrls)) {
-    for (const url of profilePricing.secondaryUrls.slice(0, MAX_SECONDARY_URLS)) {
-      if (typeof url !== "string" || !/^https?:\/\/\S+$/i.test(url.trim())) continue;
-      try {
-        const parsed = new URL(url.trim());
-        let pathname = parsed.pathname.replace(/\/+$/, "");
-        if (!pathname.endsWith("/v1/models")) {
-          pathname = pathname.endsWith("/v1") ? `${pathname}/models` : `${pathname}/v1/models`;
-        }
-        addRequest(`${parsed.origin}${pathname}`, null, "secondaryUrl");
-      } catch {}
+    for (const url of profilePricing.secondaryUrls) {
+      if (typeof url !== "string") continue;
+      addRequest(url, null, "secondaryUrl");
     }
   }
+  // Apply URL-count cap AFTER combining and deduplicating all sources.
+  const cappedRequests = requestList.slice(0, MAX_SECONDARY_URLS);
 
   const merged = emptyCatalog();
   const seenProviders = new Set();
@@ -1570,7 +1665,7 @@ export async function fetchSecondaryModelsPricing(
     Number.isFinite(numericTimeout) && numericTimeout > 0 ? numericTimeout : 4000;
 
   await Promise.all(
-    requestList.map(async (req) => {
+    cappedRequests.map(async (req) => {
       try {
         const headers = { Accept: "application/json" };
         if (req.token) headers.Authorization = `Bearer ${req.token}`;

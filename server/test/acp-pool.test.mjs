@@ -737,3 +737,230 @@ test("AcpPoolRegistry manages dynamic agents, hot-sync, listAgents, closeSession
   assert.equal(registry.pools.size, 0);
   await assert.rejects(alphaPool2.runPrompt({ prompt: "after dispose", cwd: mock.cwd }), /disposed/);
 });
+
+test("AcpPoolRegistry syncAgents enforces reduced maxConcurrency, resets removed model/effort, and listAgents omits args", async (t) => {
+  const mock = setupMockServer(t);
+  const registry = new AcpPoolRegistry({ maxConcurrency: 3 });
+  t.after(() => registry.disposeAll());
+
+  registry.syncAgents({
+    gamma: {
+      label: "Gamma",
+      command: mock.scriptPath,
+      args: ["--token", "super-secret-token-123"],
+      maxConcurrency: 3,
+      model: "model-beta",
+      defaultEffort: "high",
+    },
+  });
+  const listed = registry.listAgents();
+  const entry1 = listed.find((a) => a.id === "gamma");
+  assert.equal(entry1.maxConcurrency, 3, "unstarted pool reports configured maxConcurrency");
+  assert.ok(!("args" in entry1), "listAgents must not expose raw args");
+  assert.ok(!JSON.stringify(listed).includes("super-secret-token-123"), "listAgents must never leak credential flags");
+
+  registry.syncAgents({
+    gamma: {
+      label: "Gamma",
+      command: mock.scriptPath,
+      args: ["--token", "super-secret-token-123"],
+      maxConcurrency: 3,
+      model: "model-beta",
+      defaultEffort: "high",
+    },
+    delta: { command: mock.scriptPath, args: [], maxConcurrency: 7 },
+  });
+  assert.equal(registry.listAgents().find((a) => a.id === "delta").maxConcurrency, 7);
+
+  const pool = registry.getPool("gamma");
+  // Same args so updateConfig path runs in-place.
+  pool.updateConfig({ maxConcurrency: 3 });
+  pool.createSlot();
+  pool.createSlot();
+  pool.createSlot();
+  assert.equal(pool.slots.size, 3);
+
+  registry.syncAgents({
+    gamma: { command: mock.scriptPath, args: ["--token", "super-secret-token-123"], maxConcurrency: 1 },
+    delta: { command: mock.scriptPath, args: [], maxConcurrency: 7 },
+  });
+  assert.equal(registry.getPool("gamma"), pool, "in-place update for unchanged command/args");
+  assert.equal(pool.defaultModel, null, "removed model resets pool.defaultModel to null");
+  assert.equal(pool.defaultEffort, "high", "removed defaultEffort resets pool.defaultEffort to high");
+  assert.equal(pool.maxConcurrency, 1);
+  assert.ok(pool.slots.size <= 1, `excess idle slots retired (remaining=${pool.slots.size})`);
+
+  // Also test GenericAcpPool concurrency admission strictly under reduced cap.
+  const pool3 = new GenericAcpPool({
+    agentId: "cap-test",
+    command: mock.scriptPath,
+    args: [],
+    maxConcurrency: 3,
+    env: { ...process.env },
+    log: () => {},
+  });
+  t.after(() => pool3.dispose());
+  pool3.createSlot();
+  pool3.createSlot();
+  pool3.createSlot();
+  pool3.updateConfig({ maxConcurrency: 2 });
+  const resolvers = [];
+  const stubClient = {
+    isRunning: () => true,
+    dispose: () => {},
+    runPrompt: async () => new Promise((resolve) => { resolvers.push(resolve); }),
+  };
+  for (const s of pool3.slots.values()) s.client = stubClient;
+  const running = [
+    pool3.runPrompt({ prompt: "a" }),
+    pool3.runPrompt({ prompt: "b" }),
+    pool3.runPrompt({ prompt: "c" }),
+  ];
+  await new Promise((r) => setTimeout(r, 60));
+  const busyCount = Array.from(pool3.slots.values()).filter((s) => s.busy).length;
+  assert.ok(busyCount <= 2, `busy slots must never exceed reduced maxConcurrency=2 (got ${busyCount})`);
+  let settled = 0;
+  const tracked = running.map((p) => p.then((v) => { settled += 1; return v; }));
+  while (settled < running.length) {
+    while (resolvers.length) resolvers.shift()({ ok: true });
+    if (settled < running.length) await new Promise((r) => setTimeout(r, 10));
+  }
+  await Promise.all(tracked);
+});
+
+test("GenericAcpClient terminateChild kills SIGTERM-ignoring child on process failure and dispose", async (t) => {
+  const { GenericAcpClient } = await import("../lib/acp-pool.mjs");
+  t.after(() => {});
+
+  const client = new GenericAcpClient({ command: process.execPath, killGraceMs: 120, log: () => {} });
+  const { spawn } = await import("node:child_process");
+  const child = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{}); process.stdout.write('ready\\n'); setInterval(()=>{},1000);"], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  await new Promise((r) => child.stdout.once("data", r));
+  client.proc = child;
+  const exited = new Promise((resolve) => child.once("exit", (code, sig) => resolve({ code, sig })));
+  client.handleProcessFailure(child, new Error("simulated failure"));
+  const outcome = await Promise.race([
+    exited,
+    new Promise((_, rej) => setTimeout(() => rej(new Error("child ignored SIGKILL escalation")), 2000)),
+  ]);
+  assert.ok(outcome.sig === "SIGKILL" || outcome.code !== null);
+  assert.equal(client.proc, null);
+
+  // dispose() idempotency and also kills SIGTERM-ignoring child.
+  const client2 = new GenericAcpClient({ command: process.execPath, killGraceMs: 100, log: () => {} });
+  const child2 = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{}); process.stdout.write('ready\\n'); setInterval(()=>{},1000);"], {
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  await new Promise((r) => child2.stdout.once("data", r));
+  client2.proc = child2;
+  const exited2 = new Promise((resolve) => child2.once("exit", (code, sig) => resolve({ code, sig })));
+  client2.dispose();
+  client2.dispose();
+  const outcome2 = await Promise.race([
+    exited2,
+    new Promise((_, rej) => setTimeout(() => rej(new Error("disposed child ignored SIGKILL")), 2000)),
+  ]);
+  assert.ok(outcome2.sig === "SIGKILL" || outcome2.code !== null);
+});
+
+test("GenericAcpPool read_only fail-closed and allow_all scope retention keep permission callbacks", async (t) => {
+  const tmp = makeTempDir("trihelm-acp-mode-");
+  t.after(() => { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} });
+  const scriptPath = path.join(tmp, "mode-server.cjs");
+  const logPath = path.join(tmp, "calls.jsonl");
+  fs.writeFileSync(scriptPath, [
+    'const fs = require("node:fs");',
+    'const readline = require("node:readline");',
+    'let currentMode = process.env.MOCK_START_MODE || "yolo";',
+    'const FAIL_SET = process.env.MOCK_FAIL_MODE_SET === "1";',
+    'const config = () => [{ id: "mode", category: "mode", currentValue: currentMode, options: [{ value: "default" }, { value: "yolo" }, { value: "auto" }] }];',
+    'const rl = readline.createInterface({ input: process.stdin });',
+    'rl.on("line", (line) => {',
+    '  const msg = JSON.parse(line);',
+    '  if (!msg.method || msg.id === undefined) return;',
+    '  fs.appendFileSync(process.env.MOCK_CALL_LOG, JSON.stringify({ method: msg.method, params: msg.params }) + "\\n");',
+    '  const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n");',
+    '  if (msg.method === "initialize") return reply({ protocolVersion: 1 });',
+    '  if (msg.method === "session/new") return reply({ sessionId: "s-mode", configOptions: config() });',
+    '  if (msg.method === "session/set_config_option") {',
+    '    if (FAIL_SET && msg.params.configId === "mode") {',
+    '      return process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "mode switch denied" } }) + "\\n");',
+    '    }',
+    '    currentMode = msg.params.value;',
+    '    return reply({ configOptions: config() });',
+    '  }',
+    '  if (msg.method === "session/prompt") return reply({ stopReason: "end_turn" });',
+    '  reply({});',
+    '});',
+  ].join("\n"), "utf8");
+
+  // 1. read_only with session in yolo + failing mode switch -> MUST FAIL CLOSED (no session/prompt).
+  const failPool = new GenericAcpPool({
+    agentId: "fail-closed",
+    command: scriptPath,
+    args: [],
+    env: { ...process.env, MOCK_CALL_LOG: logPath, MOCK_START_MODE: "yolo", MOCK_FAIL_MODE_SET: "1" },
+    log: () => {},
+  });
+  t.after(() => failPool.dispose());
+  await assert.rejects(
+    failPool.runPrompt({ prompt: "must not run", cwd: tmp, permissionPolicy: "read_only" }),
+    /unattended|mode/i
+  );
+  const failCalls = fs.readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.ok(!failCalls.some((c) => c.method === "session/prompt"), "session/prompt must NOT be sent when fail-closed triggers");
+
+  // 2. allow_all WITH explicit allowedPaths -> interactive default retained (does NOT switch to auto/yolo).
+  const scopePool = new GenericAcpPool({
+    agentId: "scope-interactive",
+    command: scriptPath,
+    args: [],
+    env: { ...process.env, MOCK_CALL_LOG: logPath, MOCK_START_MODE: "default", MOCK_FAIL_MODE_SET: "0" },
+    log: () => {},
+  });
+  t.after(() => scopePool.dispose());
+  await scopePool.runPrompt({
+    prompt: "scoped write",
+    cwd: tmp,
+    permissionPolicy: "allow_all",
+    allowedPaths: ["src/**"],
+  });
+  const scopeCalls = fs.readFileSync(logPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.ok(!scopeCalls.some((c) => c.method === "session/set_config_option" && /auto|yolo/.test(String(c.params?.value))));
+
+  // 3. Legacy session/set_mode updates cached currentModeId immediately.
+  const legacyScript = path.join(tmp, "legacy-mode.cjs");
+  const legacyLog = path.join(tmp, "legacy.jsonl");
+  fs.writeFileSync(legacyScript, [
+    'const fs = require("node:fs");',
+    'const readline = require("node:readline");',
+    'let mode = "default";',
+    'const rl = readline.createInterface({ input: process.stdin });',
+    'rl.on("line", (line) => {',
+    '  const msg = JSON.parse(line);',
+    '  if (!msg.method || msg.id === undefined) return;',
+    '  fs.appendFileSync(process.env.MOCK_LEGACY_LOG, JSON.stringify({ method: msg.method, params: msg.params }) + "\\n");',
+    '  const reply = (result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result }) + "\\n");',
+    '  if (msg.method === "initialize") return reply({ protocolVersion: 1 });',
+    '  if (msg.method === "session/new") return reply({ sessionId: "leg-1", modes: { currentModeId: mode, availableModes: [{ id: "default" }, { id: "yolo" }, { id: "auto" }] } });',
+    '  if (msg.method === "session/set_mode") { mode = msg.params.modeId; return reply({}); }',
+    '  if (msg.method === "session/prompt") return reply({ stopReason: "end_turn" });',
+    '  reply({});',
+    '});',
+  ].join("\n"), "utf8");
+  const legacyPool = new GenericAcpPool({
+    agentId: "legacy",
+    command: legacyScript,
+    args: [],
+    env: { ...process.env, MOCK_LEGACY_LOG: legacyLog },
+    log: () => {},
+  });
+  t.after(() => legacyPool.dispose());
+  const r1 = await legacyPool.runPrompt({ prompt: "turn 1", cwd: tmp, permissionPolicy: "allow_all" });
+  const slotClient = Array.from(legacyPool.slots.values())[0].client;
+  assert.equal(slotClient.sessionConfigs.get(r1.sessionId).modes.currentModeId, "auto");
+  await legacyPool.runPrompt({ prompt: "turn 2", cwd: tmp, sessionId: r1.sessionId, permissionPolicy: "read_only" });
+  assert.equal(slotClient.sessionConfigs.get(r1.sessionId).modes.currentModeId, "default");
+});

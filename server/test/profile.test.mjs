@@ -13,6 +13,7 @@ import {
   resolveCodexModelAlias,
   getPoolFamilyMap,
   discoverAcpAgents,
+  sanitizePublicProfile,
 } from "../lib/profile.mjs";
 
 function makeTempDir() {
@@ -908,4 +909,109 @@ test("inferModelFamily uses catalog when passed and keeps regex fallback without
   assert.equal(inferModelFamily("custom-xyz", catalog), "kimi");
   assert.equal(inferModelFamily("kimi-k2"), "kimi");
   assert.equal(inferModelFamily("deepseek-v3.2", catalog), "deepseek");
+});
+
+test("profile redacts credential-bearing acp args and sanitizePublicProfile strips args and URL credentials", () => {
+  const home = makeTempDir();
+  try {
+    const profilePath = path.join(home, "profile.json");
+    fs.writeFileSync(
+      profilePath,
+      JSON.stringify({
+        acpAgents: {
+          custom: {
+            command: "/usr/local/bin/custom-acp",
+            args: [
+              "serve",
+              "--token",
+              "super-secret-token-value",
+              "--api-key=sk-live-abcdef123456",
+              "--key",
+              "another-secret-key",
+              "--secret=my-secret",
+              "--password",
+              "hunter2",
+              "--header=token=header-tok-xyz",
+              "key=inline-key-999",
+            ],
+          },
+        },
+        pricing: {
+          secondaryUrls: ["http://user:pass@127.0.0.1:9999/v1/models"],
+        },
+      })
+    );
+    const resolved = loadTrihelmProfile({ profilePath, env: {}, homeDir: home });
+    const args = resolved.effective.acpAgents.custom.args;
+    assert.ok(!args.includes("super-secret-token-value"), "token value redacted");
+    assert.ok(!JSON.stringify(args).includes("sk-live-abcdef123456"), "api-key inline value redacted");
+    assert.ok(!JSON.stringify(args).includes("another-secret-key"), "key value redacted");
+    assert.ok(!JSON.stringify(args).includes("my-secret"), "secret inline value redacted");
+    assert.ok(!JSON.stringify(args).includes("hunter2"), "password value redacted");
+    assert.ok(!JSON.stringify(args).includes("header-tok-xyz"), "embedded token= value redacted");
+    assert.ok(!JSON.stringify(args).includes("inline-key-999"), "key= inline value redacted");
+
+    // Non-enumerable runtime args keep original flags for internal spawning, but never leak in JSON.
+    assert.ok(!JSON.stringify(resolved.effective).includes("super-secret-token-value"));
+    assert.ok(resolved.resolved.runtimeAcpAgents.custom.args.includes("super-secret-token-value"));
+
+    const pub = sanitizePublicProfile(resolved);
+    assert.equal(pub.effective.acpAgents.custom.args, undefined, "public profile omits acp args");
+    assert.ok(!("runtimeAcpAgents" in pub.resolved), "public profile omits runtimeAcpAgents");
+    assert.ok(!JSON.stringify(pub).includes("super-secret-token-value"));
+    assert.ok(!JSON.stringify(pub).includes("user:pass"));
+    assert.deepEqual(pub.effective.pricing.secondaryUrls, ["http://127.0.0.1:9999/v1/models"]);
+
+    // Bare effective profile also supported; original not mutated.
+    const barePub = sanitizePublicProfile(resolved.effective);
+    assert.equal(barePub.acpAgents.custom.args, undefined);
+    assert.ok(resolved.effective.acpAgents.custom.args.length > 0, "original not mutated");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("loadTrihelmProfile accepts catalog for pool and ACP family inference and getPoolFamilyMap includes ACP agents", () => {
+  const home = makeTempDir();
+  try {
+    const binDir = path.join(home, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(binDir, "kimi"), "#!/bin/sh\n", { mode: 0o755 });
+    // Kimi config default_model is an opaque slug that only the catalog can classify.
+    fs.mkdirSync(path.join(home, ".kimi-code"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".kimi-code", "config.toml"), 'default_model = "mystery-k"\n');
+    const profilePath = path.join(home, "profile.json");
+    fs.writeFileSync(
+      profilePath,
+      JSON.stringify({
+        pools: { dsh: { family: "auto" }, zcode: { family: "auto" } },
+        acpAgents: {
+          customacp: { command: path.join(binDir, "custom-bin"), model: "mystery-z" },
+          familyacp: { command: path.join(binDir, "other-bin"), family: "explicit-fam" },
+        },
+      })
+    );
+    const catalog = {
+      entries: {
+        "moonshotai/mystery-k": { provider: "moonshotai", id: "mystery-k", name: "mystery-k", cost: { input: 1, output: 2 } },
+        "zhipuai/mystery-z": { provider: "zhipuai", id: "mystery-z", name: "mystery-z", cost: { input: 1, output: 2 } },
+      },
+    };
+    const loaded = loadTrihelmProfile({
+      profilePath,
+      env: { PATH: binDir, DSH_DEFAULT_MODEL: "mystery-k", ZCODE_DEFAULT_MODEL: "mystery-z" },
+      homeDir: home,
+      catalog,
+    });
+    assert.equal(loaded.effective.pools.dsh.family, "kimi", "catalog passed to dsh inferModelFamily");
+    assert.equal(loaded.effective.pools.zcode.family, "glm", "catalog passed to zcode inferModelFamily");
+    assert.equal(loaded.effective.acpAgents.customacp.family, "glm", "catalog passed to acpAgents family inference");
+    assert.equal(loaded.effective.acpAgents.familyacp.family, "explicit-fam", "explicit family preserved");
+
+    const map = getPoolFamilyMap(loaded.effective);
+    assert.equal(map["acp:customacp"], "glm");
+    assert.equal(map["acp:familyacp"], "explicit-fam");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

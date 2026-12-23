@@ -433,3 +433,104 @@ test("scanner ignores yesterday-mtime files outside 24h window and handles empty
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("parseCodexSessionJsonl skips duplicate cumulative snapshots even when last_token_usage is nonzero", () => {
+  const ts = new Date().toISOString();
+  const row = (total, last) =>
+    JSON.stringify({
+      type: "token_count",
+      timestamp: ts,
+      payload: { total_token_usage: total, last_token_usage: last },
+    });
+  const text = [
+    row({ input_tokens: 100, output_tokens: 20, cached_input_tokens: 10 }, { input_tokens: 100, output_tokens: 20, cached_input_tokens: 10 }),
+    // Replay duplicate: identical total_token_usage but stale nonzero last_token_usage.
+    row({ input_tokens: 100, output_tokens: 20, cached_input_tokens: 10 }, { input_tokens: 100, output_tokens: 20, cached_input_tokens: 10 }),
+    // Advanced total with last_token_usage uses last or delta -> still exactly 150 total input.
+    row({ input_tokens: 150, output_tokens: 35, cached_input_tokens: 15 }, { input_tokens: 50, output_tokens: 15, cached_input_tokens: 5 }),
+    // Identical again must be ignored.
+    row({ input_tokens: 150, output_tokens: 35, cached_input_tokens: 15 }, { input_tokens: 50, output_tokens: 15, cached_input_tokens: 5 }),
+  ].join("\n");
+  const recs = parseCodexSessionJsonl(text);
+  assert.equal(recs.length, 2, `expected 2 records, got ${recs.length}`);
+  assert.equal(recs.reduce((s, r) => s + r.inputTokens, 0), 150);
+  assert.equal(recs.reduce((s, r) => s + r.outputTokens, 0), 35);
+});
+
+test("external-telemetry cache invalidates on source parser options changes", () => {
+  const home = makeTempDir();
+  const customDir = path.join(home, "logs");
+  try {
+    fs.mkdirSync(customDir, { recursive: true });
+    const f = path.join(customDir, "events.jsonl");
+    fs.writeFileSync(
+      f,
+      [
+        JSON.stringify({ type: "A", model: "m-a", u1: { input_tokens: 10, output_tokens: 1 }, u2: { input_tokens: 999, output_tokens: 99 }, timestamp: new Date().toISOString() }),
+        JSON.stringify({ type: "B", model: "m-b", u1: { input_tokens: 20, output_tokens: 2 }, timestamp: new Date().toISOString() }),
+      ].join("\n")
+    );
+    touchNow(f);
+    const scanner = createExternalTelemetryScanner({ homeDir: home, dataDir: home, env: {} });
+    const mkCfg = (filterValue, usagePath) => ({
+      scanLocalSessions: false,
+      externalSources: [{ id: "src1", dir: customDir, filePattern: "*.jsonl", filterPath: "type", filterValue, usagePath }],
+    });
+    const first = scanner.scan({ now: Date.now(), monitorConfig: mkCfg("A", "u1") });
+    assert.equal(first.todayCallsBySource.src1, 1);
+    const keyA = Object.keys(first.todayByModel)[0];
+    assert.equal(first.todayByModel[keyA].inputTokens, 10);
+
+    // Change filterValue -> stale cache must NOT be reused.
+    const second = scanner.scan({ now: Date.now(), monitorConfig: mkCfg("B", "u1") });
+    assert.equal(second.todayCallsBySource.src1, 1);
+    const keyB = Object.keys(second.todayByModel)[0];
+    assert.ok(keyB.includes("m-b"), `expected m-b after filterValue change, got ${keyB}`);
+
+    // Change usagePath -> immediately parsed from new path.
+    const third = scanner.scan({ now: Date.now(), monitorConfig: mkCfg("A", "u2") });
+    const keyC = Object.keys(third.todayByModel)[0];
+    assert.equal(third.todayByModel[keyC].inputTokens, 999);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("external-telemetry rejects symlinked roots and keeps cliCostUsd null when no cost reported", () => {
+  const home = makeTempDir();
+  const outside = makeTempDir();
+  try {
+    // Symlinked ~/.claude/projects pointing to outside directory.
+    fs.mkdirSync(path.join(home, ".claude"), { recursive: true });
+    const outsideProj = path.join(outside, "proj");
+    fs.mkdirSync(outsideProj, { recursive: true });
+    const ts = new Date().toISOString();
+    fs.writeFileSync(
+      path.join(outsideProj, "ext.jsonl"),
+      JSON.stringify({ type: "assistant", timestamp: ts, sessionId: "s-out", message: { id: "m1", role: "assistant", model: "outside-model", usage: { input_tokens: 50, output_tokens: 5 } } })
+    );
+    fs.symlinkSync(outsideProj, path.join(home, ".claude", "projects"));
+
+    const scanner = createExternalTelemetryScanner({ homeDir: home, dataDir: home, env: {} });
+    const res = scanner.scan({ now: Date.now() });
+    assert.equal(res.sources.find((s) => s.id === "claude").active, false, "symlinked root must be inactive");
+    assert.equal(Object.keys(res.todayByModel).length, 0);
+
+    // Ingest with no cliCostUsd -> cliCostUsd stays null (not 0).
+    const ingestPath = path.join(home, "events.jsonl");
+    fs.writeFileSync(
+      ingestPath,
+      [
+        JSON.stringify({ ts, source: "nocost", model: "m1", inputTokens: 10, outputTokens: 2 }),
+        JSON.stringify({ ts, source: "withcost", model: "m2", inputTokens: 10, outputTokens: 2, cliCostUsd: 0.25 }),
+      ].join("\n")
+    );
+    touchNow(ingestPath);
+    const res2 = scanner.scan({ now: Date.now(), monitorConfig: { scanLocalSessions: false, ingestFile: ingestPath } });
+    assert.equal(res2.todayByModel["local:nocost:m1"].cliCostUsd, null);
+    assert.equal(res2.todayByModel["local:withcost:m2"].cliCostUsd, 0.25);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
