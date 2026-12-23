@@ -33,7 +33,7 @@ import {
 } from "./helpers.mjs";
 
 const WAIT_JOB_SCRIPT = WAIT_JOB_ENTRY;
-const EXPECTED_TOOL_COUNT = 22;
+const EXPECTED_TOOL_COUNT = 24;
 const CLEAN_PROCESS_ENV = { ...process.env };
 for (const key of [
   "ZCODE_DISABLED",
@@ -65,6 +65,9 @@ function assertToolList(listed, expected = []) {
   const tools = listed.result.tools;
   assert.equal(tools.length, EXPECTED_TOOL_COUNT);
   const toolNames = tools.map((tool) => tool.name);
+  for (const required of ["acp_run", "acp_close"]) {
+    assert.ok(toolNames.includes(required), `Missing required tool ${required}`);
+  }
   for (const name of expected) {
     assert.ok(toolNames.includes(name), `Missing tool ${name}`);
   }
@@ -1058,7 +1061,7 @@ test("MCP strict taskType validation rejects invalid strings/numbers and accepts
   }
 });
 
-test("MCP stdio: initialize reports the package version, 22 tools, and strict multi-objective preference routing", async () => {
+test("MCP stdio: initialize reports the package version, 24 tools, and strict multi-objective preference routing", async () => {
   const tmpDir = makeTempDir("trihelm-v18-e2e-status-");
   const repoDir = path.join(tmpDir, "repo");
   const logFile = path.join(tmpDir, "dsh-prompts.log");

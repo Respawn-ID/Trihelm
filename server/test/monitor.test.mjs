@@ -27,6 +27,7 @@ function monitorEnv(tmpDir, extra = {}) {
       zcodeBin: path.join(tmpDir, "absent-zcode"),
       codexBin: path.join(tmpDir, "absent-codex"),
     }),
+    HOME: tmpDir,
     CLAUDE_BIN: path.join(tmpDir, "absent-claude"),
     ...extra,
   };
@@ -44,7 +45,9 @@ function assertSnapshotShape(snapshot) {
       "cacheHitRatePct",
       "cancelledJobs",
       "completedJobs",
+      "externalCallsToday",
       "failedJobs",
+      "orchestratedCallsToday",
       "reworkCallsToday",
       "runningJobs",
       "totalCachedTokensToday",
@@ -58,11 +61,16 @@ function assertSnapshotShape(snapshot) {
   );
 
   assert.ok(Array.isArray(snapshot.pools));
-  assert.deepEqual(
-    snapshot.pools.map((pool) => pool.id),
-    ["cc", "codex", "dsh", "zcode"]
-  );
+  const poolIds = snapshot.pools.map((pool) => pool.id);
+  for (const id of ["cc", "codex", "dsh", "zcode"]) {
+    assert.ok(poolIds.includes(id), `built-in pool ${id} must always be present`);
+  }
+  assert.equal(new Set(poolIds).size, poolIds.length, "pool ids must be unique");
   for (const pool of snapshot.pools) {
+    assert.ok(pool.kind === "builtin" || pool.kind === "acp", `unexpected pool.kind ${pool.kind}`);
+    if (["cc", "codex", "dsh", "zcode"].includes(pool.id)) {
+      assert.equal(pool.kind, "builtin");
+    }
     assert.deepEqual(
       Object.keys(pool).sort(),
       [
@@ -72,6 +80,7 @@ function assertSnapshotShape(snapshot) {
         "enabled",
         "family",
         "id",
+        "kind",
         "label",
         "maxConcurrency",
         "queuedWaiters",
@@ -97,20 +106,35 @@ function assertSnapshotShape(snapshot) {
       "lastError",
       "lastSyncOutcome",
       "modelCount",
+      "secondaryModelCount",
       "source",
       "stale",
       "syncing",
     ].sort()
   );
   assert.equal(snapshot.pricing.source, "models.dev");
+  assert.ok(Number.isInteger(snapshot.pricing.secondaryModelCount));
   for (const row of snapshot.todayByModel) {
     assert.ok("costSource" in row, "todayByModel rows must expose costSource");
     assert.ok("pricingMatch" in row, "todayByModel rows must expose pricingMatch");
+    assert.ok(row.origin === "orchestrated" || row.origin === "external");
+    assert.equal(typeof row.source, "string");
+    assert.ok(row.sourceLabel === null || typeof row.sourceLabel === "string");
   }
+
+  assert.ok(snapshot.externalTelemetry && typeof snapshot.externalTelemetry === "object");
+  assert.deepEqual(
+    Object.keys(snapshot.externalTelemetry).sort(),
+    ["scanLocalSessions", "sources", "totalCallsToday"].sort()
+  );
+  assert.equal(typeof snapshot.externalTelemetry.scanLocalSessions, "boolean");
+  assert.ok(Array.isArray(snapshot.externalTelemetry.sources));
+  assert.equal(typeof snapshot.externalTelemetry.totalCallsToday, "number");
 
   assert.deepEqual(
     Object.keys(snapshot.profile).sort(),
     [
+      "acpAgents",
       "activeCodingPools",
       "availableBackends",
       "codexDailyEffort",
@@ -123,6 +147,7 @@ function assertSnapshotShape(snapshot) {
       "uiModel",
     ].sort()
   );
+  assert.ok(Array.isArray(snapshot.profile.acpAgents));
   assert.ok(JSON.stringify(snapshot).length < 200_000);
 }
 
@@ -169,10 +194,10 @@ test("MCP Apps: resources capability, monitor HTML fallback/override, tool metad
     assert.equal(badResource.error?.code, -32602);
     assert.match(badResource.error?.message || "", /Resource not found/);
 
-    // tools/list advertises all 22 tools with MCP App metadata for the monitor.
+    // tools/list advertises all 24 tools with MCP App metadata for the monitor.
     const listedTools = await call("tools/list", {});
     const tools = listedTools.result.tools;
-    assert.equal(tools.length, 22);
+    assert.equal(tools.length, 24);
     const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
 
     for (const name of [
@@ -181,6 +206,8 @@ test("MCP Apps: resources capability, monitor HTML fallback/override, tool metad
       "worktree_merge",
       "trihelm_monitor",
       "trihelm_monitor_snapshot",
+      "acp_run",
+      "acp_close",
     ]) {
       assert.ok(byName[name], `missing tool ${name}`);
     }
@@ -231,7 +258,7 @@ test("MCP Apps: resources capability, monitor HTML fallback/override, tool metad
     });
     assert.notEqual(monitorRes.result.isError, true);
     assert.equal(monitorRes.result.content[0].type, "text");
-    assert.match(monitorRes.result.content[0].text, /Trihelm Monitor v1\.11\.0/);
+    assert.match(monitorRes.result.content[0].text, /Trihelm Monitor v1\.12\.0/);
     assert.match(monitorRes.result.content[0].text, /Pools: cc=/);
     const snapshot = monitorRes.result.structuredContent;
     assert.ok(snapshot && typeof snapshot === "object");
@@ -285,6 +312,28 @@ test("MCP Apps: shipped monitor UI bundle ships bilingual switcher and no browse
   assert.ok(decoded.includes("实时任务流"), "bundle must contain Chinese job stream title");
   assert.ok(decoded.includes("模型统计"), "bundle must contain Chinese model telemetry title");
 
+  // Universal v1.12.0 origin filter and gateway cost badges (English + Chinese).
+  for (const label of [
+    "telemetry.filterAll",
+    "telemetry.filterMcp",
+    "telemetry.filterLocal",
+    "pricing.srcGateway",
+  ]) {
+    assert.ok(decoded.includes(`"${label}"`), `bundle must contain i18n key ${label}`);
+  }
+  for (const copy of [
+    '"All"',
+    '"MCP"',
+    '"Local"',
+    "全部",
+    "编排",
+    "本地",
+    "Gateway",
+    "网关",
+  ]) {
+    assert.ok(decoded.includes(copy), `bundle must contain origin/gateway label ${copy}`);
+  }
+
   // Strict MCP App sandbox policy: no browser storage APIs.
   assert.ok(!bundled.includes("localStorage"), "bundle must not reference localStorage");
   assert.ok(!bundled.includes("sessionStorage"), "bundle must not reference sessionStorage");
@@ -303,6 +352,7 @@ test("MCP Apps: TRIHELM_MONITOR_HTML override, live job snapshot, and worktree m
       zcodeBin: path.join(root, "absent-zcode"),
       codexBin: mockCodex,
     }),
+    HOME: root,
     CLAUDE_BIN: path.join(root, "absent-claude"),
     TRIHELM_MONITOR_HTML: customHtml,
   });

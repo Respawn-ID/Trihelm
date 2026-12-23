@@ -342,6 +342,12 @@ test("shipped runtime sources contain no private provider or personal environmen
     files.some((file) => file.endsWith(`${path.sep}cc-pool.mjs`)),
     "cc-pool.mjs must be included in the runtime portability scan"
   );
+  for (const libName of ["acp-pool.mjs", "external-telemetry.mjs"]) {
+    assert.ok(
+      files.some((file) => file.endsWith(`${path.sep}${libName}`)),
+      `${libName} must be included in the runtime portability scan`
+    );
+  }
 
   for (const file of files) {
     const content = fs.readFileSync(file, "utf8");
@@ -351,18 +357,18 @@ test("shipped runtime sources contain no private provider or personal environmen
   }
 });
 
-test("shipped runtime manifests and entrypoints report version 1.11.0", () => {
+test("shipped runtime manifests and entrypoints report version 1.12.0", () => {
   const plugin = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
   const pkg = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, "server", "package.json"), "utf8")
   );
-  assert.equal(plugin.version, "1.11.0");
-  assert.equal(pkg.version, "1.11.0");
+  assert.equal(plugin.version, "1.12.0");
+  assert.equal(pkg.version, "1.12.0");
 
   const indexSource = fs.readFileSync(path.join(REPO_ROOT, "server", "index.mjs"), "utf8");
-  assert.match(indexSource, /const SERVER_VERSION = "1\.11\.0";/);
+  assert.match(indexSource, /const SERVER_VERSION = "1\.12\.0";/);
   const installSource = fs.readFileSync(INSTALL_SCRIPT, "utf8");
-  assert.match(installSource, /Trihelm v1\.11\.0/);
+  assert.match(installSource, /Trihelm v1\.12\.0/);
 });
 
 test("shipped rules and skill are universal and profile-driven without personal model lock-ins", () => {

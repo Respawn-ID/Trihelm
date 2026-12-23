@@ -123,6 +123,7 @@ let defaultPricingCacheSeq = 0;
 export function startMcpServer(envOverrides = {}, { timeoutMs = 20_000 } = {}) {
   const env = {
     TRIHELM_PRICING_DISABLE_FETCH: "1",
+    TRIHELM_DISABLE_LOCAL_SCAN: "1",
     ...(envOverrides && Object.prototype.hasOwnProperty.call(envOverrides, "TRIHELM_PRICING_CACHE_FILE")
       ? {}
       : {
@@ -208,7 +209,7 @@ export function startMcpServer(envOverrides = {}, { timeoutMs = 20_000 } = {}) {
 }
 
 
-export const EXPECTED_TOOL_COUNT = 15;
+export const EXPECTED_TOOL_COUNT = 24;
 
 /**
  * Assert the MCP tool surface and return tools keyed by name. Callers may pass
