@@ -9,6 +9,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export const DEFAULT_MODELS_DEV_URL = "https://models.dev/api.json";
@@ -37,7 +38,44 @@ export const CANONICAL_PROVIDERS = [
 const PER_M = 1_000_000;
 const COST_FIELDS = ["input", "output", "cache_read", "cache_write", "reasoning"];
 const KNOWN_BACKENDS = new Set(["cc", "codex", "dsh", "zcode"]);
-const GATEWAY_PREFIXES = ["group/", "auto/", "models/", "providers/", "openrouter/", "auto-"];
+const STRUCTURED_BACKEND_PREFIXES = new Set(["acp", "local", "ext"]);
+const URL_SCHEME_PREFIXES = new Set([
+  "http",
+  "https",
+  "ftp",
+  "ftps",
+  "ws",
+  "wss",
+  "file",
+  "data",
+  "ssh",
+  "git",
+  "tcp",
+  "udp",
+  "unix",
+  "mailto",
+  "about",
+  "node",
+  "chrome",
+  "vscode",
+]);
+const TRAILING_MODEL_TAGS = new Set([
+  "free",
+  "beta",
+  "alpha",
+  "latest",
+  "nitro",
+  "preview",
+]);
+const GATEWAY_PREFIXES = [
+  "group/",
+  "auto/",
+  "models/",
+  "providers/",
+  "openrouter/",
+  "auto-",
+  "group-",
+];
 const SPECIALIZED_VARIANTS = ["healthcare", "audio", "tts", "image", "vision", "legal"];
 const TIER_GROUPS = [
   ["pro", "flash", "lite", "nano", "mini", "max", "ultra", "turbo", "plus"],
@@ -270,15 +308,14 @@ function buildCandidateStems(rawModel) {
     stems.push(trimmed);
   };
   add(cleaned);
-  const stripped = stripGatewayPrefixes(cleaned);
-  add(stripped);
-  for (const base of [cleaned, stripped]) {
-    const slash = base.lastIndexOf("/");
-    if (slash > 0 && slash < base.length - 1) {
-      const tail = base.slice(slash + 1);
-      add(tail);
-      add(stripGatewayPrefixes(tail));
-    }
+  add(stripGatewayPrefixes(cleaned));
+  // Generate every trailing slash-separated suffix (for arbitrary multi-segment
+  // gateway prefixes like `a/b/c/model-id`), plus gateway-prefix-stripped forms.
+  const segments = cleaned.split("/");
+  for (let i = 0; i < segments.length; i += 1) {
+    const suffix = segments.slice(i).join("/");
+    add(suffix);
+    add(stripGatewayPrefixes(suffix));
   }
   return stems;
 }
@@ -322,6 +359,11 @@ export function matchCatalogEntry(rawModel, catalog, indexInput = null) {
     for (const token of tokenize(stem)) allQueryTokens.add(token);
   }
   const queryLower = stems.join(" ").toLowerCase();
+  const queryWantsPlanOrFree = /\b(plan|free)\b/i.test(queryLower);
+  const isZeroCost = (entry) => {
+    const cost = entry?.cost;
+    return Boolean(cost) && !(Number(cost.input) > 0 || Number(cost.output) > 0);
+  };
   const hasUnexpectedVariant = (entry) => {
     const tokens = [...tokenize(entry.id), ...tokenize(entry.name)];
     return SPECIALIZED_VARIANTS.some(
@@ -332,12 +374,18 @@ export function matchCatalogEntry(rawModel, catalog, indexInput = null) {
     );
   };
 
-  const award = (entryKeys, scoreFn = null) => {
+  const award = (entryKeys, scoreFn = null, preferNonZero = false) => {
     const filtered = entryKeys.filter(
       (key) => entries[key] && !hasUnexpectedVariant(entries[key])
     );
     if (filtered.length === 0) return null;
+    const preferPaid = preferNonZero && !queryWantsPlanOrFree;
     filtered.sort((a, b) => {
+      if (preferPaid) {
+        const za = isZeroCost(entries[a]) ? 1 : 0;
+        const zb = isZeroCost(entries[b]) ? 1 : 0;
+        if (za !== zb) return za - zb;
+      }
       const pa = providerRank(entries[a].provider);
       const pb = providerRank(entries[b].provider);
       if (pa !== pb) return pa - pb;
@@ -415,7 +463,7 @@ export function matchCatalogEntry(rawModel, catalog, indexInput = null) {
     if (tokens.length === 0) continue;
     queryTokenSets.push({ tokens, set: new Set(tokens) });
   }
-  const findNameMatch = (providerPred) => {
+  const findNameMatch = (providerPred, preferNonZero = false) => {
     const candidates = [];
     for (const row of index.byNameTokens) {
       const entry = entries[row.entryKey];
@@ -433,7 +481,13 @@ export function matchCatalogEntry(rawModel, catalog, indexInput = null) {
       }
     }
     if (candidates.length === 0) return null;
+    const preferPaid = preferNonZero && !queryWantsPlanOrFree;
     candidates.sort((a, b) => {
+      if (preferPaid) {
+        const za = isZeroCost(entries[a.key]) ? 1 : 0;
+        const zb = isZeroCost(entries[b.key]) ? 1 : 0;
+        if (za !== zb) return za - zb;
+      }
       const pa = providerRank(entries[a.key].provider);
       const pb = providerRank(entries[b.key].provider);
       if (pa !== pb) return pa - pb;
@@ -463,10 +517,19 @@ export function matchCatalogEntry(rawModel, catalog, indexInput = null) {
   if (canonicalHit) return canonicalHit;
 
   // 4. Non-canonical reseller fallback (only when no canonical provider matched).
+  // Prefer non-zero paid rates over all-zero subscription-plan rows.
   const resellerHit =
-    award(exactIdKeys) ||
-    award(normKeys) ||
-    award(prefixKeys, (entry) => tokenize(entry.id).length);
+    award(exactIdKeys, null, true) ||
+    award(normKeys, null, true) ||
+    award(
+      prefixKeys,
+      (entry) => tokenize(entry.id).length,
+      true
+    ) ||
+    findNameMatch(
+      (provider) => !isCanonicalProvider(provider) && !isHomeProvider(provider),
+      true
+    );
   if (resellerHit) return resellerHit;
 
   // 5. Version-stripped canonical fallback (strong family + tier token match).
@@ -514,12 +577,35 @@ export function matchCatalogEntry(rawModel, catalog, indexInput = null) {
   return null;
 }
 
-function splitModelKey(modelOrKey) {
+export function splitModelKey(modelOrKey, backend = null) {
   const raw = typeof modelOrKey === "string" ? modelOrKey.trim() : "";
   if (!raw) return { backend: null, model: "" };
+
+  const structured = /^(acp|local|ext):([^:/\s]+):(.+)$/i.exec(raw);
+  if (structured) {
+    const kind = structured[1].toLowerCase();
+    const subId = structured[2].trim().toLowerCase();
+    const rest = structured[3].trim();
+    if (rest) return { backend: `${kind}:${subId}`, model: rest };
+  }
+
   const match = /^([a-z][a-z0-9_-]*):(.+)$/i.exec(raw);
-  if (match && KNOWN_BACKENDS.has(match[1].toLowerCase())) {
-    return { backend: match[1].toLowerCase(), model: match[2].trim() };
+  if (match) {
+    const prefix = match[1].toLowerCase();
+    const rest = match[2].trim();
+    const isUrlLike = rest.startsWith("//");
+    const isExcluded =
+      URL_SCHEME_PREFIXES.has(prefix) ||
+      TRAILING_MODEL_TAGS.has(prefix) ||
+      (TRAILING_MODEL_TAGS.has(rest.toLowerCase()) && !KNOWN_BACKENDS.has(prefix)) ||
+      (isUrlLike && !KNOWN_BACKENDS.has(prefix) && !STRUCTURED_BACKEND_PREFIXES.has(prefix));
+    if (!isExcluded && rest) {
+      return { backend: prefix, model: rest };
+    }
+  }
+
+  if (typeof backend === "string" && backend.trim()) {
+    return { backend: backend.trim().toLowerCase(), model: raw };
   }
   return { backend: null, model: raw };
 }
@@ -595,11 +681,9 @@ function findProfileModelEntry(models, rawModel, backend) {
   };
   addBare(cleaned);
   addBare(stripped);
-  for (const base of [cleaned, stripped]) {
-    const slash = base.lastIndexOf("/");
-    if (slash > 0 && slash < base.length - 1) {
-      addBare(base.slice(slash + 1));
-    }
+  const segments = cleaned.split("/");
+  for (let i = 1; i < segments.length; i += 1) {
+    addBare(segments.slice(i).join("/"));
   }
   if (backend) {
     for (const variant of bareVariants) {
@@ -616,13 +700,14 @@ function findProfileModelEntry(models, rawModel, backend) {
 
 /**
  * Resolve pricing for a model identifier / telemetry key.
- * Priority: user custom models/aliases > automatic models.dev catalog match > null.
+ * Priority: user custom models/aliases > models.dev catalog > secondary gateway
+ * catalog > null.
  */
 export function resolveModelPricing(
   modelOrKey,
-  { catalog = null, profilePricing = null, backend = null } = {}
+  { catalog = null, secondaryCatalog = null, profilePricing = null, backend = null } = {}
 ) {
-  const parsed = splitModelKey(modelOrKey);
+  const parsed = splitModelKey(modelOrKey, backend);
   const effectiveBackend =
     (typeof backend === "string" && backend.trim().toLowerCase()) ||
     parsed.backend ||
@@ -633,7 +718,9 @@ export function resolveModelPricing(
   // Priority 1: user explicit overrides / aliases from profile.json.
   const models = isPlainObject(profilePricing?.models) ? profilePricing.models : null;
   if (models) {
-    const hit = findProfileModelEntry(models, rawModel, effectiveBackend);
+    const hit =
+      findProfileModelEntry(models, rawModel, effectiveBackend) ||
+      findProfileModelEntry(models, modelOrKey, null);
     if (hit) {
       const value = hit.value;
       if (isPlainObject(value)) {
@@ -650,7 +737,8 @@ export function resolveModelPricing(
         }
       } else if (typeof value === "string" && value.trim()) {
         const alias = value.trim();
-        const aliasHit = matchCatalogEntry(alias, catalog);
+        const aliasHit =
+          matchCatalogEntry(alias, catalog) || matchCatalogEntry(alias, secondaryCatalog);
         if (aliasHit) {
           return {
             source: "custom-alias",
@@ -677,8 +765,80 @@ export function resolveModelPricing(
     }
   }
 
-  // Priority 3: unmatched.
+  // Priority 3: secondary catalog (local gateway / secondaryUrls).
+  if (secondaryCatalog) {
+    const hit = matchCatalogEntry(rawModel, secondaryCatalog);
+    if (hit) {
+      return {
+        source: "gateway",
+        matchedId: hit.entryKey,
+        matchedName: hit.entry.name,
+        rate: hit.entry.cost,
+      };
+    }
+  }
+
+  // Priority 4: unmatched.
   return null;
+}
+
+const CANONICAL_FAMILY_MAP = {
+  moonshotai: "kimi",
+  moonshot: "kimi",
+  zhipuai: "glm",
+  zai: "glm",
+  alibaba: "qwen",
+  qwen: "qwen",
+  google: "gemini",
+  anthropic: "claude",
+  openai: "openai",
+  deepseek: "deepseek",
+  xai: "xai",
+  mistral: "mistral",
+  minimax: "minimax",
+  meta: "llama",
+  cohere: "cohere",
+};
+const GENERIC_PROVIDER_NAMES = new Set([
+  "",
+  "unknown",
+  "other",
+  "custom",
+  "provider",
+  "gateway",
+  "proxy",
+  "openrouter",
+]);
+
+/**
+ * Infer a clean model family name by matching against a pricing catalog first,
+ * then falling back to regex family detection on the raw model identifier.
+ */
+export function inferCatalogModelFamily(rawModel, catalog) {
+  if (typeof rawModel !== "string" || !rawModel.trim()) return "unknown";
+  if (isPlainObject(catalog?.entries) && Object.keys(catalog.entries).length > 0) {
+    const hit = matchCatalogEntry(rawModel, catalog);
+    if (hit) {
+      const provider = String(hit.entry.provider || "").trim().toLowerCase();
+      if (CANONICAL_FAMILY_MAP[provider]) return CANONICAL_FAMILY_MAP[provider];
+      if (!GENERIC_PROVIDER_NAMES.has(provider)) return provider;
+    }
+  }
+  return inferModelFamilyRegex(rawModel);
+}
+
+export function inferModelFamilyRegex(modelName) {
+  if (typeof modelName !== "string") return "unknown";
+  const name = modelName.trim();
+  if (!name) return "unknown";
+  if (/deepseek/i.test(name)) return "deepseek";
+  if (/claude|sonnet|opus|haiku/i.test(name)) return "claude";
+  if (/glm|zhipu/i.test(name)) return "glm";
+  if (/qwen/i.test(name)) return "qwen";
+  if (/kimi|moonshot/i.test(name)) return "kimi";
+  if (/gemini/i.test(name)) return "gemini";
+  if (/gpt|o1|o3|o4|codex|astra|sol/i.test(name)) return "openai";
+  return "unknown";
 }
 
 /**
@@ -1153,4 +1313,295 @@ export function createPricingManager({
       memoryCache = null;
     },
   };
+}
+
+const MAX_SECONDARY_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_SECONDARY_URLS = 16;
+
+/**
+ * Convert an OpenAI-compatible `/v1/models` rate value into USD per 1M tokens.
+ * Values with 0 < value < 0.01 are interpreted as per-token rates and scaled by
+ * 1e6; values >= 0.01 (or zero) are treated as already per-1M rates.
+ */
+function normalizeOpenAiModelRateValue(rawValue) {
+  if (rawValue === null || rawValue === undefined || rawValue === "") return undefined;
+  const numeric = Number(rawValue);
+  if (!Number.isFinite(numeric) || numeric < 0) return undefined;
+  if (numeric > 0 && numeric < 0.01) {
+    return Math.round(numeric * PER_M * 1e6) / 1e6;
+  }
+  return numeric;
+}
+
+/**
+ * Compact an OpenAI-compatible `/v1/models` response into a catalog compatible
+ * with `matchCatalogEntry` (`{ schemaVersion, sourceUrl, fetchedAt, modelCount, entries }`).
+ */
+export function compactOpenAiModelsPricing(rawJson, meta = {}) {
+  const entries = {};
+  const list = Array.isArray(rawJson?.data)
+    ? rawJson.data
+    : Array.isArray(rawJson?.models)
+      ? rawJson.models
+      : [];
+  let providerCount = 0;
+  const seenProviders = new Set();
+
+  for (const row of list) {
+    if (!isPlainObject(row)) continue;
+    const id = typeof row.id === "string" && row.id.trim() ? row.id.trim() : "";
+    if (!id) continue;
+    const providerId =
+      typeof row.owned_by === "string" && row.owned_by.trim()
+        ? row.owned_by.trim().toLowerCase()
+        : typeof meta.provider === "string" && meta.provider.trim()
+          ? meta.provider.trim().toLowerCase()
+          : "gateway";
+    const pricing = isPlainObject(row.pricing) ? row.pricing : {};
+    const input = normalizeOpenAiModelRateValue(pricing.prompt ?? pricing.input);
+    const output = normalizeOpenAiModelRateValue(pricing.completion ?? pricing.output);
+    if (input === undefined && output === undefined) continue;
+    const cost = { input: input ?? 0, output: output ?? 0 };
+    const cacheRead = normalizeOpenAiModelRateValue(
+      pricing.input_cache_read ?? pricing.cached_input ?? pricing.cache_read
+    );
+    const cacheWrite = normalizeOpenAiModelRateValue(
+      pricing.input_cache_write ?? pricing.cache_write
+    );
+    const reasoning = normalizeOpenAiModelRateValue(pricing.reasoning);
+    if (cacheRead !== undefined) cost.cache_read = cacheRead;
+    if (cacheWrite !== undefined) cost.cache_write = cacheWrite;
+    if (reasoning !== undefined) cost.reasoning = reasoning;
+
+    const entryKey = `${providerId}/${id}`;
+    if (Object.prototype.hasOwnProperty.call(entries, entryKey)) continue;
+    entries[entryKey] = {
+      provider: providerId,
+      id,
+      name:
+        typeof row.name === "string" && row.name.trim()
+          ? row.name.trim()
+          : id,
+      canonicalId: null,
+      cost,
+    };
+    if (!seenProviders.has(providerId)) {
+      seenProviders.add(providerId);
+      providerCount += 1;
+    }
+  }
+
+  return {
+    schemaVersion: PRICING_SCHEMA_VERSION,
+    sourceUrl:
+      typeof meta.sourceUrl === "string" && meta.sourceUrl
+        ? meta.sourceUrl
+        : "openai-compatible:/v1/models",
+    fetchedAt:
+      typeof meta.fetchedAt === "string" && meta.fetchedAt
+        ? meta.fetchedAt
+        : new Date().toISOString(),
+    etag: typeof meta.etag === "string" && meta.etag ? meta.etag : null,
+    providerCount,
+    modelCount: Object.keys(entries).length,
+    entries,
+  };
+}
+
+function toLoopbackModelsUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (!isLocalhostHost(parsed.hostname)) return null;
+  let pathname = parsed.pathname.replace(/\/+$/, "");
+  if (pathname.endsWith("/v1/models")) {
+    // already normalized
+  } else if (pathname.endsWith("/v1")) {
+    pathname = `${pathname}/models`;
+  } else if (pathname === "") {
+    pathname = "/v1/models";
+  } else {
+    pathname = `${pathname}/v1/models`;
+  }
+  return `${parsed.origin}${pathname}`;
+}
+
+/**
+ * Inspect standard local CLI configs (read-only, never throws) for loopback
+ * gateway base URLs. Only loopback HTTP/HTTPS endpoints are accepted; auth
+ * tokens are kept strictly in memory on the returned target objects.
+ */
+export function discoverLocalGatewayPricingTargets({
+  homeDir = os.homedir(),
+  env = process.env,
+} = {}) {
+  const targets = [];
+  const seenUrls = new Set();
+  const pushTarget = (rawUrl, token, label) => {
+    const url = toLoopbackModelsUrl(rawUrl);
+    if (!url || seenUrls.has(url)) return;
+    seenUrls.add(url);
+    targets.push({
+      url,
+      source: label,
+      ...(typeof token === "string" && token.trim() ? { token: token.trim() } : {}),
+    });
+  };
+
+  try {
+    const home = typeof homeDir === "string" && homeDir ? homeDir : os.homedir();
+    // 1. Claude Code settings.json
+    try {
+      const settingsPath = path.join(home, ".claude", "settings.json");
+      if (fs.existsSync(settingsPath)) {
+        const parsed = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+        const settingsEnv = isPlainObject(parsed?.env) ? parsed.env : {};
+        pushTarget(
+          settingsEnv.ANTHROPIC_BASE_URL,
+          settingsEnv.ANTHROPIC_AUTH_TOKEN || settingsEnv.ANTHROPIC_API_KEY,
+          "claude-settings"
+        );
+      }
+    } catch {}
+
+    // 2. DSH settings.yaml (any baseURL: lines)
+    try {
+      const dshPath = path.join(home, ".dsh", "settings.yaml");
+      if (fs.existsSync(dshPath)) {
+        const content = fs.readFileSync(dshPath, "utf8");
+        const re = /(?:^|\n)[ \t]*(?:baseURL|base_url)[ \t]*:[ \t]*["']?(https?:\/\/[^\s"'#]+)["']?/gi;
+        let match;
+        while ((match = re.exec(content)) !== null) {
+          pushTarget(match[1], null, "dsh-settings");
+        }
+      }
+    } catch {}
+
+    // 3. Kimi Code config.toml (base_url = "..." + sibling api_key)
+    try {
+      const kimiPath = path.join(home, ".kimi-code", "config.toml");
+      if (fs.existsSync(kimiPath)) {
+        const content = fs.readFileSync(kimiPath, "utf8");
+        const keyMatch = /(?:^|\n)[ \t]*api_key[ \t]*=[ \t]*["']([^"']+)["']/m.exec(content);
+        const apiKey = keyMatch ? keyMatch[1] : null;
+        const re = /(?:^|\n)[ \t]*base_url[ \t]*=[ \t]*["'](https?:\/\/[^"']+)["']/gi;
+        let match;
+        while ((match = re.exec(content)) !== null) {
+          pushTarget(match[1], apiKey, "kimi-config");
+        }
+      }
+    } catch {}
+
+    if (env && typeof env.TRIHELM_SECONDARY_PRICING_URL === "string") {
+      for (const candidate of env.TRIHELM_SECONDARY_PRICING_URL.split(",")) {
+        pushTarget(candidate.trim(), null, "env");
+      }
+    }
+  } catch {
+    // Never throw during local config discovery.
+  }
+  return targets;
+}
+
+/**
+ * Fetch OpenAI-compatible `/v1/models` pricing from loopback gateway targets
+ * and explicit `profilePricing.secondaryUrls` (validated http/https with an
+ * 8 MiB byte cap). Merges priced entries into one compact secondary catalog.
+ * Never throws on network/parse errors.
+ */
+export async function fetchSecondaryModelsPricing(
+  targets = [],
+  { timeoutMs = 4000, env = process.env, fetchImpl = globalThis.fetch, profilePricing = null } = {}
+) {
+  const emptyCatalog = () => ({
+    schemaVersion: PRICING_SCHEMA_VERSION,
+    sourceUrl: "secondary:/v1/models",
+    fetchedAt: new Date().toISOString(),
+    modelCount: 0,
+    entries: {},
+  });
+  if (String(env?.TRIHELM_PRICING_DISABLE_FETCH || "").trim() === "1") {
+    return emptyCatalog();
+  }
+  const fetchFn = typeof fetchImpl === "function" ? fetchImpl : null;
+  if (!fetchFn) return emptyCatalog();
+
+  const requestList = [];
+  const seen = new Set();
+  const addRequest = (url, token, label) => {
+    if (typeof url !== "string" || !/^https?:\/\/\S+$/i.test(url.trim())) return;
+    const trimmed = url.trim();
+    if (seen.has(trimmed)) return;
+    seen.add(trimmed);
+    requestList.push({ url: trimmed, token: token || null, source: label || "secondary" });
+  };
+
+  const list = Array.isArray(targets) ? targets : [];
+  for (const target of list) {
+    if (typeof target === "string") {
+      addRequest(target, null, "target");
+    } else if (isPlainObject(target)) {
+      addRequest(target.url, target.token, target.source);
+    }
+  }
+  if (isPlainObject(profilePricing) && Array.isArray(profilePricing.secondaryUrls)) {
+    for (const url of profilePricing.secondaryUrls.slice(0, MAX_SECONDARY_URLS)) {
+      if (typeof url !== "string" || !/^https?:\/\/\S+$/i.test(url.trim())) continue;
+      try {
+        const parsed = new URL(url.trim());
+        let pathname = parsed.pathname.replace(/\/+$/, "");
+        if (!pathname.endsWith("/v1/models")) {
+          pathname = pathname.endsWith("/v1") ? `${pathname}/models` : `${pathname}/v1/models`;
+        }
+        addRequest(`${parsed.origin}${pathname}`, null, "secondaryUrl");
+      } catch {}
+    }
+  }
+
+  const merged = emptyCatalog();
+  const seenProviders = new Set();
+  const numericTimeout = Number(timeoutMs);
+  const effectiveTimeout =
+    Number.isFinite(numericTimeout) && numericTimeout > 0 ? numericTimeout : 4000;
+
+  await Promise.all(
+    requestList.map(async (req) => {
+      try {
+        const headers = { Accept: "application/json" };
+        if (req.token) headers.Authorization = `Bearer ${req.token}`;
+        const response = await fetchFn(req.url, {
+          headers,
+          redirect: "manual",
+          signal: AbortSignal.timeout(effectiveTimeout),
+        });
+        if (!response || response.status !== 200 || response.ok === false) {
+          try {
+            await response?.body?.cancel?.();
+          } catch {}
+          return;
+        }
+        const text = await readBoundedResponseText(response, MAX_SECONDARY_RESPONSE_BYTES);
+        const json = JSON.parse(text);
+        const compact = compactOpenAiModelsPricing(json, { sourceUrl: req.url });
+        for (const [key, entry] of Object.entries(compact.entries)) {
+          if (Object.prototype.hasOwnProperty.call(merged.entries, key)) continue;
+          merged.entries[key] = entry;
+          if (!seenProviders.has(entry.provider)) {
+            seenProviders.add(entry.provider);
+            merged.providerCount = (merged.providerCount || 0) + 1;
+          }
+          merged.modelCount += 1;
+        }
+      } catch {
+        // Offline / refused / invalid responses fail gracefully.
+      }
+    })
+  );
+
+  return merged;
 }

@@ -12,6 +12,7 @@ import {
   loadTrihelmProfile,
   resolveCodexModelAlias,
   getPoolFamilyMap,
+  discoverAcpAgents,
 } from "../lib/profile.mjs";
 
 function makeTempDir() {
@@ -751,4 +752,160 @@ test("detectLocalCliModels handles quoted, literal-quoted, and dotted TOML keys 
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("discoverAcpAgents returns {} on an empty sandbox PATH and homeDir", () => {
+  const home = makeTempDir();
+  try {
+    const found = discoverAcpAgents({
+      env: { PATH: path.join(home, "empty-bin") },
+      homeDir: home,
+      existsSync: () => false,
+    });
+    assert.deepEqual(found, {});
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("discoverAcpAgents finds fake kimi binary and config.toml default model with family", () => {
+  const home = makeTempDir();
+  try {
+    const binDir = path.join(home, "fake-bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const kimiBin = path.join(binDir, "kimi");
+    fs.writeFileSync(kimiBin, "#!/bin/sh\n", { mode: 0o755 });
+    fs.mkdirSync(path.join(home, ".kimi-code"), { recursive: true });
+    fs.writeFileSync(
+      path.join(home, ".kimi-code", "config.toml"),
+      'default_model = "kimi-k3.2-flash"\n\n[providers.local]\nbase_url = "http://127.0.0.1:8080"\n'
+    );
+    const found = discoverAcpAgents({
+      env: { PATH: binDir },
+      homeDir: home,
+    });
+    assert.ok(found.kimi, `expected kimi in ${JSON.stringify(found)}`);
+    assert.equal(found.kimi.command, kimiBin);
+    assert.deepEqual(found.kimi.args, ["acp"]);
+    assert.equal(found.kimi.label, "Kimi Code");
+    assert.equal(found.kimi.detectedModel, "kimi-k3.2-flash");
+    assert.equal(found.kimi.family, "kimi");
+    assert.equal(found.kimi.source, "auto");
+    assert.equal(found.opencode, undefined);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("loadTrihelmProfile merges acpAgents overrides/additions and monitor & pricing.secondaryUrls config", () => {
+  const home = makeTempDir();
+  try {
+    const binDir = path.join(home, "fake-bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(binDir, "kimi"), "#!/bin/sh\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(binDir, "gemini"), "#!/bin/sh\n", { mode: 0o755 });
+
+    const profilePath = path.join(home, "profile.json");
+    fs.writeFileSync(
+      profilePath,
+      JSON.stringify({
+        acpAgents: {
+          // Disable auto-discovered gemini agent.
+          gemini: { enabled: false },
+          // Custom ACP agent with zero code changes.
+          mycustom: {
+            label: "Custom Agent",
+            command: path.join(binDir, "my-custom-bin"),
+            args: ["serve", "--acp"],
+            model: "glm-5.0",
+            defaultEffort: "medium",
+            maxConcurrency: 2,
+            env: { SECRET_TOKEN: "should-never-leak" },
+          },
+          // Override label on auto-discovered kimi without dropping command/args.
+          kimi: { label: "My Kimi", command: path.join(binDir, "kimi") },
+          // Secret-looking / URL command values are sanitized out.
+          evil: { command: "https://evil.example/agent" },
+        },
+        monitor: {
+          scanLocalSessions: false,
+          ingestFile: "~/custom-events.jsonl",
+          externalSources: [
+            { id: "foo", dir: "~/logs", filePattern: "*.jsonl", modelPath: "m", usagePath: "u" },
+            { dir: "" }, // invalid -> dropped
+          ],
+        },
+        pricing: {
+          secondaryUrls: ["http://127.0.0.1:8080/v1", "not-a-url", "https://example.com/api"],
+          autoDiscoverLocalGateway: false,
+        },
+      })
+    );
+
+    const result = loadTrihelmProfile({
+      profilePath,
+      env: { PATH: binDir },
+      homeDir: home,
+    });
+    const agents = result.effective.acpAgents;
+    assert.equal(agents.gemini, undefined, "enabled:false must disable auto-discovered agent");
+    assert.ok(agents.kimi);
+    assert.equal(agents.kimi.label, "My Kimi");
+    assert.deepEqual(agents.kimi.args, ["acp"]);
+    assert.ok(agents.mycustom);
+    assert.equal(agents.mycustom.family, "glm");
+    assert.equal(agents.mycustom.maxConcurrency, 2);
+    assert.equal(agents.evil, undefined);
+    assert.ok(!JSON.stringify(agents).includes("should-never-leak"));
+    assert.ok(!JSON.stringify(agents).includes("SECRET_TOKEN"));
+
+    // detected.acpAgents keeps raw auto-discovery before user overrides.
+    assert.ok(result.detected.acpAgents.gemini);
+    assert.ok(result.resolved.effective.acpAgents.mycustom);
+    assert.equal(result.resolved.effective.acpAgents.gemini, undefined);
+
+    // monitor config validation.
+    assert.deepEqual(result.effective.monitor, {
+      scanLocalSessions: false,
+      ingestFile: "~/custom-events.jsonl",
+      externalSources: [
+        { id: "foo", dir: "~/logs", filePattern: "*.jsonl", modelPath: "m", usagePath: "u" },
+      ],
+    });
+
+    // pricing.secondaryUrls & autoDiscoverLocalGateway validation.
+    assert.deepEqual(result.effective.pricing.secondaryUrls, [
+      "http://127.0.0.1:8080/v1",
+      "https://example.com/api",
+    ]);
+    assert.equal(result.effective.pricing.autoDiscoverLocalGateway, false);
+
+    // Defaults preserved when omitted.
+    const defaults = loadTrihelmProfile({ profilePath: path.join(home, "none.json"), env: {}, homeDir: path.join(home, "empty-home") });
+    assert.deepEqual(defaults.effective.monitor, {
+      scanLocalSessions: true,
+      ingestFile: null,
+      externalSources: [],
+    });
+    assert.deepEqual(defaults.effective.pricing.secondaryUrls, []);
+    assert.equal(defaults.effective.pricing.autoDiscoverLocalGateway, true);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("inferModelFamily uses catalog when passed and keeps regex fallback without catalog", () => {
+  const catalog = {
+    entries: {
+      "moonshotai/custom-xyz": {
+        provider: "moonshotai",
+        id: "custom-xyz",
+        name: "custom-xyz",
+        cost: { input: 1, output: 2 },
+      },
+    },
+  };
+  assert.equal(inferModelFamily("custom-xyz", catalog), "kimi");
+  assert.equal(inferModelFamily("kimi-k2"), "kimi");
+  assert.equal(inferModelFamily("deepseek-v3.2", catalog), "deepseek");
 });
