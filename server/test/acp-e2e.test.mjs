@@ -170,6 +170,12 @@ test("MCP ACP E2E: acp_run (read_only verdict + allow_all scopeAudit) and acp_cl
   const mockAgent = agents.find((a) => a.id === "mock-acp");
   assert.ok(mockAgent, "orchestrator_status acp.agents must list mock-acp");
   assert.equal(mockAgent.enabled, true);
+  assert.equal(mockAgent.available, true);
+  assert.equal(
+    status.profile?.effective?.acpAgents?.["mock-acp"]?.available,
+    true,
+    "profile.effective.acpAgents.<id>.available must align with live acp.agents availability"
+  );
 
   const snapBefore = await server.call("tools/call", {
     name: "trihelm_monitor_snapshot",

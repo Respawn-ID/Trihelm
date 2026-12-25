@@ -372,7 +372,7 @@ function sanitizePublicPricing(profilePricing = null) {
   return out;
 }
 
-function buildPublicRuntimeProfile(runtimeProfile) {
+function buildPublicRuntimeProfile(runtimeProfile, liveAcpById = null) {
   const upstreamSanitize =
     typeof profileLib.sanitizePublicProfile === "function"
       ? profileLib.sanitizePublicProfile
@@ -392,7 +392,15 @@ function buildPublicRuntimeProfile(runtimeProfile) {
       out.effective.acpAgents = Object.fromEntries(
         Object.entries(base.effective.acpAgents).map(([id, cfg]) => {
           if (!cfg || typeof cfg !== "object") return [id, cfg];
-          const clean = sanitizeAcpAgentPublic({ ...cfg, stats: undefined }, cfg);
+          const live = liveAcpById && typeof liveAcpById.get === "function" ? liveAcpById.get(id) : null;
+          const clean = sanitizeAcpAgentPublic(
+            {
+              ...cfg,
+              ...(live ? { available: live.available === true } : {}),
+              stats: undefined,
+            },
+            cfg
+          );
           delete clean.stats;
           if (cfg.defaultEffort === undefined || cfg.defaultEffort === null) {
             delete clean.defaultEffort;
@@ -853,11 +861,37 @@ function resolveCodexTelemetryModel(requestedModel, effectiveProfile) {
   return trimmed;
 }
 
+function resolveCodexDefaultEffort(requestedModel, effectiveProfile) {
+  const codex =
+    (effectiveProfile && effectiveProfile.effective && effectiveProfile.effective.codex) ||
+    effectiveProfile?.codex ||
+    {};
+  const daily = typeof codex.dailyEffort === "string" && codex.dailyEffort.trim() ? codex.dailyEffort.trim() : null;
+  const heavy = typeof codex.heavyEffort === "string" && codex.heavyEffort.trim() ? codex.heavyEffort.trim() : null;
+  if (requestedModel === undefined || requestedModel === null) return daily;
+  if (typeof requestedModel !== "string") return daily;
+  const trimmed = requestedModel.trim();
+  const lower = trimmed.toLowerCase();
+  if (!trimmed || lower === "daily" || lower === "image") return daily;
+  if (lower === "heavy") return heavy || daily;
+  if (
+    codex.resolvedHeavyModel &&
+    trimmed === codex.resolvedHeavyModel &&
+    codex.resolvedHeavyModel !== codex.resolvedDailyModel
+  ) {
+    return heavy || daily;
+  }
+  return daily;
+}
+
 /**
  * Resolve Codex role aliases ("daily" / "heavy" / "image" / omitted) against
  * the live profile before cooldown checks, job metadata, and telemetry, so
  * those always record the actual concrete model slug. When no model resolves,
  * `model` is omitted entirely so Codex CLI inherits ~/.codex/config.toml.
+ * When `reasoningEffort` is omitted, inherit the role-matched effort from
+ * `profile.effective.codex` so `~/.codex/config.toml` cannot silently override
+ * the profile's daily/heavy effort setting.
  */
 function resolveCodexArgsWithTelemetry(args) {
   const effectiveProfile = getRuntimeProfile().effective;
@@ -868,6 +902,14 @@ function resolveCodexArgsWithTelemetry(args) {
     effectiveArgs.model = resolvedModel.trim();
   } else {
     delete effectiveArgs.model;
+  }
+  const hasExplicitEffort =
+    args &&
+    Object.prototype.hasOwnProperty.call(args, "reasoningEffort") &&
+    args.reasoningEffort !== undefined;
+  if (!hasExplicitEffort) {
+    const defaultEffort = resolveCodexDefaultEffort(requestedModel, effectiveProfile);
+    if (defaultEffort) effectiveArgs.reasoningEffort = defaultEffort;
   }
   const telemetryModel = resolveCodexTelemetryModel(requestedModel, effectiveProfile);
   const telemetryArgs = { ...(args || {}) };
@@ -3384,15 +3426,17 @@ async function checkStatus(args = {}) {
   const activeCodingPools = availableBackends.filter(
     (backend) => backend === "cc" || backend === "dsh" || backend === "zcode"
   );
+  const liveAcpAgents = acpPoolRegistry.listAgents();
+  const liveAcpById = new Map(liveAcpAgents.map((a) => [a.id, a]));
   result.profile = {
-    ...buildPublicRuntimeProfile(runtimeProfile),
+    ...buildPublicRuntimeProfile(runtimeProfile, liveAcpById),
     availableBackends,
     activeCodingPools,
   };
   result.acp = {
-    agents: acpPoolRegistry
-      .listAgents()
-      .map((a) => sanitizeAcpAgentPublic(a, runtimeProfile.effective?.acpAgents?.[a.id])),
+    agents: liveAcpAgents.map((a) =>
+      sanitizeAcpAgentPublic(a, runtimeProfile.effective?.acpAgents?.[a.id])
+    ),
   };
 
   const profilePricing = runtimeProfile.effective?.pricing || {};

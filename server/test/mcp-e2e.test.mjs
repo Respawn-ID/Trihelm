@@ -3988,31 +3988,55 @@ test("MCP E2E: codex_review resolves daily/heavy/image aliases from live profile
     assert.equal(daily.model, "daily-slug-live");
     assert.ok(daily.args.includes('model="daily-slug-live"'));
     assert.ok(!daily.args.includes('model="daily"'));
+    assert.ok(
+      daily.args.includes('model_reasoning_effort="medium"'),
+      "omitted reasoningEffort on daily role must inherit profile.codex.dailyEffort"
+    );
 
     const heavy = await review({ model: "heavy", taskId: "alias-heavy" });
     assert.equal(heavy.model, "heavy-slug-live");
     assert.ok(heavy.args.includes('model="heavy-slug-live"'));
+    assert.ok(
+      heavy.args.includes('model_reasoning_effort="high"'),
+      "omitted reasoningEffort on heavy role must inherit profile.codex.heavyEffort"
+    );
 
     const image = await review({ model: "image", taskId: "alias-image" });
     assert.equal(image.model, "image-slug-live");
     assert.ok(image.args.includes('model="image-slug-live"'));
+    assert.ok(image.args.includes('model_reasoning_effort="medium"'));
+
+    // Explicit reasoningEffort still overrides the profile role default.
+    const explicitEffort = await review({
+      model: "daily",
+      reasoningEffort: "low",
+      taskId: "alias-explicit-effort",
+    });
+    assert.ok(explicitEffort.args.includes('model_reasoning_effort="low"'));
 
     // Omitted model inherits the configured daily model; explicit slugs pass through.
     const omitted = await review({ taskId: "alias-default" });
     assert.equal(omitted.model, "daily-slug-live");
+    assert.ok(omitted.args.includes('model_reasoning_effort="medium"'));
     const explicit = await review({ model: "gpt-custom-slug", taskId: "alias-explicit" });
     assert.equal(explicit.model, "gpt-custom-slug");
     assert.ok(explicit.args.includes('model="gpt-custom-slug"'));
+    assert.ok(explicit.args.includes('model_reasoning_effort="medium"'));
 
-    // Hot-reload: rewrite profile.json and resolve the alias again without restart.
+    // Hot-reload: rewrite profile.json and resolve the alias + effort again without restart.
     fs.writeFileSync(
       profilePath,
-      JSON.stringify({ codex: { dailyModel: "daily-slug-hot-reloaded" } }, null, 2),
+      JSON.stringify(
+        { codex: { dailyModel: "daily-slug-hot-reloaded", dailyEffort: "low" } },
+        null,
+        2
+      ),
       "utf8"
     );
     const reloaded = await review({ model: "daily", taskId: "alias-reloaded" });
     assert.equal(reloaded.model, "daily-slug-hot-reloaded");
     assert.ok(reloaded.args.includes('model="daily-slug-hot-reloaded"'));
+    assert.ok(reloaded.args.includes('model_reasoning_effort="low"'));
 
     // Telemetry records the resolved concrete model slug, never the raw alias.
     const metrics = readMetrics(metricsFile);

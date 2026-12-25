@@ -340,12 +340,12 @@ test("resolveAcpModelOption handles flat, grouped, JSON tuple, and plain slash v
     id: "model",
     currentValue: "kimi-code/k3.2-flash",
     options: [
-      { value: "prov/workbuddy/kimi-k3.2-flash", name: "Kimi K3.2 Flash" },
+      { value: "prov/vendor/kimi-k3.2-flash", name: "Kimi K3.2 Flash" },
       { value: "kimi-code/k3.2-flash", name: "Kimi Code K3.2 Flash" },
     ],
   };
   const slashRes = resolveAcpModelOption(flatSlash, "kimi-k3.2-flash");
-  assert.equal(slashRes.value, "prov/workbuddy/kimi-k3.2-flash");
+  assert.equal(slashRes.value, "prov/vendor/kimi-k3.2-flash");
   assert.equal(slashRes.matched, true);
 
   // Empty / null requested model returns currentValue with needsSwitch false

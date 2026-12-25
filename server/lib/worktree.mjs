@@ -1213,7 +1213,11 @@ function captureCheckpointTrees(worktreePath, headSha) {
           `Unable to capture staged index tree in worktree ${worktreePath}: git write-tree failed (${detail}). Resolve unmerged index entries first.`
         );
       }
-      fs.copyFileSync(liveIndexPath, tmpIndex);
+      // Populate the temporary index from the exact staged tree rather than
+      // copying the live index file: copyFileSync gives tmpIndex a newer mtime
+      // than recently edited files, which can defeat Git's racy-git stat check
+      // for same-size, same-second edits.
+      git(["read-tree", stagedTreeSha], worktreePath, { GIT_INDEX_FILE: tmpIndex });
     } else {
       stagedTreeSha = git(["rev-parse", `${headSha}^{tree}`], worktreePath).trim();
       git(["read-tree", "HEAD"], worktreePath, { GIT_INDEX_FILE: tmpIndex });

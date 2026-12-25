@@ -2,22 +2,23 @@
 name: orchestrate-review
 description: >-
   Universal, profile-driven multi-model orchestration playbook for Antigravity
-  (v1.11.0): reads live `profile.json` / `orchestrator_status` to route across
-  any configured combination of pooled Claude Code CLI (`cc_run`), DSH
-  (`dsh_run`), ZCode (`zcode_run`), and Codex CLI role aliases
-  (`model: "daily"` / `"heavy"` / `"image"`), with pre-flight complexity triage
-  (L0/L1A/L1B/L2), parallel worktree fan-out, 2-failure escalation, brief
-  contracts with path ownership guardrails, 30-min async job tracking,
-  deterministic checks, adaptive multi-objective routing (`taskType`,
+  (v1.12.0): reads live `profile.json` / `orchestrator_status` to route across
+  any configured combination of pooled Claude Code CLI (`cc_run`), universal ACP
+  v1 agents (`acp_run`), DSH (`dsh_run`), ZCode (`zcode_run`), and Codex CLI
+  role aliases (`model: "daily"` / `"heavy"` / `"image"`), with pre-flight
+  complexity triage (L0/L1A/L1B/L2), parallel worktree fan-out, 2-failure
+  escalation, brief contracts with path ownership guardrails, 30-min async job
+  tracking, deterministic checks, adaptive multi-objective routing (`taskType`,
   `preference`), lightweight `dag_run` / `dag_resume` DAG orchestration with
   zero-LLM shell nodes and local re-planning, model-family-aware cross-family
-  evidence-checked verdict review, live hot-reload profile tuning, and
-  verify-before-rework triage.
+  evidence-checked verdict review, live hot-reload profile tuning, zero-config
+  local CLI session telemetry with multi-source pricing, and verify-before-rework
+  triage.
 ---
 
-# 主控自主路由、多模型协作与验收规范（Trihelm v1.11.0）
+# 主控自主路由、多模型协作与验收规范（Trihelm v1.12.0）
 
-Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派单、Worktree 隔离与串行合并、失败升级、确定性检查与独立复查）**，按本机实时配置统筹任意可用后端组合：**L1A 并发编码池**（`cc_run` / `dsh_run` / `zcode_run`，各自启用与可用状态以运行时为准）、**Codex CLI 角色别名**（`model: "daily"` 日常主力 / `"heavy"` 低频重型外脑 / `"image"` 生图）、以及 **Antigravity 本体模型**。不再假定任何个人模型名、禁用开关或固定主池。
+Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派单、Worktree 隔离与串行合并、失败升级、确定性检查与独立复查）**，按本机实时配置统筹任意可用后端组合：**L1A 并发编码池**（`cc_run` / `acp_run` / `dsh_run` / `zcode_run`，各自启用与可用状态以运行时为准）、**Codex CLI 角色别名**（`model: "daily"` 日常主力 / `"heavy"` 低频重型外脑 / `"image"` 生图）、以及 **Antigravity 本体模型**。不再假定任何个人模型名、禁用开关或固定主池。
 
 > **自主触发原则**：无需等用户点名具体后端，收到任务后直接按下方路由决策树自主分派，并在外派前用**一句话简报路由理由**；若用户明确指定模型或要求“你自己直接写”，立即服从用户覆盖。
 
@@ -35,6 +36,8 @@ Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派
 
 > **v1.11.0 安全护栏与观测**：`cc_run` 写任务默认启用实时 `PreToolUse` 路径守卫（越界写操作当场拦截，返回 `hookBlocks`），并支持可选 `maxBudgetUsd` / `maxTurns` / `maxConsecutiveToolErrors` 上限（默认不限制；触发上限时保留部分改动与 `sessionId` 便于续跑）；新增 `worktree_checkpoint` / `worktree_rollback`（及 `autoCheckpoint` / `rollbackOnScopeViolation` 自动快照回滚）与原子串行合并 `worktree_merge`；多任务等待推荐 `wait-job.mjs --any <jobIds...>`；新增 `trihelm_monitor` / `trihelm_monitor_snapshot`（MCP App 实时监控面板）查看任务、池、冷却、遥测与工作树。
 
+> **v1.12.0 通用 ACP 池、本地会话扫描与多源计费**：新增通用 ACP v1 并发池（`acp_run` / `acp_close`，`server/lib/acp-pool.mjs`，DAG 支持 `backend: "acp:<id>"`），自动发现本机 ACP CLI 并支持 `profile.json` `acpAgents` 热加载；新增零配置本地 CLI 会话扫描（`server/lib/external-telemetry.mjs`），自动合并当天独立终端的 Claude Code / Kimi Code / DSH / Codex 记录并与 MCP 编排会话去重；新增多段网关前缀计费与本机回环 `/v1/models` 补充报价；Codex 调用省略 `reasoningEffort` 时按角色自动应用 `profile.json` 的 `dailyEffort` / `heavyEffort`；`trihelm_monitor` 支持动态展示 `acp:*` 池与“全部 / 编排 / 本地”来源筛选。
+
 ---
 
 ## 一、角色分层与路由矩阵（Profile 驱动）
@@ -42,7 +45,7 @@ Antigravity 担任**唯一自主主控（前置分诊、路由决策、契约派
 | 层级 | 执行方 / 工具 | 模型 / 通道解析方式 | 核心甜点场景 | 避坑边界 |
 | :--- | :--- | :--- | :--- | :--- |
 | **L0 · 总控/直通（严守边界）** | **Antigravity 主控** | 当前会话模型 | 仓库全局测绘、拆单排兵、深度 Code Audit、文档/配置微调、**单文件小改（<30 行）**、终审与串行合并 | **严禁主控顺手接管多文件编码**：涉及 ≥2 个文件或 >30 行常规代码/单测时，只要存在可用 L1A 池，默认先派 L1A，不要主控硬写 |
-| **L1A · 编码、重构与测试池** | `cc_run` / `dsh_run` / `zcode_run` | 仅使用 `orchestrator_status` 中**已启用且可用**的 L1A 池；`cc_run` 默认省略 `model` 沿用本机 `~/.claude/settings.json` | **L1A 默认主力**：覆盖 ≥2 个文件或 >30 行的功能、Bug 修复、中重度重构、大上下文整仓修改、较难算法、跨模块排错、批量单测与只读复查；多池可用时 2～3 条独立轨道配合 Worktree 并行扇出 | 遵守 `profile.effective.primaryCodingPool`（非 `"auto"` 时）与 `routing.activeRecommendation`；仅当属于 L1B、用户明确要求主控自己写、或所有 L1A 池不可用/额度空时绕过（无 L1A 池时回退 Codex `daily` 或主控直做） |
+| **L1A · 编码、重构与测试池** | `cc_run` / `acp_run` / `dsh_run` / `zcode_run` | 仅使用 `orchestrator_status` 中**已启用且可用**的 L1A 池或 `acp.agents`；`cc_run` 默认省略 `model` 沿用本机 `~/.claude/settings.json` | **L1A 默认主力**：覆盖 ≥2 个文件或 >30 行的功能、Bug 修复、中重度重构、大上下文整仓修改、较难算法、跨模块排错、批量单测与只读复查；多池可用时 2～3 条独立轨道配合 Worktree 并行扇出 | 遵守 `profile.effective.primaryCodingPool`（非 `"auto"` 时）与 `routing.activeRecommendation`；仅当属于 L1B、用户明确要求主控自己写、或所有 L1A 池不可用/额度空时绕过（无 L1A 池时回退 Codex `daily` 或主控直做） |
 | **L1B · 初版美学前端 & 极高危架构重构** | **Antigravity 本体** | `profile.effective.controller.uiModel`（未配置时为 `null`） | **初版美学前端/UI 视觉与交互设计**、极高难度跨包架构级重构、复杂组件状态工程、要求一次 merge-ready 的核心主干 | 若 `uiModel` 已配置且与当前会话模型不同，**先一句话询问用户**：切到该模型（或在 `/swarm` 中固定它，绝不主动开启 `/swarm`），还是由当前模型直接接手；若 `uiModel` 为 `null`，直接由当前模型处理，不询问未配置的模型 |
 | **Codex 日常主力 & 跨家族复查** | `codex_review` / `codex_run` | `model: "daily"`（解析 `profile.effective.codex.dailyModel`，为 `null` 时省略 `model` 继承 `~/.codex/config.toml`），档位取 `profile.effective.codex.dailyEffort`（默认 `medium`） | 日常高频 Codex 工作：L1A 改动的跨家族独立复查、常规跨文件排错、设计复核、轻量/中等编码及 L1A 不可用时的兜底 | 日常审查与排障优先用 `daily`，疑难死锁再考虑升 `heavy` |
 | **图像生成/编辑** | `codex_run`（内置 `$imagegen` / `image_gen`） | `model: "image"`（解析 `profile.effective.codex.imageModel` → `dailyModel` → 默认），`low`/`medium` 档；当 `profile.effective.codex.imageGen` 为 `"codex"`，或为 `"auto"` 且本机已安装 Codex 时优先 | **所有位图生成与编辑首选**（照片、插画、UI 概念图、产品图、透明背景抠图、风格迁移），优先于 Antigravity 内建 `image-generator` | 传参考图/待修图用 `images: [...]`；项目素材用 `workspace-write` + `allowedPaths` 落盘（或由主控从 `~/.codex/generated_images/` 复制）；若 `imageGen` 为 `"builtin"`、Codex 不可用、或该通道失败/配额空（先一句话汇报），改用内建 `image-generator` |
@@ -272,4 +275,4 @@ await codex_review({ cwd, model: "daily", reasoningEffort: "medium", uncommitted
 ### 4. 会话卫生
 - **返工**：复用原实现方的 `sessionId`（CC `--resume` / DSH / ZCode）或 `threadId`（Codex）。
 - **验收**：永远开新会话（`verdictMode: true` 强制拒绝传 `sessionId`/`threadId`）。
-- **收尾**：任务结束后调用 `cc_close({ sessionId })`（或 `dsh_close` / `zcode_close`）释放会话；清理已合并的临时 Worktree。
+- **收尾**：任务结束后调用 `cc_close({ sessionId })`（或 `acp_close` / `dsh_close` / `zcode_close`）释放会话；清理已合并的临时 Worktree。
